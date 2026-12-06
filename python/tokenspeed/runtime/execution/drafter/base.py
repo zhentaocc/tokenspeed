@@ -395,6 +395,13 @@ class BaseDrafter:
         """
         return nullcontext()
 
+    def target_forward_outputs(
+        self, ctx: ForwardContext, logits_output: LogitsProcessorOutput
+    ) -> LogitsProcessorOutput:
+        """The target forward's outputs as sampling reads them, after
+        ``target_forward_context`` restored ``ctx``. Default: unchanged."""
+        return logits_output
+
     def verify_candidates(self) -> torch.Tensor:
         """Return the live ``[num_decodes, spec_num_tokens]`` packed-verify inputs.
 
