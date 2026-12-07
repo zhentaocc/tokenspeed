@@ -753,10 +753,15 @@ class EagleHarness(Eagle4):
         ``_VERIFY_WIDTH_BUCKETS`` and the full window that holds the round's
         ``verify_num`` nodes (``prepare_decode_graph_token_layout``); the
         tree's nodes come first, so the rows past them are never accepted
-        and need no forward. Larger batches and chains verify the full
-        window."""
+        and need no forward. Larger batches, chains and platforms with
+        device-side graph launch (whose rounds chain on the GPU, so the host
+        never waits for ``verify_num``) verify the full window."""
         full = bs * self.spec_num_tokens
-        if bs != 1 or self.harness.compute_intensity == "chain_intensity":
+        if (
+            bs != 1
+            or self.harness.compute_intensity == "chain_intensity"
+            or eagle_harness_device_chain_available()
+        ):
             return (full,)
         return tuple(w for w in _VERIFY_WIDTH_BUCKETS if w < full) + (full,)
 

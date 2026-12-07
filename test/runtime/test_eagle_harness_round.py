@@ -59,6 +59,7 @@ register_cuda_ci(
 
 from test.runtime.scheduler_driver import advance_scheduler  # noqa: E402
 
+import tokenspeed.runtime.execution.drafter.eagle_harness.drafter as drafter_module  # noqa: E402
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.engine.scheduler_utils import make_config  # noqa: E402
 from tokenspeed.runtime.execution.context import ForwardContext  # noqa: E402
@@ -699,6 +700,14 @@ def test_a_round_launched_behind_the_decode_graph_drafts_beside_the_forward(
         assert torch.equal(*trees)
 
 
+# Width buckets are for platforms without device-side graph launch (ROCm).
+needs_host_chain = pytest.mark.skipif(
+    eagle_harness_device_chain_available(),
+    reason="device-chained platforms verify the full window",
+)
+
+
+@needs_host_chain
 @pytest.mark.parametrize("graphs", [False, True])
 @torch.inference_mode()
 @pytest.mark.parametrize(
@@ -758,6 +767,22 @@ def test_one_request_verifies_at_the_narrowest_width_holding_its_tree(
         rounds.decode_ctx(2), actual_bs=2, padded_bs=2
     )
     assert width == 2 * NODES
+
+
+@torch.inference_mode()
+def test_device_chained_platforms_verify_the_full_window(tmp_path, monkeypatch) -> None:
+    """With device-side graph launch one request also verifies the full
+    window: only its graph is captured and the host never waits for the
+    round's ``verify_num``."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    drafter = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE).drafter
+    monkeypatch.setattr(
+        drafter_module, "eagle_harness_device_chain_available", lambda: True
+    )
+    assert drafter.decode_graph_query_capacities(1) == (NODES,)
+    assert drafter.decode_graph_query_capacities(2) == (2 * NODES,)
 
 
 @torch.inference_mode()
