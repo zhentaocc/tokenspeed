@@ -63,6 +63,20 @@ DECODE_S1_BLOCK_N = 64  # stage-1 N tile
 DECODE_S1_BLOCK_K = 128  # stage-1 K tile
 DECODE_S1_NBUF = 1  # single LDS buffer
 
+# ---- Small-M config (above the decode path, through SMALL_MAX_M tokens) -----
+# MTP decode batches (e.g. c16 x 4 draft tokens = 64 rows) leave each expert
+# far fewer routes than a 64-row tile holds. A 16-row tile with BN=64/BK=128
+# (the BM=16 FP8 async-stage-1 geometry, here on BF16 weights through the same
+# direct-to-LDS loads) wastes fewer rows; one XCD group keeps the 16-row
+# programs of an expert together. From about 256 rows the 64-row tile is as
+# fast or faster.
+SMALL_MAX_M = 128
+SMALL_BLOCK_M = 16
+SMALL_BLOCK_N = 64
+SMALL_BLOCK_K = 128
+SMALL_NUM_XCDS = 1
+SMALL_GROUP_SIZE_M = 4
+
 
 def _decode_split_k(num_tokens: int, num_k_tiles: int) -> int:
     """Decode split-K factor for the stage-1 tile (K=128 -> 56 K-tiles).
@@ -86,7 +100,7 @@ def gluon_bf16_moe(
     w2: torch.Tensor,  # (E, D, I)        bf16
     topk_ids: torch.Tensor,  # (num_tokens, topk) int
     topk_weights: torch.Tensor,  # (num_tokens, topk) float
-    block_m: int = BLOCK_M,
+    block_m: int | None = None,
     split_k: int | None = None,
     decode: bool | None = None,
     warp_decode: bool | None = None,
@@ -102,7 +116,9 @@ def gluon_bf16_moe(
     ``num_tokens <= DECODE_MAX_M``). The decode path uses a smaller sort/tile
     ``BLOCK_M``, the fused single-workgroup align, and a decode-specialised stage 1
     (small M, K=128, single LDS buffer) with split-K; the prefill path uses the
-    device align + the pipelined XCD-remap stage 1. ``split_k`` overrides the
+    device align + the pipelined XCD-remap stage 1. ``block_m`` fixes the
+    prefill sort/tile M (``None`` = auto: ``SMALL_BLOCK_M`` through
+    ``SMALL_MAX_M`` tokens, else ``BLOCK_M``). ``split_k`` overrides the
     stage-1 split factor (``None`` = auto by M).
     """
     assert hidden_states.dtype == torch.bfloat16
@@ -125,8 +141,19 @@ def gluon_bf16_moe(
         warp_decode = decode and num_tokens <= WARP_DECODE_MAX_M and I_r % 256 == 0
     if expert_start:
         warp_decode = False
+    small = (
+        block_m is None
+        and not decode
+        and num_tokens <= SMALL_MAX_M
+        and I_r % SMALL_BLOCK_K == 0
+        and D % SMALL_BLOCK_K == 0
+    )
     if decode:
         block_m = DECODE_BLOCK_M
+    elif small:
+        block_m = SMALL_BLOCK_M
+    elif block_m is None:
+        block_m = BLOCK_M
 
     if decode and warp_decode:
         # Pure-Gluon warp-reduce GEMV decode: no sort, expert read directly from
@@ -204,8 +231,17 @@ def gluon_bf16_moe(
             inter,
             topk,
             BLOCK_M=block_m,
-            BLOCK_N=128 if I_r % 128 == 0 else 64,
+            BLOCK_N=SMALL_BLOCK_N if small else (128 if I_r % 128 == 0 else 64),
             split_k=split_k,
+            **(
+                dict(
+                    BLOCK_K=SMALL_BLOCK_K,
+                    num_xcds=SMALL_NUM_XCDS,
+                    group_size_m=SMALL_GROUP_SIZE_M,
+                )
+                if small
+                else {}
+            ),
         )
 
     output_factory = torch.zeros if expert_parallel else torch.empty
@@ -222,6 +258,7 @@ def gluon_bf16_moe(
         out,
         topk,
         BLOCK_M=block_m,
+        **(dict(BLOCK_N=SMALL_BLOCK_N, BLOCK_K=SMALL_BLOCK_K) if small else {}),
         expert_parallel=expert_parallel,
     )
     return out

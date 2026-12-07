@@ -474,6 +474,18 @@ def test_fp16_weight_moe_matches_fp32_reference(num_tokens):
 
 
 @requires_cdna4
+@pytest.mark.parametrize("num_tokens", [33, 64, 100, 128])
+def test_fp16_weight_moe_small_tile_matches_64_row_tile(num_tokens):
+    """The auto 16-row tile above the decode path reproduces the 64-row tile
+    bit for bit (same K order per output element)."""
+    hidden, w1, w2, topk_ids, topk_weights = _build(num_tokens)
+    small = gluon_bf16_moe(hidden, w1, w2, topk_ids, topk_weights)
+    base = gluon_bf16_moe(hidden, w1, w2, topk_ids, topk_weights, block_m=64)
+    torch.cuda.synchronize()
+    assert torch.equal(small, base)
+
+
+@requires_cdna4
 @pytest.mark.parametrize("num_tokens", [1, 16, 64, 256])
 def test_fp16_weight_moe_64_aligned_intermediate_matches_fp32_reference(num_tokens):
     """An intermediate size that is a multiple of 64 but not 128 (a TP shard
