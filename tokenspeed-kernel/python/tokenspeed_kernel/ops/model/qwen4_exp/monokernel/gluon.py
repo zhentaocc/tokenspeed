@@ -56,7 +56,8 @@ if _qwen4_exp_layer is not None:
         format that ``t["experts"]`` names (``layer.EXPERTS``)."""
         experts = t.pop("experts")
         del t["top_k"]  # in dims
-        if experts == "bf16":
+        if experts in ("bf16", "fp8"):
+            # FP8 routed experts carry their 128x128 block scales.
             return _qwen4_exp_weights.pack_moe_bf16(
                 router_w=t.pop("router_w"),
                 shared_gate_w=t.pop("shared_gate_w"),
@@ -65,6 +66,8 @@ if _qwen4_exp_layer is not None:
                 shared_gu=t.pop("shared_gu"),
                 shared_dn=t.pop("shared_dn"),
                 dims=dims,
+                w13_s=t.pop("w13_s", None),
+                w2_s=t.pop("w2_s", None),
             )
         if experts != "mxfp4":
             raise ValueError(f"unknown experts format {experts!r}")

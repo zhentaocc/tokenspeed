@@ -256,11 +256,13 @@ NO_OUTPUT_GATE = "no attention output gate"
 NOT_ROTARY = "a rotary cache that is not FP32 with 64 dims"
 # The routed experts' kernels whose weights the monokernel reads in place,
 # and the expert format (the kernel's ``layer.EXPERTS``) of each: the W4A4
-# kernel's N16 banks, or the unquantized BF16 weights (the Quark
-# checkpoint's MTP draft layer).
+# kernel's N16 banks, the unquantized BF16 weights (the Quark checkpoint's
+# MTP draft layer), or the block-FP8 checkpoint's row-major E4M3 weights with
+# their 128 x 128 inverse scales.
 EXPERT_KERNELS = {
     "gluon_mxfp4_a4w4_moe_apply_gfx950": "mxfp4",
     "gluon_bf16_precomputed_moe_apply": "bf16",
+    "gluon_fp8_block_precomputed_moe_apply": "fp8",
 }
 
 
@@ -304,12 +306,15 @@ def _moe_tensors(mlp) -> tuple[dict, bool]:
         "experts": fmt,
         "top_k": mlp.topk.topk_config.top_k,
     }
-    if fmt == "bf16":
+    if fmt in ("bf16", "fp8"):
         dense = _bf16_all((mlp.shared_expert.gate_up_proj, mlp.shared_expert.down_proj))
         if dense is None:
             raise NoMonokernel(NOT_BF16_SHARED)
         tensors["w13"] = experts.w13_weight.data
         tensors["w2"] = experts.w2_weight.data
+        if fmt == "fp8":
+            tensors["w13_s"] = experts.w13_weight_scale_inv.data
+            tensors["w2_s"] = experts.w2_weight_scale_inv.data
         tensors["shared_gu"], tensors["shared_dn"] = dense
         return tensors, False
     (gate_up, down), tiled = _shared_expert(mlp)

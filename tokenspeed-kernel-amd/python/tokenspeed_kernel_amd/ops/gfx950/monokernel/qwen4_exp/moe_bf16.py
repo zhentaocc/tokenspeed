@@ -18,7 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Sparse MoE stages with BF16 experts (``moe.py`` for MXFP4 experts).
+"""Sparse MoE stages with BF16 or block-FP8 experts (``moe.py`` for MXFP4
+experts).
 
 The block computes what ``moe.py`` computes, with BF16 weights and
 activations and the roundings of TokenSpeed's BF16 MoE path at one row
@@ -45,6 +46,13 @@ Routing (M3 and :func:`moe.routing`) and the block output are as in
 * expert down (M5), ``HIDDEN / 16`` tasks of 16 hidden columns. A task's chains are the
   (row, rank) down projections, 16 per rank-3 BF16 MFMA, as in ``moe.py``.
   The epilogue is ``moe.down_epilogue``.
+
+Block-FP8 routed experts (E4M3 ``w13`` / ``w2`` with one FP32 scale per
+128 x 128 block, TokenSpeed's ``gluon_fp8_block_precomputed_moe_apply``
+checkpoints) run the same stages: each weight tile widens in registers to
+``bf16(float(value) * scale)``, the value TokenSpeed's exact block-FP8 MFMA
+path computes, right before its MFMA. The loads stay FP8, so the stages
+stream half the bytes of BF16 experts. The shared expert stays BF16.
 """
 
 from __future__ import annotations
@@ -134,6 +142,10 @@ class Weights:
     w2: gl.tensor  # routed down, BF16 [EXPERTS, HIDDEN, INTER]
     shared_gu: gl.tensor  # shared gate / up, BF16 [2 INTER, HIDDEN]
     shared_dn: gl.tensor  # shared down, BF16 [HIDDEN, INTER]
+    # Block-FP8 experts' FP32 scales [EXPERTS, 2 INTER / 128, HIDDEN / 128]
+    # and [EXPERTS, HIDDEN / 128, INTER / 128]; unread for BF16 experts.
+    w13_s: gl.tensor
+    w2_s: gl.tensor
 
 
 @gluon.jit
@@ -154,6 +166,36 @@ def _up_tiles(w, PLAN: gl.constexpr):
         GROUP=1,
         GROUP_STRIDE=BLOCKS,
     )
+
+
+@gluon.jit
+def _up_scales(weights, expert, q, PLAN: gl.constexpr):
+    """The block-FP8 scales of one M4 unit's chain steps (:func:`_up_tiles`
+    of block ``q`` of ``expert``): step ``i`` reads K block ``i`` (4 split
+    waves of 32 values), and its columns 0-15 the gate rows' scale row, 16-31
+    the up rows'. One ``[32]`` vector per step, in the B tiles' column
+    layout."""
+    HIDDEN: gl.constexpr = schedule.dims(PLAN).hidden
+    INTER: gl.constexpr = schedule.dims(PLAN).inter
+    KB: gl.constexpr = HIDDEN // 128
+    bl: gl.constexpr = bf16.b_layout(4, 2)
+    n = gl.arange(0, 32, gl.SliceLayout(0, gl.SliceLayout(1, bl)))
+    row = (gl.where(n < 16, 0, INTER) + q * COLUMNS) // 128
+    base = weights.w13_s + (expert.to(gl.int64) * (2 * INTER // 128) + row) * KB
+    scales = ()
+    for i in gl.static_range(KB):
+        scales += (gl.load(base + i),)
+    return scales
+
+
+@gluon.jit
+def _dequant_up(tiles, scales):
+    """M4's FP8 B tiles ``[4, 32, 32]`` as BF16 ``bf16(value * scale)``."""
+    out = ()
+    for i in gl.static_range(len(tiles)):
+        s = gl.expand_dims(gl.expand_dims(scales[i], 0), 1)
+        out += ((tiles[i].to(gl.float32) * s).to(gl.bfloat16),)
+    return out
 
 
 @gluon.jit
@@ -210,26 +252,55 @@ def _row_up_stage(mb, task, weights, X: gl.constexpr):
     PER: gl.constexpr = BLOCKS // ROW_BLOCKS
     rank = task // PER
     q = task % PER
+    FP8: gl.constexpr = weights.w13.dtype.element_ty == gl.float8e4nv
     x_smem, _ = bf16.load_rows(mb, X + "xbf", 0, HIDDEN, 1)
     routes = moe.routing(mb)
     mb.stamp("m4", trace.READY)
-    if rank < TOP_K:
-        w = _expert_rows(weights, routes, rank, 0, q, mb.plan)
-    else:
-        w = weights.shared_gu + q * (COLUMNS * HIDDEN)
-    loaded = ()
-    for j in gl.static_range(ROW_BLOCKS):
-        loaded += (_up_tiles(w + j * (PER * COLUMNS * HIDDEN), mb.plan),)
-    gl.amd.hint.sched_barrier()
-    for j in gl.static_range(ROW_BLOCKS):
-        out = bf16.gemv(x_smem, loaded[j], FIRST=0, ROWS=1)
-        pair = (rank * INTER + (q + j * PER) * COLUMNS) // 2
-        # The shared expert rounds gate and up to BF16 first.
+    if FP8:
+        # The routed (FP8) and shared (BF16) weights differ in type, so each
+        # takes its own branch.
         if rank < TOP_K:
-            values = _swiglu(out, False)
+            expert = _expert(routes, rank, 0)
+            w = _expert_rows(weights, expert, q, mb.plan)
+            loaded = ()
+            scales = ()
+            for j in gl.static_range(ROW_BLOCKS):
+                loaded += (_up_tiles(w + j * (PER * COLUMNS * HIDDEN), mb.plan),)
+                scales += (_up_scales(weights, expert, q + j * PER, mb.plan),)
+            gl.amd.hint.sched_barrier()
+            for j in gl.static_range(ROW_BLOCKS):
+                tiles = _dequant_up(loaded[j], scales[j])
+                out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=1)
+                pair = (rank * INTER + (q + j * PER) * COLUMNS) // 2
+                mx.put_bf16(mb, "dnb", pair, gl.reshape(_swiglu(out, False), [16]))
         else:
-            values = _swiglu(out, True)
-        mx.put_bf16(mb, "dnb", pair, gl.reshape(values, [16]))
+            w = weights.shared_gu + q * (COLUMNS * HIDDEN)
+            loaded = ()
+            for j in gl.static_range(ROW_BLOCKS):
+                loaded += (_up_tiles(w + j * (PER * COLUMNS * HIDDEN), mb.plan),)
+            gl.amd.hint.sched_barrier()
+            for j in gl.static_range(ROW_BLOCKS):
+                out = bf16.gemv(x_smem, loaded[j], FIRST=0, ROWS=1)
+                pair = (rank * INTER + (q + j * PER) * COLUMNS) // 2
+                mx.put_bf16(mb, "dnb", pair, gl.reshape(_swiglu(out, True), [16]))
+    else:
+        if rank < TOP_K:
+            w = _expert_rows(weights, _expert(routes, rank, 0), q, mb.plan)
+        else:
+            w = weights.shared_gu + q * (COLUMNS * HIDDEN)
+        loaded = ()
+        for j in gl.static_range(ROW_BLOCKS):
+            loaded += (_up_tiles(w + j * (PER * COLUMNS * HIDDEN), mb.plan),)
+        gl.amd.hint.sched_barrier()
+        for j in gl.static_range(ROW_BLOCKS):
+            out = bf16.gemv(x_smem, loaded[j], FIRST=0, ROWS=1)
+            pair = (rank * INTER + (q + j * PER) * COLUMNS) // 2
+            # The shared expert rounds gate and up to BF16 first.
+            if rank < TOP_K:
+                values = _swiglu(out, False)
+            else:
+                values = _swiglu(out, True)
+            mx.put_bf16(mb, "dnb", pair, gl.reshape(values, [16]))
 
 
 @gluon.jit
@@ -250,23 +321,30 @@ def _rows_up_stage(mb, task, weights, X: gl.constexpr):
     routes = moe.routing(mb)
     mb.stamp("m4", trace.READY)
     pair = (rank * INTER + q * COLUMNS) // 2
+    FP8: gl.constexpr = weights.w13.dtype.element_ty == gl.float8e4nv
     if rank < TOP_K:
         # One unit per row: the row's expert. Two in flight; unit u + 2
         # issues once unit u's registers are free.
         loaded = ()
+        scales = ()
         for u in gl.static_range(min(R, 2)):
-            loaded += (
-                _up_tiles(_expert_rows(weights, routes, rank, u, q, mb.plan), mb.plan),
-            )
+            expert = _expert(routes, rank, u)
+            loaded += (_up_tiles(_expert_rows(weights, expert, q, mb.plan), mb.plan),)
+            if FP8:
+                scales += (_up_scales(weights, expert, q, mb.plan),)
         for u in gl.static_range(R):
-            out = bf16.gemv(x_smem, loaded[u], FIRST=u, ROWS=1)
+            tiles = loaded[u]
+            if FP8:
+                tiles = _dequant_up(tiles, scales[u])
+            out = bf16.gemv(x_smem, tiles, FIRST=u, ROWS=1)
             gl.amd.hint.sched_barrier()
             if u + 2 < R:
+                expert = _expert(routes, rank, u + 2)
                 loaded += (
-                    _up_tiles(
-                        _expert_rows(weights, routes, rank, u + 2, q, mb.plan), mb.plan
-                    ),
+                    _up_tiles(_expert_rows(weights, expert, q, mb.plan), mb.plan),
                 )
+                if FP8:
+                    scales += (_up_scales(weights, expert, q, mb.plan),)
             mx.put_bf16(mb.row(u), "dnb", pair, gl.reshape(_swiglu(out, False), [16]))
     else:
         tiles = _up_tiles(weights.shared_gu + q * (COLUMNS * HIDDEN), mb.plan)
@@ -275,12 +353,17 @@ def _rows_up_stage(mb, task, weights, X: gl.constexpr):
 
 
 @gluon.jit
-def _expert_rows(weights, routes, rank, r: gl.constexpr, q, PLAN: gl.constexpr):
-    """The gate rows of block ``q`` of row ``r``'s rank-``rank`` expert."""
+def _expert(routes, rank, r: gl.constexpr):
+    """Row ``r``'s rank-``rank`` expert. Wave-uniform, so the loads take a
+    scalar base."""
+    return wave_uniform_i32(moe._pick(moe._route_row(routes, r)[0], rank))
+
+
+@gluon.jit
+def _expert_rows(weights, expert, q, PLAN: gl.constexpr):
+    """The gate rows of block ``q`` of ``expert``."""
     HIDDEN: gl.constexpr = schedule.dims(PLAN).hidden
     INTER: gl.constexpr = schedule.dims(PLAN).inter
-    # Wave-uniform, so the loads take a scalar base.
-    expert = wave_uniform_i32(moe._pick(moe._route_row(routes, r)[0], rank))
     return weights.w13 + (expert.to(gl.int64) * (2 * INTER) + q * COLUMNS) * HIDDEN
 
 
@@ -314,15 +397,59 @@ def _down_tiles(
     used, _, rank = moe._chain_rows(cb, R, RANKS)
     routed = used & (rank < TOP_K)
     rows = (task * 16 + nb)[None, None, :] * INTER + kb[None, :, None]
-    base = gl.where(
-        routed[:, None, None],
-        weights.w2 + eb.to(gl.int64)[:, None, None] * (HIDDEN * INTER) + rows,
-        weights.shared_dn + rows,
-    )
-    tiles = ()
-    for i in gl.static_range(INTER // 32):
-        tiles += (gl.load(base + i * 32, mask=used[:, None, None], other=0.0),)
+    if weights.w2.dtype.element_ty == gl.float8e4nv:
+        # FP8 routed and BF16 shared chains: two loads, each masked to its
+        # chains (the other's lanes hold 0), and the routed chains' scales of
+        # each K block of their 16 hidden columns.
+        shared = used & (rank >= TOP_K)
+        routed_base = (
+            weights.w2 + eb.to(gl.int64)[:, None, None] * (HIDDEN * INTER) + rows
+        )
+        shared_base = weights.shared_dn + rows
+        scale_base = weights.w2_s + (
+            eb.to(gl.int64) * (HIDDEN // 128) + task * 16 // 128
+        ) * (INTER // 128)
+        scales = ()
+        for j in gl.static_range(INTER // 128):
+            scales += (gl.load(scale_base + j, mask=routed, other=0.0),)
+        tiles = ()
+        for i in gl.static_range(INTER // 32):
+            tiles += (
+                (
+                    gl.load(
+                        routed_base + i * 32, mask=routed[:, None, None], other=0.0
+                    ),
+                    gl.load(
+                        shared_base + i * 32, mask=shared[:, None, None], other=0.0
+                    ),
+                    scales[i // 4],
+                ),
+            )
+    else:
+        base = gl.where(
+            routed[:, None, None],
+            weights.w2 + eb.to(gl.int64)[:, None, None] * (HIDDEN * INTER) + rows,
+            weights.shared_dn + rows,
+        )
+        tiles = ()
+        for i in gl.static_range(INTER // 32):
+            tiles += (gl.load(base + i * 32, mask=used[:, None, None], other=0.0),)
     return tiles
+
+
+@gluon.jit
+def _down_tile(tile, FP8: gl.constexpr):
+    """A :func:`_down_tiles` tile as the BF16 B operand: itself, or with
+    ``FP8`` routed experts ``bf16(value * scale)`` of the routed chains or
+    the shared chains' BF16 values (a chain's other load holds 0, so the sum
+    is exactly one of them)."""
+    if FP8:
+        fp8, shared, scale = tile
+        s = gl.expand_dims(gl.expand_dims(scale, 1), 2)
+        b = (fp8.to(gl.float32) * s + shared.to(gl.float32)).to(gl.bfloat16)
+    else:
+        b = tile
+    return b
 
 
 @gluon.jit
@@ -382,7 +509,9 @@ def _down_inputs(mb, task, M: gl.constexpr, W: gl.constexpr):
 
 
 @gluon.jit
-def _down_chain_group(x_lo, x_hi, tiles, group: gl.constexpr, INTER: gl.constexpr):
+def _down_chain_group(
+    x_lo, x_hi, tiles, group: gl.constexpr, INTER: gl.constexpr, FP8: gl.constexpr
+):
     """The rank-batched MFMA chain of chains ``16 group ..``: each chain's
     intermediate (LDS rows of :func:`_down_inputs`, broadcast to every MFMA
     row) times its tiles."""
@@ -398,7 +527,7 @@ def _down_chain_group(x_lo, x_hi, tiles, group: gl.constexpr, INTER: gl.constexp
         else:
             x = hi.slice((i - 16) * 32, 32, 1).load(gl.SliceLayout(1, al))
         a, _ = gl.broadcast(gl.expand_dims(x, 1), a_full)
-        acc = gl.amd.cdna4.mfma(a, tiles[i], acc)
+        acc = gl.amd.cdna4.mfma(a, _down_tile(tiles[i], FP8), acc)
     return acc
 
 
@@ -440,12 +569,13 @@ def _down_pass(
     R: gl.constexpr = schedule.rows(mb.plan)
     D: gl.constexpr = schedule.dims(mb.plan)
     G: gl.constexpr = moe._chain_groups(R, D.ranks)
+    FP8: gl.constexpr = weights.w2.dtype.element_ty == gl.float8e4nv
     tiles = _down_tiles(task, 0, routes[0], weights, R, mb.plan)
     x_lo, x_hi, block = _down_inputs(mb, task, M, W)
     mb.stamp("m5", trace.READY)
     accs = ()
     for g in gl.static_range(G):
-        accs += (_down_chain_group(x_lo, x_hi, tiles, g, D.inter),)
+        accs += (_down_chain_group(x_lo, x_hi, tiles, g, D.inter, FP8),)
         gl.amd.hint.sched_barrier()
         if g + 1 < G:
             tiles = _down_tiles(task, g + 1, routes[0], weights, R, mb.plan)

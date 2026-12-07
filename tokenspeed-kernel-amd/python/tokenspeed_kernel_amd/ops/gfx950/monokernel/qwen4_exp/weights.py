@@ -229,14 +229,26 @@ def pack_moe(
 
 @dataclass(frozen=True)
 class MoeBf16Weights:
-    """A layer's MoE block with BF16 experts, read in place (``moe_bf16.py``)."""
+    """A layer's MoE block with BF16 or block-FP8 routed experts, read in
+    place (``moe_bf16.py``)."""
 
     router_w: torch.Tensor  # BF16 [EXPERTS, HIDDEN]
     shared_gate_w: torch.Tensor  # BF16 [HIDDEN]
-    w13: torch.Tensor  # BF16 [EXPERTS, 2 INTER, HIDDEN]: gate rows, then up
-    w2: torch.Tensor  # BF16 [EXPERTS, HIDDEN, INTER]
+    # BF16, or E4M3 with w13_s / w2_s [EXPERTS, 2 INTER, HIDDEN]: gate rows,
+    # then up
+    w13: torch.Tensor
+    w2: torch.Tensor  # BF16, or E4M3 [EXPERTS, HIDDEN, INTER]
     shared_gu: torch.Tensor  # BF16 [2 INTER, HIDDEN]: gate rows, then up
     shared_dn: torch.Tensor  # BF16 [HIDDEN, INTER]
+    # FP32 scales of the E4M3 experts' 128 x 128 blocks, or for BF16 experts
+    # a placeholder the kernel does not read
+    w13_s: torch.Tensor
+    w2_s: torch.Tensor
+
+    @property
+    def fp8(self) -> bool:
+        """Whether the routed experts are block FP8."""
+        return self.w13.dtype == torch.float8_e4m3fn
 
     def kernel_args(self) -> tuple:
         """The kernel operand of ``moe_bf16.Weights``."""
@@ -247,6 +259,8 @@ class MoeBf16Weights:
             self.w2,
             self.shared_gu,
             self.shared_dn,
+            self.w13_s,
+            self.w2_s,
         )
 
 
@@ -259,10 +273,14 @@ def pack_moe_bf16(
     shared_gu: torch.Tensor,
     shared_dn: torch.Tensor,
     dims: Dims,
+    w13_s: torch.Tensor | None = None,
+    w2_s: torch.Tensor | None = None,
 ) -> MoeBf16Weights:
     """Pack a layer's MoE block whose experts are BF16 (TokenSpeed's
-    unquantized MoE weights and BF16 shared expert). The kernel reads the
-    expert weights in place.
+    unquantized MoE weights and BF16 shared expert), or block FP8 (E4M3
+    ``w13`` / ``w2`` with ``w13_s`` / ``w2_s``, the FP32 scales of their
+    128 x 128 blocks: TokenSpeed's block-FP8 MoE weights) with a BF16 shared
+    expert. The kernel reads the expert weights in place.
 
     Args:
         router_w, shared_gate_w: Router ``[EXPERTS, HIDDEN]`` and shared
@@ -274,12 +292,16 @@ def pack_moe_bf16(
             ``[2 INTER, HIDDEN]`` (gate rows, then up rows) and
             ``down_proj`` ``[HIDDEN, INTER]``.
         dims: The layer's dimensions.
+        w13_s, w2_s: The FP32 block scales ``[EXPERTS, 2 INTER / 128,
+            HIDDEN / 128]`` and ``[EXPERTS, HIDDEN / 128, INTER / 128]`` of
+            E4M3 ``w13`` / ``w2``; None for BF16 experts.
 
     Raises:
         ValueError: A tensor has an unexpected shape, or a weight is not
-            contiguous BF16.
+            contiguous BF16 (or E4M3 with its scales).
     """
     hidden, inter, experts = dims.hidden, dims.inter, dims.experts
+    fp8 = w13_s is not None
     expected = {
         "router_w": (router_w, (experts, hidden)),
         "shared_gate_w": (shared_gate_w.reshape(-1), (hidden,)),
@@ -288,11 +310,27 @@ def pack_moe_bf16(
         "shared_gu": (shared_gu, (2 * inter, hidden)),
         "shared_dn": (shared_dn, (hidden, inter)),
     }
+    if fp8:
+        if w2_s is None or hidden % 128 or inter % 128:
+            raise ValueError(
+                "block-FP8 experts need w13_s and w2_s, and 128-multiple dims"
+            )
+        expected["w13_s"] = (w13_s, (experts, 2 * inter // 128, hidden // 128))
+        expected["w2_s"] = (w2_s, (experts, hidden // 128, inter // 128))
     _check_shapes(expected)
     for name in ("w13", "w2", "shared_gu", "shared_dn"):
         t = expected[name][0]
-        if t.dtype != torch.bfloat16 or not t.is_contiguous():
-            raise ValueError(f"{name} must be contiguous BF16, got {t.dtype}")
+        dtype = torch.float8_e4m3fn if fp8 and name in ("w13", "w2") else torch.bfloat16
+        if t.dtype != dtype or not t.is_contiguous():
+            raise ValueError(f"{name} must be contiguous {dtype}, got {t.dtype}")
+    if fp8:
+        for name in ("w13_s", "w2_s"):
+            t = expected[name][0]
+            if t.dtype != torch.float32 or not t.is_contiguous():
+                raise ValueError(f"{name} must be contiguous FP32, got {t.dtype}")
+    else:
+        # Unread placeholders that keep the kernel operand's types fixed.
+        w13_s = w2_s = torch.ones(1, dtype=torch.float32, device=w13.device)
     return MoeBf16Weights(
         router_w=router_w.to(torch.bfloat16).contiguous(),
         shared_gate_w=shared_gate_w.reshape(-1).to(torch.bfloat16).contiguous(),
@@ -300,6 +338,8 @@ def pack_moe_bf16(
         w2=w2,
         shared_gu=shared_gu,
         shared_dn=shared_dn,
+        w13_s=w13_s,
+        w2_s=w2_s,
     )
 
 
@@ -680,7 +720,7 @@ def _shared_dims(t: dict[str, Any]) -> tuple[dict[str, int], list[str]]:
     break."""
     norm_w, _, up = t["attn_mixer"]
     router_w = t["router_w"]
-    if t["experts"] == "bf16":
+    if t["experts"] in ("bf16", "fp8"):
         inter = t["w2"].shape[-1]
     else:
         # The N16 down bank [experts, hidden / 16, 8 inter].
@@ -769,7 +809,7 @@ def qsa_dims(t: dict[str, Any]) -> tuple[QsaDims, list[str]]:
 
 
 def _expert_reasons(t: dict[str, Any], dims: Dims) -> list[str]:
-    return moe_bf16.unsupported(dims) if t["experts"] == "bf16" else []
+    return moe_bf16.unsupported(dims) if t["experts"] in ("bf16", "fp8") else []
 
 
 __all__ = [

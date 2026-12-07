@@ -89,8 +89,9 @@ HEAD_SLEEP = gl.constexpr(32)
 # (delta_plan).
 C1_BASE = 96
 # The routed and shared experts' formats a plan supports: MXFP4 weights and
-# activations (moe.py) or BF16 (moe_bf16.py).
-EXPERTS = ("mxfp4", "bf16")
+# activations (moe.py), BF16 (moe_bf16.py), or block-FP8 routed experts with
+# a BF16 shared expert (moe_bf16.py, widened to BF16 in registers).
+EXPERTS = ("mxfp4", "bf16", "fp8")
 # The KV cache dtypes the QSA layer reads and writes: BF16, or FP8 E4M3 at
 # unit scale (the regular QSA path's FP8 cache, which takes no KV scales).
 KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
@@ -188,7 +189,9 @@ def _regions(attention, final: bool, experts: str, dims: Dims):
 
 def experts_format(weights: DeltaLayerWeights | QsaLayerWeights) -> str:
     """The format (:data:`EXPERTS`) of a packed layer's experts."""
-    return "bf16" if isinstance(weights.moe, MoeBf16Weights) else "mxfp4"
+    if isinstance(weights.moe, MoeBf16Weights):
+        return "fp8" if weights.moe.fp8 else "bf16"
+    return "mxfp4"
 
 
 @functools.cache

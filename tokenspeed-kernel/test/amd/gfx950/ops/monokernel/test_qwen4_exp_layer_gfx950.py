@@ -1261,6 +1261,120 @@ def test_qsa_layer_rows_equal_one_row_launches(geo, lengths, final, experts, kv_
             assert _same(together[name], alone[name]), name
 
 
+def _block_fp8(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(E4M3 weight, FP32 inverse scales)`` of ``w [experts, rows, cols]``
+    in 128 x 128 blocks, as the block-FP8 checkpoints hold experts."""
+    e, n, k = w.shape
+    blocks = w.float().view(e, n // 128, 128, k // 128, 128)
+    scale = blocks.abs().amax(dim=(2, 4)).clamp_min(1e-8) / 448.0
+    q = (blocks / scale[:, :, None, :, None]).to(torch.float8_e4m3fn)
+    return q.view(e, n, k).contiguous(), scale.contiguous()
+
+
+def _dequantized(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """``bf16(float(value) * scale)`` of each element of a block-FP8 weight."""
+    e, n, k = q.shape
+    blocks = q.float().view(e, n // 128, 128, k // 128, 128)
+    return (blocks * scale[:, :, None, :, None]).view(e, n, k).bfloat16()
+
+
+# Block-FP8 routed experts (the FP8 checkpoint's) at one row (M4's row
+# stage) and several (its rows stage, and M5's chain groups).
+@pytest.mark.parametrize(
+    ("geo", "lengths"),
+    _cases(
+        [(999,), (999, 2998, 64, 1203)],
+        [(999,), (999, 2998, 64, 1203, 37, 1500, 400, 2050)],
+    ),
+)
+def test_fp8_experts_equal_their_dequantized_bf16_experts(geo, lengths):
+    """A layer with block-FP8 routed experts computes and writes exactly what
+    it does with the BF16 experts of their values ``bf16(float(fp8) *
+    scale)``, the values TokenSpeed's block-FP8 MoE kernels multiply."""
+    WIDTH = geo.width
+    rows, page, max_pos = len(lengths), 256, 4096
+    g = torch.Generator().manual_seed(40 + rows)
+    dev = "cuda"
+    bf16_tensors = _qsa_tensors(g, False, "bf16", geo)
+    w13, w13_s = _block_fp8(bf16_tensors["w13"])
+    w2, w2_s = _block_fp8(bf16_tensors["w2"])
+    fp8_tensors = dict(
+        bf16_tensors, experts="fp8", w13=w13, w2=w2, w13_s=w13_s, w2_s=w2_s
+    )
+    bf16_tensors = dict(
+        bf16_tensors, w13=_dequantized(w13, w13_s), w2=_dequantized(w2, w2_s)
+    )
+    h = (torch.randn(rows, WIDTH, generator=g) * 3).bfloat16().cuda()
+    L = torch.tensor(lengths, device=dev)
+    perm = (
+        lambda n: (torch.randperm(rows * n, generator=g) + 1).view(rows, n).int().cuda()
+    )
+    full_table, qsa_table, recent_table = (
+        perm(max_pos // page),
+        perm(max_pos // 256),
+        perm(max_pos // 64),
+    )
+    ring_pages = rows * (max_pos // 64) + 1
+    initial = {
+        "k_cache": torch.randn((rows * max_pos // page + 1) * page, 2, 256, generator=g)
+        .bfloat16()
+        .cuda(),
+        "v_cache": torch.randn((rows * max_pos // page + 1) * page, 2, 256, generator=g)
+        .bfloat16()
+        .cuda(),
+        "compressed": (
+            torch.randn(rows * max_pos // 256 + 1, 64, 1, 128, generator=g) * 0.1
+        )
+        .bfloat16()
+        .cuda(),
+        "raw_key": torch.randn(ring_pages, 4, 1, 128, generator=g).bfloat16().cuda(),
+        "rope_position": torch.zeros(ring_pages, 3, dtype=torch.int64, device=dev),
+    }
+    for r, length in enumerate(lengths):
+        initial["rope_position"][int(recent_table[r, length // 64])] = (length // 4) * 4
+
+    def run(tensors):
+        fused = prepare_qwen4_exp_qsa_layer(
+            max_rows=rows, tensors=dict(tensors), dense_tiled=False
+        )
+        state = {k: v.clone() for k, v in initial.items()}
+        state["h_out"] = torch.empty(rows, WIDTH, dtype=torch.bfloat16, device=dev)
+        scratch = torch.zeros(fused.scratch_pairs, dtype=torch.int64, device=dev)
+        qwen4_exp_qsa_layer_decode(
+            fused,
+            h,
+            state["h_out"],
+            chain=1,
+            cos_sin=_cos_sin(max_pos),
+            positions=L[None].expand(3, -1).contiguous(),
+            seq_len=(L + 1).int(),
+            full_table=full_table,
+            page_size=page,
+            k_cache=state["k_cache"],
+            v_cache=state["v_cache"],
+            qsa_table=qsa_table,
+            recent_table=recent_table,
+            compressed=state["compressed"],
+            raw_key=state["raw_key"],
+            rope_position=state["rope_position"],
+            staging=None,
+            draft=None,
+            accepted=None,
+            scratch=scratch,
+            step=torch.full((1,), 5, dtype=torch.int32, device=dev),
+            layer_index=3,
+            mixed_out=None,
+            advance_step=False,
+        )
+        torch.cuda.synchronize()
+        return state
+
+    fp8, bf16 = run(fp8_tensors), run(bf16_tensors)
+    assert torch.isfinite(fp8["h_out"].float()).all()
+    for name in fp8:
+        assert _same(fp8[name], bf16[name]), name
+
+
 # Requests' first verified positions are block-aligned and not, and before
 # and past the top-k (2998 has 749 complete blocks). One case also
 # completes a block inside the verify window.

@@ -21,7 +21,7 @@
 """Time one Qwen4-Exp decode monokernel layer launch on one GPU.
 
 The layer has random weights of the real shapes of ``--geometry``
-(Qwen3.8-Flash-Next or Qwen4-35B-A3B; MXFP4 or BF16 experts) and
+(Qwen3.8-Flash-Next or Qwen4-35B-A3B; MXFP4, BF16 or block-FP8 experts) and
 the caches of ``--requests`` requests at ``--lengths`` tokens each: shuffled
 KV pages, compressed keys and recent ring of the QSA indexer, or the Gated
 DeltaNet conv and SSM state pages. Each request runs ``--chain`` rows: 1 for
@@ -129,6 +129,16 @@ def _mixer(g):
     )
 
 
+def _block_fp8(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(E4M3 weight, FP32 scales)`` of ``w [experts, rows, cols]`` in
+    128 x 128 blocks."""
+    e, n, k = w.shape
+    blocks = w.float().view(e, n // 128, 128, k // 128, 128)
+    scale = blocks.abs().amax(dim=(2, 4)).clamp_min(1e-8) / 448.0
+    q = (blocks / scale[:, :, None, :, None]).to(torch.float8_e4m3fn)
+    return q.view(e, n, k).contiguous(), scale.contiguous()
+
+
 def _moe(g, experts: str) -> dict:
     """A random sparse MoE block with a shared expert (the prepare ops' MoE
     tensors), MXFP4 (the target's layers) or BF16 (the MTP draft layer)."""
@@ -138,11 +148,14 @@ def _moe(g, experts: str) -> dict:
         "experts": experts,
         "top_k": TOP_K,
     }
-    if experts == "bf16":
+    if experts in ("bf16", "fp8"):
         tensors["w13"] = _bf16(g, EXPERTS, 2 * INTER, HIDDEN, scale=0.02)
         tensors["w2"] = _bf16(g, EXPERTS, HIDDEN, INTER, scale=0.04)
         tensors["shared_gu"] = _bf16(g, 2 * INTER, HIDDEN, scale=0.02)
         tensors["shared_dn"] = _bf16(g, HIDDEN, INTER, scale=0.04)
+        if experts == "fp8":
+            for name in ("w13", "w2"):
+                tensors[name], tensors[name + "_s"] = _block_fp8(tensors[name])
         return tensors
     bank = torch.nn.Module()
     w13, s13 = _mxfp4(g, EXPERTS, 2 * INTER, HIDDEN)
@@ -455,7 +468,7 @@ def main() -> None:
     p.add_argument("--chain", type=int, default=1, help="rows per request")
     p.add_argument("--draft", action="store_true", help="an MTP draft step")
     p.add_argument("--kv-dtype", choices=tuple(KV_DTYPES), default="fp8")
-    p.add_argument("--experts", choices=("mxfp4", "bf16"), default="mxfp4")
+    p.add_argument("--experts", choices=("mxfp4", "bf16", "fp8"), default="mxfp4")
     p.add_argument(
         "--weights",
         choices=("bf16", "fp8"),
