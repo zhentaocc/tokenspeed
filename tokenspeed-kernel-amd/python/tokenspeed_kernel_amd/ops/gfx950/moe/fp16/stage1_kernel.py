@@ -421,8 +421,9 @@ def invoke_stage1(
       * ``1``            -> force this single-launch pipelined kernel.
       * ``> 1``          -> force split-K with that factor.
 
-    The exact-FP8 16x64x128 and 64x64x64 tiles default to the compact-weight
-    pipeline (FP8 bytes copied straight to LDS, dequantized in registers).
+    The exact-FP8 16x64x128, 32x64x128 and 64x64x64 tiles default to the
+    compact-weight pipeline (FP8 bytes copied straight to LDS, dequantized in
+    registers).
     Passing ``fp8_async=False`` retains the legacy load path for matched
     benchmarking.
     """
@@ -431,10 +432,11 @@ def invoke_stage1(
     if BLOCK_K is None:
         # The compact FP8 path uses one complete 128-wide scale block per
         # reduction tile. Other stage-1 shapes retain their established tile.
-        BLOCK_K = 128 if weight_fp8 and BLOCK_M == 16 and BLOCK_N == 64 else 64
+        BLOCK_K = 128 if weight_fp8 and BLOCK_M in (16, 32) and BLOCK_N == 64 else 64
     if fp8_async is None:
         fp8_async = weight_fp8 and (BLOCK_M, BLOCK_N, BLOCK_K) in (
             (16, 64, 128),
+            (32, 64, 128),
             (64, 64, 64),
         )
     if weight_fp8:

@@ -247,11 +247,11 @@ def test_gluon_block_fp8_decode_matches_torch(
     torch.testing.assert_close(actual.float(), expected, rtol=0.08, atol=0.04)
 
 
-@pytest.mark.parametrize(("experts", "route_tile"), ((4, 64), (16, 16)))
+@pytest.mark.parametrize(("experts", "route_tile"), ((4, 64), (8, 32), (16, 16)))
 def test_gluon_block_fp8_exact_mfma_matches_materialized_bf16(
     experts: int, route_tile: int
 ) -> None:
-    """Both routed-row tiles preserve exact BF16 arithmetic."""
+    """All routed-row tiles preserve exact BF16 arithmetic."""
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp8 import (
         gluon_fp8_block_dequantize,
         gluon_fp8_block_exact_mfma_moe,
@@ -310,10 +310,11 @@ def test_gluon_block_fp8_exact_mfma_matches_materialized_bf16(
 
 
 @pytest.mark.parametrize(
-    ("tokens", "route_tile"), ((33, 16), (320, 16), (895, 16), (896, 64), (4096, 64))
+    ("tokens", "route_tile"),
+    ((33, 16), (320, 16), (447, 16), (448, 32), (767, 32), (768, 64), (4096, 64)),
 )
 def test_gluon_block_fp8_exact_route_tile_switch(tokens: int, route_tile: int) -> None:
-    """256 experts, top-8: the 64-row tile takes over at 28 routes per expert."""
+    """256 experts, top-8: 32-row tiles from 14 and 64-row tiles from 24 routes per expert."""
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.exact_mfma import (
         _select_exact_fp8_block_size,
     )
@@ -322,7 +323,7 @@ def test_gluon_block_fp8_exact_route_tile_switch(tokens: int, route_tile: int) -
 
 
 @pytest.mark.parametrize("fp8_async", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("block_m", [16, 64])
+@pytest.mark.parametrize("block_m", [16, 32, 64])
 @pytest.mark.parametrize(
     ("block_n", "block_k"), ((64, 64), (64, 128), (128, 64), (128, 128))
 )

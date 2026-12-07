@@ -31,7 +31,7 @@ def _requires_gfx950() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 @pytest.mark.parametrize("fp8_async", [None, False], ids=["default", "sync"])
-@pytest.mark.parametrize("block_m", [16, 64])
+@pytest.mark.parametrize("block_m", [16, 32, 64])
 def test_compact_fp8_stage1_graph_replay_matches_materialized_bf16(
     block_m: int, fp8_async: bool | None
 ) -> None:
