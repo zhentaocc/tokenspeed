@@ -634,8 +634,8 @@ def test_a_narrower_tree_verify_matches_the_padded_window(replay, rows):
                 pool.get_component(0, c)[5] for c in ("conv_state", "recurrent_state")
             )
         )
-    # The 32-node ReplaySSM verify keeps node states, the narrower one is chunked:
-    # they round differently.
+    # The 32-node ReplaySSM verify keeps node states (chunked in a 32-row tile on
+    # gfx950), the narrower one is chunked in a 16-row tile: they round differently.
     tol = dict(atol=1e-4, rtol=2**-7) if replay else dict(atol=0.0, rtol=0.0)
     torch.testing.assert_close(outputs[1], outputs[0], **tol)
     torch.testing.assert_close(states[1][0], states[0][0], atol=0.0, rtol=0.0)
