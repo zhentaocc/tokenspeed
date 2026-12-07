@@ -28,7 +28,6 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-import tokenspeed_kernel.ops.moe.gluon as fp8
 import torch
 
 sys.path.insert(
@@ -255,34 +254,6 @@ def test_packed_fp8_glm53_wrapper_stays_packed_after_each_update_chunk(
         )
         _assert_packed_weights(layer, addresses, expected13, expected2)
         assert layer.w13_weight_scale_inv[1].tolist() == [[7.0], [15.0]]
-
-
-def test_linear_fp8_preprocessor_receives_original_checkpoint_layout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _, layer, _ = _small_glm_wrapper(monkeypatch)
-    original13, original2 = layer.w13_weight.clone(), layer.w2_weight.clone()
-
-    observed: list[torch.Tensor] = []
-
-    def dequantize(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-        observed.append(weight.clone())
-        return weight.float()
-
-    monkeypatch.setattr(fp8, "gluon_fp8_block_dequantize", dequantize)
-    fp8.gluon_fp8_moe_weights(layer.plan, layer)
-    assert torch.equal(observed[0].view(torch.uint8), original13.view(torch.uint8))
-    assert torch.equal(observed[1].view(torch.uint8), original2.view(torch.uint8))
-    torch.testing.assert_close(
-        layer.w13_weight_prefill_bf16,
-        original13.float(),
-        rtol=0,
-        atol=0,
-        equal_nan=True,
-    )
-    torch.testing.assert_close(
-        layer.w2_weight_prefill_bf16, original2.float(), rtol=0, atol=0, equal_nan=True
-    )
 
 
 def test_packed_fp8_reload_slices_tensor_parallel_shards_before_packing() -> None:

@@ -22,7 +22,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -1016,7 +1015,6 @@ if platform.is_amd:
 
 _FP8_BLOCK = 128
 _DIRECT_DECODE_MAX_TOKENS = 32
-_EXACT_MFMA_MAX_TOKENS = 4096
 
 
 def _quantize_packed_activation(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1133,7 +1131,6 @@ if platform.is_amd:
         _routing,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp8 import (
-        gluon_fp8_block_dequantize,
         gluon_fp8_block_exact_mfma_moe,
         gluon_fp8_block_warp_decode_moe,
         launch_gluon_fp8_packed_moe_gfx950,
@@ -1145,27 +1142,11 @@ if platform.is_amd:
         launch_gluon_fp8_block_experts_gfx1250,
     )
 
-    def gluon_fp8_moe_weights(plan: dict, w: torch.nn.Module) -> None:
-        """Retain compact experts for decode and materialize BF16 prefill copies.
-
-        Args:
-            plan: MoE execution plan; unused beyond the preprocessor contract.
-            w: Module containing block-scaled FP8 expert weights and inverse scales.
-        """
-        del plan
-        w.w13_weight_prefill_bf16 = gluon_fp8_block_dequantize(
-            w.w13_weight, w.w13_weight_scale_inv
-        )
-        w.w2_weight_prefill_bf16 = gluon_fp8_block_dequantize(
-            w.w2_weight, w.w2_weight_scale_inv
-        )
-
     @register_kernel(
         "moe",
         "apply",
         name="gluon_fp8_block_precomputed_moe_apply",
         solution="gluon",
-        weight_preprocessor=gluon_fp8_moe_weights,
         capability=CapabilityRequirement(
             vendors=frozenset({"amd"}),
             min_arch_version=ArchVersion(9, 5),
@@ -1201,14 +1182,14 @@ if platform.is_amd:
     ) -> torch.Tensor:
         """Apply block-E4M3 experts with gfx950 decode and prefill kernels.
 
-        Compact FP8 warp GEMVs handle batches through 32 tokens. Medium batches
-        dequantize compact weights into LDS for exact BF16 MFMA; large prefill
-        batches use materialized BF16 expert copies.
+        Compact FP8 warp GEMVs handle batches through 32 tokens. Larger batches
+        dequantize compact weights into LDS for exact BF16 MFMA, so no BF16
+        expert copy is kept resident.
 
         Args:
             plan: MoE execution plan selecting SiLU/SwiGLU activation.
             x: Contiguous BF16 hidden states ``[tokens, hidden]``.
-            w: Module containing block-E4M3 experts, scales, and BF16 copies.
+            w: Module containing block-E4M3 experts and their inverse scales.
             router_logits: Unused for precomputed routing.
             topk_weights: Route weights ``[tokens, top_k]``.
             topk_ids: Expert ids ``[tokens, top_k]``.
@@ -1243,42 +1224,17 @@ if platform.is_amd:
                 int(getattr(w, "ep_size", 1)) > 1,
                 packed_weights=False,
             )
-        if x.shape[0] <= _EXACT_MFMA_MAX_TOKENS:
-            num_local_experts = int(
-                getattr(w, "num_local_experts", w.w13_weight.shape[0])
-            )
-            return gluon_fp8_block_exact_mfma_moe(
-                x,
-                w.w13_weight,
-                w.w2_weight,
-                w.w13_weight_scale_inv,
-                w.w2_weight_scale_inv,
-                validated_ids,
-                validated_weights,
-                int(getattr(w, "ep_rank", 0)) * num_local_experts,
-                int(getattr(w, "ep_size", 1)) > 1,
-            )
-
-        prefill_weights = SimpleNamespace(
-            w13_weight=w.w13_weight_prefill_bf16,
-            w2_weight=w.w2_weight_prefill_bf16,
-            ep_rank=int(getattr(w, "ep_rank", 0)),
-            ep_size=int(getattr(w, "ep_size", 1)),
-            num_local_experts=int(
-                getattr(w, "num_local_experts", w.w13_weight.shape[0])
-            ),
-        )
-        return gluon_bf16_precomputed_moe_apply(
-            plan,
+        num_local_experts = int(getattr(w, "num_local_experts", w.w13_weight.shape[0]))
+        return gluon_fp8_block_exact_mfma_moe(
             x,
-            prefill_weights,
-            router_logits,
-            topk_weights=validated_weights,
-            topk_ids=validated_ids,
-            num_tokens_global=num_tokens_global,
-            max_num_tokens_per_gpu=max_num_tokens_per_gpu,
-            do_finalize=do_finalize,
-            enable_pdl=enable_pdl,
+            w.w13_weight,
+            w.w2_weight,
+            w.w13_weight_scale_inv,
+            w.w2_weight_scale_inv,
+            validated_ids,
+            validated_weights,
+            int(getattr(w, "ep_rank", 0)) * num_local_experts,
+            int(getattr(w, "ep_size", 1)) > 1,
         )
 
     @register_kernel(

@@ -49,63 +49,12 @@ def test_gluon_block_fp8_dequantize_matches_torch() -> None:
     torch.testing.assert_close(actual.float(), expected, rtol=0.005, atol=0.005)
 
 
-def test_gluon_block_fp8_large_batch_uses_bf16_prefill(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import tokenspeed_kernel.ops.moe.gluon as gluon_moe
-    from tokenspeed_kernel.ops.moe.gluon import (
-        gluon_fp8_block_precomputed_moe_apply,
-    )
-
-    num_tokens = 4097
-    weights = torch.nn.Module()
-    weights.w13_weight = torch.empty(
-        1, 1024, 512, device="cuda", dtype=torch.float8_e4m3fn
-    )
-    weights.w2_weight = torch.empty(
-        1, 512, 512, device="cuda", dtype=torch.float8_e4m3fn
-    )
-    weights.w13_weight_scale_inv = torch.ones(1, 8, 4, device="cuda")
-    weights.w2_weight_scale_inv = torch.ones(1, 4, 4, device="cuda")
-    weights.w13_weight_prefill_bf16 = torch.empty(
-        1, 1024, 512, device="cuda", dtype=torch.bfloat16
-    )
-    weights.w2_weight_prefill_bf16 = torch.empty(
-        1, 512, 512, device="cuda", dtype=torch.bfloat16
-    )
-    weights.ep_size = 1
-    weights.activation = "swiglu"
-    weights.swiglu_arg = SimpleNamespace(alpha=1.0, limit=7.0)
-    weights.swiglu_beta = 0.0
-    weights.w13_input_layout = "concatenated"
-    x = torch.empty(num_tokens, 512, device="cuda", dtype=torch.bfloat16)
-    topk_ids = torch.zeros(num_tokens, 1, device="cuda", dtype=torch.int32)
-    topk_weights = torch.ones(num_tokens, 1, device="cuda")
-    sentinel = torch.full_like(x, 3.0)
-
-    def fake_bf16_apply(*args, **kwargs):
-        assert args[2].w13_weight is weights.w13_weight_prefill_bf16
-        assert args[2].w2_weight is weights.w2_weight_prefill_bf16
-        return sentinel
-
-    monkeypatch.setattr(gluon_moe, "gluon_bf16_precomputed_moe_apply", fake_bf16_apply)
-    actual = gluon_fp8_block_precomputed_moe_apply(
-        {"activation": "swiglu"},
-        x,
-        weights,
-        torch.empty(num_tokens, 1, device="cuda"),
-        topk_weights=topk_weights,
-        topk_ids=topk_ids,
-    )
-    assert actual is sentinel
-
-
-def test_gluon_block_fp8_medium_batch_uses_exact_mfma(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("num_tokens", [33, 4096, 4097, 16384])
+def test_gluon_block_fp8_batches_above_decode_use_exact_mfma(
+    monkeypatch: pytest.MonkeyPatch, num_tokens: int
 ) -> None:
     import tokenspeed_kernel.ops.moe.gluon as gluon_moe
 
-    num_tokens = 64
     weights = torch.nn.Module()
     weights.w13_weight = torch.empty(
         1, 1024, 512, device="cuda", dtype=torch.float8_e4m3fn

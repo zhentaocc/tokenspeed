@@ -7735,7 +7735,7 @@ _CASES = [
             _moe_apply_fp8_block,
             512,
             "gluon_fp8_block_precomputed_moe_apply",
-            "gluon_fp8_moe_weights",
+            None,
         ),
     ),
 ]
