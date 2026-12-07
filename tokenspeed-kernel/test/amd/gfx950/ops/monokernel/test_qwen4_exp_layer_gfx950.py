@@ -1288,10 +1288,11 @@ def _dequantized(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
         [((999,),), ((999, 2998, 64, 1203, 37, 1500, 400, 2050),)],
     ),
 )
-def test_fp8_experts_equal_their_dequantized_bf16_experts(geo, lengths):
-    """A layer with block-FP8 routed experts computes and writes exactly what
-    it does with the BF16 experts of their values ``bf16(float(fp8) *
-    scale)``, the values TokenSpeed's block-FP8 MoE kernels multiply."""
+def test_fp8_experts_match_their_dequantized_bf16_experts(geo, lengths):
+    """A layer with block-FP8 routed experts writes what it writes with the
+    BF16 experts of their values ``bf16(float(fp8) * scale)``: the caches
+    exactly, and the output to BF16 roundings (the FP8 stages scale each K
+    block's FP32 sum, without rounding the weights to BF16)."""
     WIDTH = geo.width
     rows, page, max_pos = len(lengths), 256, 4096
     g = torch.Generator().manual_seed(40 + rows)
@@ -1373,7 +1374,12 @@ def test_fp8_experts_equal_their_dequantized_bf16_experts(geo, lengths):
     fp8, bf16 = run(fp8_tensors), run(bf16_tensors)
     assert torch.isfinite(fp8["h_out"].float()).all()
     for name in fp8:
-        assert _same(fp8[name], bf16[name]), name
+        if name == "h_out":
+            got, want = fp8[name].float(), bf16[name].float()
+            torch.testing.assert_close(got, want, atol=0.05, rtol=0.02)
+            assert (got - want).abs().mean() < 1e-3
+        else:
+            assert _same(fp8[name], bf16[name]), name
 
 
 # Requests' first verified positions are block-aligned and not, and before

@@ -49,10 +49,14 @@ Routing (M3 and :func:`moe.routing`) and the block output are as in
 
 Block-FP8 routed experts (E4M3 ``w13`` / ``w2`` with one FP32 scale per
 128 x 128 block, TokenSpeed's ``gluon_fp8_block_precomputed_moe_apply``
-checkpoints) run the same stages: each weight tile widens in registers to
-``bf16(float(value) * scale)``, the value TokenSpeed's exact block-FP8 MFMA
-path computes, right before its MFMA. The loads stay FP8, so the stages
-stream half the bytes of BF16 experts. The shared expert stays BF16, so
+checkpoints) run the same stages: each weight tile widens exactly to BF16
+in registers (every E4M3 value is a BF16 value), and each 128-value K
+block's MFMA sum is multiplied by its FP32 scale in FP32, as TokenSpeed's
+block-FP8 warp-decode MoE scales in FP32. (Widening to ``bf16(value *
+scale)`` first, as the exact block-FP8 MFMA prefill path does, rounds every
+weight to BF16 and lowered Qwen4-35B-A3B's MTP acceptance at one request
+from 3.3 to 3.0 tokens per step.) The loads stay FP8, so the stages stream
+half the bytes of BF16 experts. The shared expert stays BF16, so
 M5 orders the chains routed first, then the shared ones
 (:func:`moe.split_chain_rows`): a chain group then loads one type, except
 at most one group that holds both.
@@ -176,13 +180,13 @@ def _up_scales(weights, expert, q, PLAN: gl.constexpr):
     """The block-FP8 scales of one M4 unit's chain steps (:func:`_up_tiles`
     of block ``q`` of ``expert``): step ``i`` reads K block ``i`` (4 split
     waves of 32 values), and its columns 0-15 the gate rows' scale row, 16-31
-    the up rows'. One ``[32]`` vector per step, in the B tiles' column
+    the up rows'. One ``[32]`` vector per step, in the MFMA result's column
     layout."""
     HIDDEN: gl.constexpr = schedule.dims(PLAN).hidden
     INTER: gl.constexpr = schedule.dims(PLAN).inter
     KB: gl.constexpr = HIDDEN // 128
-    bl: gl.constexpr = bf16.b_layout(4, 2)
-    n = gl.arange(0, 32, gl.SliceLayout(0, gl.SliceLayout(1, bl)))
+    ml: gl.constexpr = bf16.mfma_layout(4, 2)
+    n = gl.arange(0, 32, gl.SliceLayout(0, gl.SliceLayout(1, ml)))
     row = (gl.where(n < 16, 0, INTER) + q * COLUMNS) // 128
     base = weights.w13_s + (expert.to(gl.int64) * (2 * INTER // 128) + row) * KB
     scales = ()
@@ -192,13 +196,22 @@ def _up_scales(weights, expert, q, PLAN: gl.constexpr):
 
 
 @gluon.jit
-def _dequant_up(tiles, scales):
-    """M4's FP8 B tiles ``[4, 32, 32]`` as BF16 ``bf16(value * scale)``."""
-    out = ()
+def _scaled_gemv(x_smem, tiles, scales, FIRST: gl.constexpr):
+    """``bf16.gemv`` of row ``FIRST`` and an M4 unit's FP8 tiles ``[4, 32,
+    32]``, one per 128-value K block: each block's MFMA sum of the tile's
+    values (every E4M3 value is a BF16 value), times its columns' scales
+    (:func:`_up_scales`) in FP32."""
+    SPLIT: gl.constexpr = tiles[0].shape[0]
+    NW: gl.constexpr = tiles[0].shape[2] // 16
+    al: gl.constexpr = bf16.a_layout(SPLIT, NW)
+    ml: gl.constexpr = bf16.mfma_layout(SPLIT, NW)
+    zero = gl.zeros([SPLIT, 16, 16 * NW], gl.float32, ml)
+    acc = zero
     for i in gl.static_range(len(tiles)):
-        s = gl.expand_dims(gl.expand_dims(scales[i], 0), 1)
-        out += ((tiles[i].to(gl.float32) * s).to(gl.bfloat16),)
-    return out
+        a = bf16._a_tile(x_smem, i * SPLIT, FIRST, 1, SPLIT, al)
+        block = gl.amd.cdna4.mfma(a, tiles[i].to(gl.bfloat16), zero)
+        acc += block * gl.expand_dims(gl.expand_dims(scales[i], 0), 1)
+    return mx.gemv_result(acc, 1)
 
 
 @gluon.jit
@@ -272,9 +285,7 @@ def _row_up_stage(mb, task, weights, X: gl.constexpr):
                 scales += (_up_scales(weights, expert, q + j * PER, mb.plan),)
             gl.amd.hint.sched_barrier()
             for j in gl.static_range(ROW_BLOCKS):
-                out = bf16.gemv(
-                    x_smem, _dequant_up(loaded8[j], scales[j]), FIRST=0, ROWS=1
-                )
+                out = _scaled_gemv(x_smem, loaded8[j], scales[j], 0)
                 pair = (rank * INTER + (q + j * PER) * COLUMNS) // 2
                 mx.put_bf16(mb, "dnb", pair, gl.reshape(_swiglu(out, False), [16]))
         else:
@@ -337,10 +348,10 @@ def _rows_up_stage(mb, task, weights, X: gl.constexpr):
             if FP8:
                 scales += (_up_scales(weights, expert, q, mb.plan),)
         for u in gl.static_range(R):
-            tiles = loaded[u]
             if FP8:
-                tiles = _dequant_up(tiles, scales[u])
-            out = bf16.gemv(x_smem, tiles, FIRST=u, ROWS=1)
+                out = _scaled_gemv(x_smem, loaded[u], scales[u], u)
+            else:
+                out = bf16.gemv(x_smem, loaded[u], FIRST=u, ROWS=1)
             gl.amd.hint.sched_barrier()
             if u + 2 < R:
                 expert = _expert(routes, rank, u + 2)
@@ -417,7 +428,8 @@ def _down_tiles(
     RANKS: gl.constexpr = D.ranks
     FP8: gl.constexpr = weights.w2.dtype.element_ty == gl.float8e4nv
     KIND: gl.constexpr = _group_kind(FP8, group, R, TOP_K)
-    bl: gl.constexpr = _batch_layouts(gl.num_warps())[2]
+    NW: gl.constexpr = gl.num_warps()
+    bl: gl.constexpr = _batch_layouts(NW)[2]
     cb = group * 16 + gl.arange(0, 16, gl.SliceLayout(1, gl.SliceLayout(2, bl)))
     kb = gl.arange(0, 32, gl.SliceLayout(0, gl.SliceLayout(2, bl)))
     nb = gl.arange(0, 16, gl.SliceLayout(0, gl.SliceLayout(1, bl)))
@@ -431,10 +443,15 @@ def _down_tiles(
     shared = used & (rank >= TOP_K)
     routed_base = weights.w2 + eb.to(gl.int64)[:, None, None] * (HIDDEN * INTER) + rows
     shared_base = weights.shared_dn + rows
-    # The routed chains' scales of each K block of their 16 hidden columns.
-    scale_base = weights.w2_s + (
-        eb.to(gl.int64) * (HIDDEN // 128) + task * 16 // 128
-    ) * (INTER // 128)
+    # The routed chains' scales of each K block of their 16 hidden columns,
+    # in the MFMA result's chain layout (1 for the shared chains).
+    sl: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, _batch_layouts(NW)[0]))
+    if FP8:
+        scale_base = gl.convert_layout(
+            weights.w2_s
+            + (eb.to(gl.int64) * (HIDDEN // 128) + task * 16 // 128) * (INTER // 128),
+            sl,
+        )
     if KIND == ROUTED:
         # Every chain routed: unmasked FP8 loads.
         scales = ()
@@ -449,9 +466,10 @@ def _down_tiles(
             tiles += (gl.load(shared_base + i * 32, mask=shared[:, None, None]),)
     elif KIND == MIXED:
         # Two loads, each masked to its chains (the other's lanes hold 0).
+        routed_s = gl.convert_layout(routed, sl)
         scales = ()
         for j in gl.static_range(INTER // 128):
-            scales += (gl.load(scale_base + j, mask=routed, other=0.0),)
+            scales += (gl.load(scale_base + j, mask=routed_s, other=1.0),)
         tiles = ()
         for i in gl.static_range(INTER // 32):
             tiles += (
@@ -480,17 +498,15 @@ def _down_tiles(
 @gluon.jit
 def _down_tile(tile, KIND: gl.constexpr):
     """A :func:`_down_tiles` tile as the BF16 B operand: a BF16 tile itself,
-    an FP8 tile ``bf16(value * scale)``, and a ``MIXED`` tile that of its
-    routed chains or the shared chains' BF16 values (a chain's other load
-    holds 0, so the sum is exactly one of them)."""
+    an FP8 tile's values (every E4M3 value is a BF16 value; the chain group
+    scales its sums), and a ``MIXED`` tile its routed chains' FP8 values or
+    the shared chains' BF16 values (a chain's other load holds 0, so the sum
+    is exactly one of them)."""
     if KIND == ROUTED:
-        fp8, scale = tile
-        s = gl.expand_dims(gl.expand_dims(scale, 1), 2)
-        b = (fp8.to(gl.float32) * s).to(gl.bfloat16)
+        b = tile[0].to(gl.bfloat16)
     elif KIND == MIXED:
-        fp8, shared, scale = tile
-        s = gl.expand_dims(gl.expand_dims(scale, 1), 2)
-        b = (fp8.to(gl.float32) * s + shared.to(gl.float32)).to(gl.bfloat16)
+        fp8, shared, _ = tile
+        b = (fp8.to(gl.float32) + shared.to(gl.float32)).to(gl.bfloat16)
     else:
         b = tile
     return b
@@ -563,7 +579,9 @@ def _down_chain_group(
 ):
     """The rank-batched MFMA chain of chains ``16 group ..``: each chain's
     intermediate (LDS rows of :func:`_down_inputs`, broadcast to every MFMA
-    row) times its tiles."""
+    row) times its tiles. With FP8 routed chains each 128-value K block's
+    sum is multiplied by the chain's scale of the block in FP32 (1 for a
+    shared chain of a ``MIXED`` group)."""
     mma: gl.constexpr = _batch_layouts(gl.num_warps())[0]
     al: gl.constexpr = _batch_layouts(gl.num_warps())[1]
     a_full = gl.zeros([16, 16, 32], gl.bfloat16, al)
@@ -576,7 +594,15 @@ def _down_chain_group(
         else:
             x = hi.slice((i - 16) * 32, 32, 1).load(gl.SliceLayout(1, al))
         a, _ = gl.broadcast(gl.expand_dims(x, 1), a_full)
-        acc = gl.amd.cdna4.mfma(a, _down_tile(tiles[i], KIND), acc)
+        if KIND == ROUTED or KIND == MIXED:
+            if i % 4 == 0:
+                block = gl.zeros([16, 16, 16], gl.float32, mma)
+            block = gl.amd.cdna4.mfma(a, _down_tile(tiles[i], KIND), block)
+            if i % 4 == 3:
+                scale = tiles[i][len(tiles[i]) - 1]
+                acc += block * gl.expand_dims(gl.expand_dims(scale, 1), 2)
+        else:
+            acc = gl.amd.cdna4.mfma(a, _down_tile(tiles[i], KIND), acc)
     return acc
 
 
