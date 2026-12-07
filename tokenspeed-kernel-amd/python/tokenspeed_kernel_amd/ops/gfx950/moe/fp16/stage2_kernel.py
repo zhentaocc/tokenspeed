@@ -95,6 +95,9 @@ def gluon_bf16_moe_stage2_kernel(
     # Per-channel FP8 weights and per-row FP8 activations: widen raw codes,
     # apply both scales after the dot, and leave route weighting to the combine.
     CHANNEL_FP8: gl.constexpr,
+    # Exact block-FP8 only: copy compact weight bytes straight into a
+    # double-buffered LDS ring and dequantize them in registers before the dot.
+    FP8_ASYNC: gl.constexpr = False,
 ):
     pid = gl.program_id(axis=0)
     num_pid_n = gl.cdiv(N, BLOCK_N)
@@ -111,11 +114,17 @@ def gluon_bf16_moe_stage2_kernel(
 
     # A 16-row sparse tile owns exactly one MFMA row. Keep all four waves on
     # N instead of allocating a second, empty MFMA row as the dense tile does.
+    # The compact-FP8 pipeline dequantizes B in registers, so it also keeps
+    # all waves on N: a second wave row would dequantize every B value twice.
     mfma_layout: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4,
         instr_shape=[16, 16, 32],
         transposed=True,
-        warps_per_cta=([1, NUM_WARPS] if BLOCK_M == 16 else [2, NUM_WARPS // 2]),
+        warps_per_cta=(
+            [1, NUM_WARPS]
+            if BLOCK_M == 16 or (WEIGHT_FP8 and FP8_ASYNC)
+            else [2, NUM_WARPS // 2]
+        ),
     )
     dot_a_layout: gl.constexpr = gl.DotOperandLayout(
         operand_index=0, parent=mfma_layout, k_width=8
@@ -127,18 +136,33 @@ def gluon_bf16_moe_stage2_kernel(
     gload_a: gl.constexpr = gl.BlockedLayout(
         [1, 8], [512 // BLOCK_K, BLOCK_K // 8], [NUM_WARPS, 1], [1, 0]
     )
-    gload_b: gl.constexpr = gl.BlockedLayout(
-        [8, 1], [BLOCK_K // 8, 512 // BLOCK_K], [1, NUM_WARPS], [0, 1]
-    )
+    if WEIGHT_FP8 and FP8_ASYNC:
+        # Direct-to-LDS byte loads require a full 16-byte vector per thread.
+        gload_b: gl.constexpr = gl.BlockedLayout(
+            [16, 1], [BLOCK_K // 16, 1024 // BLOCK_K], [1, NUM_WARPS], [0, 1]
+        )
+        shared_b: gl.constexpr = gl.SwizzledSharedLayout(16, 2, 8, order=[0, 1])
+    else:
+        gload_b: gl.constexpr = gl.BlockedLayout(
+            [8, 1], [BLOCK_K // 8, 512 // BLOCK_K], [1, NUM_WARPS], [0, 1]
+        )
+        shared_b: gl.constexpr = gl.SwizzledSharedLayout(8, 2, 8, order=[0, 1])
     shared_a: gl.constexpr = gl.SwizzledSharedLayout(8, 2, 8, order=[1, 0])
-    shared_b: gl.constexpr = gl.SwizzledSharedLayout(8, 2, 8, order=[0, 1])
 
+    NBUF: gl.constexpr = 2 if WEIGHT_FP8 and FP8_ASYNC else 1
     smem_a = gl.allocate_shared_memory(
         gl.bfloat16 if CHANNEL_FP8 else a_ptr.dtype.element_ty,
-        [1, BLOCK_M, BLOCK_K],
+        [NBUF, BLOCK_M, BLOCK_K],
         shared_a,
     )
-    smem_b = gl.allocate_shared_memory(gl.bfloat16, [1, BLOCK_K, BLOCK_N], shared_b)
+    if WEIGHT_FP8 and FP8_ASYNC:
+        smem_b = gl.allocate_shared_memory(
+            b_ptr.dtype.element_ty, [NBUF, BLOCK_K, BLOCK_N], shared_b
+        )
+    else:
+        smem_b = gl.allocate_shared_memory(
+            gl.bfloat16, [NBUF, BLOCK_K, BLOCK_N], shared_b
+        )
 
     # ---- Per-slot A-row gather: inter_row = token * topk + slot --------
     am_layout: gl.constexpr = gl.SliceLayout(1, gload_a)
@@ -168,56 +192,100 @@ def gluon_bf16_moe_stage2_kernel(
     A_K_STEP = BLOCK_K * stride_ak
     B_K_STEP = BLOCK_K * stride_bk
 
-    # ---- Single-buffered K-loop (short K; memory-bound epilogue) -------
     num_k = gl.cdiv(K, BLOCK_K)
-    for k in range(num_k):
-        if CHANNEL_FP8:
-            # Register widening preserves raw codes and the BF16 shared layout;
-            # it does not attempt an unsupported eight-byte async vector.
-            a_codes = gl.load(
-                a_base + a_offsets + k * A_K_STEP, mask=token_mask[:, None], other=0.0
-            )
-            smem_a.index(0).store(a_codes.to(gl.bfloat16))
-            smem_b.index(0).store(
-                gl.load(b_base + b_off + k * B_K_STEP).to(gl.bfloat16)
-            )
-        else:
+    if WEIGHT_FP8 and FP8_ASYNC:
+        # ---- Compact FP8 ring: prefetch k+1 while tile k is dequantized --
+        # One 128x128 scale block covers each (BLOCK_K, BLOCK_N) tile.
+        scale_base = (
+            b_scale_ptr
+            + off_experts * stride_bse
+            + (pid_n * BLOCK_N // 128) * stride_bsn
+        )
+        cdna4_async_copy.buffer_load_to_shared(
+            smem_a.index(0), a_base, a_offsets, mask=token_mask[:, None]
+        )
+        cdna4_async_copy.buffer_load_to_shared(smem_b.index(0), b_base, b_off)
+        cdna4_async_copy.commit_group()
+        for k in range(num_k - 1):
+            l_idx = k % 2
+            g_idx = 1 - l_idx
             cdna4_async_copy.buffer_load_to_shared(
-                smem_a.index(0),
+                smem_a.index(g_idx),
                 a_base,
-                a_offsets + k * A_K_STEP,
+                a_offsets + (k + 1) * A_K_STEP,
                 mask=token_mask[:, None],
             )
-        if CHANNEL_FP8:
-            pass
-        elif WEIGHT_FP8:
-            if BLOCK_N <= 128 and 128 % BLOCK_N == 0 and 128 % BLOCK_K == 0:
-                scale_offset = (
-                    off_experts * stride_bse
-                    + (pid_n * BLOCK_N // 128) * stride_bsn
-                    + (k * BLOCK_K // 128) * stride_bsk
-                )
-                scale = gl.load(b_scale_ptr + scale_offset)
-            else:
-                scale_offsets = (
-                    off_experts * stride_bse
-                    + (offs_bn[None, :] // 128) * stride_bsn
-                    + ((k * BLOCK_K + offs_bk[:, None]) // 128) * stride_bsk
-                )
-                scale = gl.load(b_scale_ptr + scale_offsets)
-            b_fp8 = gl.load(b_base + b_off + k * B_K_STEP).to(
-                gl.float8e4nv, bitcast=True
-            )
-            smem_b.index(0).store((b_fp8.to(gl.float32) * scale).to(gl.bfloat16))
-        else:
             cdna4_async_copy.buffer_load_to_shared(
-                smem_b.index(0), b_base, b_off + k * B_K_STEP
+                smem_b.index(g_idx), b_base, b_off + (k + 1) * B_K_STEP
             )
-        cdna4_async_copy.commit_group()
+            cdna4_async_copy.commit_group()
+            cdna4_async_copy.wait_group(1)
+            scale = gl.load(scale_base + (k * BLOCK_K // 128) * stride_bsk)
+            a = smem_a.index(l_idx).load(dot_a_layout)
+            b_fp8 = (
+                smem_b.index(l_idx).load(dot_b_layout).to(gl.float8e4nv, bitcast=True)
+            )
+            b = (b_fp8.to(gl.float32) * scale).to(gl.bfloat16)
+            acc = gl.amd.cdna3.mfma(a, b, acc)
         cdna4_async_copy.wait_group(0)
-        a = smem_a.index(0).load(dot_a_layout)
-        b = smem_b.index(0).load(dot_b_layout)
+        l_idx = (num_k - 1) % 2
+        scale = gl.load(scale_base + ((num_k - 1) * BLOCK_K // 128) * stride_bsk)
+        a = smem_a.index(l_idx).load(dot_a_layout)
+        b_fp8 = smem_b.index(l_idx).load(dot_b_layout).to(gl.float8e4nv, bitcast=True)
+        b = (b_fp8.to(gl.float32) * scale).to(gl.bfloat16)
         acc = gl.amd.cdna3.mfma(a, b, acc)
+    else:
+        # ---- Single-buffered K-loop (short K; memory-bound epilogue) ---
+        for k in range(num_k):
+            if CHANNEL_FP8:
+                # Register widening preserves raw codes and the BF16 shared layout;
+                # it does not attempt an unsupported eight-byte async vector.
+                a_codes = gl.load(
+                    a_base + a_offsets + k * A_K_STEP,
+                    mask=token_mask[:, None],
+                    other=0.0,
+                )
+                smem_a.index(0).store(a_codes.to(gl.bfloat16))
+                smem_b.index(0).store(
+                    gl.load(b_base + b_off + k * B_K_STEP).to(gl.bfloat16)
+                )
+            else:
+                cdna4_async_copy.buffer_load_to_shared(
+                    smem_a.index(0),
+                    a_base,
+                    a_offsets + k * A_K_STEP,
+                    mask=token_mask[:, None],
+                )
+            if CHANNEL_FP8:
+                pass
+            elif WEIGHT_FP8:
+                if BLOCK_N <= 128 and 128 % BLOCK_N == 0 and 128 % BLOCK_K == 0:
+                    scale_offset = (
+                        off_experts * stride_bse
+                        + (pid_n * BLOCK_N // 128) * stride_bsn
+                        + (k * BLOCK_K // 128) * stride_bsk
+                    )
+                    scale = gl.load(b_scale_ptr + scale_offset)
+                else:
+                    scale_offsets = (
+                        off_experts * stride_bse
+                        + (offs_bn[None, :] // 128) * stride_bsn
+                        + ((k * BLOCK_K + offs_bk[:, None]) // 128) * stride_bsk
+                    )
+                    scale = gl.load(b_scale_ptr + scale_offsets)
+                b_fp8 = gl.load(b_base + b_off + k * B_K_STEP).to(
+                    gl.float8e4nv, bitcast=True
+                )
+                smem_b.index(0).store((b_fp8.to(gl.float32) * scale).to(gl.bfloat16))
+            else:
+                cdna4_async_copy.buffer_load_to_shared(
+                    smem_b.index(0), b_base, b_off + k * B_K_STEP
+                )
+            cdna4_async_copy.commit_group()
+            cdna4_async_copy.wait_group(0)
+            a = smem_a.index(0).load(dot_a_layout)
+            b = smem_b.index(0).load(dot_b_layout)
+            acc = gl.amd.cdna3.mfma(a, b, acc)
 
     # ---- Routed-weight scale + scatter to partials[token, slot, n] -----
     cm_layout: gl.constexpr = gl.SliceLayout(1, mfma_layout)
@@ -323,8 +391,12 @@ def invoke_stage2(
     atomic: bool | None = None,
     expert_parallel: bool = False,
     w2_scale: torch.Tensor | None = None,
+    fp8_async: bool = False,
 ):
     """Launch bf16 MoE stage 2 (down GEMM + routed weight) then reduce over topk.
+
+    ``fp8_async`` (exact block-FP8 only) streams compact weight bytes into a
+    double-buffered LDS ring instead of dequantizing them into BF16 LDS.
 
     ``atomic`` selects the decode atomic-accumulate path (``stage2_decode_kernel``),
     which drops the partials scratch + reduce by ``buffer_atomic_add``-ing each
@@ -339,6 +411,10 @@ def invoke_stage2(
         assert w2_scale.dtype == torch.float32
     else:
         assert w2.dtype == torch.bfloat16
+    if fp8_async:
+        assert weight_fp8, "fp8_async requires block-FP8 weights"
+        assert BLOCK_N <= 128 and 128 % BLOCK_N == 0
+        assert BLOCK_K <= 128 and 128 % BLOCK_K == 0
     assert out.dtype == torch.bfloat16
     assert sorted_weights.dtype == torch.float32
 
@@ -419,6 +495,7 @@ def invoke_stage2(
         NUM_WARPS=num_warps,
         WEIGHT_FP8=weight_fp8,
         CHANNEL_FP8=False,
+        FP8_ASYNC=fp8_async,
         num_warps=num_warps,
     )
 

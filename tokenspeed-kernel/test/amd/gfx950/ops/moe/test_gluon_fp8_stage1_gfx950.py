@@ -30,7 +30,11 @@ def _requires_gfx950() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
-def test_compact_fp8_stage1_graph_replay_matches_materialized_bf16() -> None:
+@pytest.mark.parametrize("fp8_async", [None, False], ids=["default", "sync"])
+@pytest.mark.parametrize("block_m", [16, 64])
+def test_compact_fp8_stage1_graph_replay_matches_materialized_bf16(
+    block_m: int, fp8_async: bool | None
+) -> None:
     _requires_gfx950()
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp8 import (
         gluon_fp8_block_dequantize,
@@ -42,7 +46,7 @@ def test_compact_fp8_stage1_graph_replay_matches_materialized_bf16() -> None:
 
     generator = torch.Generator(device="cuda").manual_seed(29)
     tokens, hidden, intermediate = 64, 4096, 512
-    experts, topk, block_m = 16, 8, 16
+    experts, topk = 16, 8
     activations = torch.randn(
         tokens,
         hidden,
@@ -115,6 +119,7 @@ def test_compact_fp8_stage1_graph_replay_matches_materialized_bf16() -> None:
         BLOCK_N=64,
         split_k=1,
         w1_scale=scale,
+        fp8_async=fp8_async,
     )
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -130,6 +135,7 @@ def test_compact_fp8_stage1_graph_replay_matches_materialized_bf16() -> None:
             BLOCK_N=64,
             split_k=1,
             w1_scale=scale,
+            fp8_async=fp8_async,
         )
     graph.replay()
     torch.cuda.synchronize()

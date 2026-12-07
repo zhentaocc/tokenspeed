@@ -108,11 +108,17 @@ def gluon_bf16_moe_stage1_kernel(
     # ---- MFMA + operand layouts (bf16: instr [16,16,32], k_width=8) ----
     # A 16-row sparse tile owns exactly one MFMA row. Keep all four waves on
     # N instead of allocating a second, empty MFMA row as the dense tile does.
+    # The compact-FP8 pipeline dequantizes B in registers, so it also keeps
+    # all waves on N: a second wave row would dequantize every B value twice.
     mfma_layout: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4,
         instr_shape=[16, 16, 32],
         transposed=True,
-        warps_per_cta=([1, NUM_WARPS] if BLOCK_M == 16 else [2, NUM_WARPS // 2]),
+        warps_per_cta=(
+            [1, NUM_WARPS]
+            if BLOCK_M == 16 or (WEIGHT_FP8 and FP8_ASYNC)
+            else [2, NUM_WARPS // 2]
+        ),
     )
     dot_a_layout: gl.constexpr = gl.DotOperandLayout(
         operand_index=0, parent=mfma_layout, k_width=8
@@ -415,9 +421,10 @@ def invoke_stage1(
       * ``1``            -> force this single-launch pipelined kernel.
       * ``> 1``          -> force split-K with that factor.
 
-    The default exact-FP8 16x64 decode tile uses a 128-wide compact-weight
-    pipeline. Passing ``fp8_async=False`` retains the legacy load path for
-    matched benchmarking.
+    The exact-FP8 16x64x128 and 64x64x64 tiles default to the compact-weight
+    pipeline (FP8 bytes copied straight to LDS, dequantized in registers).
+    Passing ``fp8_async=False`` retains the legacy load path for matched
+    benchmarking.
     """
     assert hidden_states.dtype == torch.bfloat16
     weight_fp8 = w1_scale is not None
@@ -426,7 +433,10 @@ def invoke_stage1(
         # reduction tile. Other stage-1 shapes retain their established tile.
         BLOCK_K = 128 if weight_fp8 and BLOCK_M == 16 and BLOCK_N == 64 else 64
     if fp8_async is None:
-        fp8_async = weight_fp8 and BLOCK_M == 16 and BLOCK_N == 64 and BLOCK_K == 128
+        fp8_async = weight_fp8 and (BLOCK_M, BLOCK_N, BLOCK_K) in (
+            (16, 64, 128),
+            (64, 64, 64),
+        )
     if weight_fp8:
         assert w1.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
         assert w1_scale.dtype == torch.float32

@@ -46,11 +46,11 @@ def _select_route_block_size(num_tokens: int, topk: int, num_experts: int) -> in
 def _select_exact_fp8_block_size(num_tokens: int, topk: int, num_experts: int) -> int:
     """Choose the routed-row tile for exact block-FP8 experts.
 
-    The 16-row tile runs stage 1 on the asynchronous compact-FP8 pipeline
-    (128-wide K tiles loaded straight to LDS), while the 32- and 64-row tiles
-    dequantize through registers. Below 28 average routes per expert the
-    compact pipeline wins; above it the 64-row tile reuses each expert tile
-    across more rows. Both tiles produce identical results.
+    Both tiles stream compact FP8 weights straight to LDS in stage 1 (16x64
+    with 128-wide K tiles, 64x64 with 64-wide K tiles); the 16-row tile also
+    does so in stage 2. Below about 28 average routes per expert the 16-row
+    tile wastes fewer padded rows; above it the 64-row tile reuses each
+    expert tile across more rows. Both tiles produce identical results.
     """
     if num_tokens * topk < 28 * num_experts:
         return 16
@@ -134,11 +134,13 @@ def gluon_fp8_block_exact_mfma_moe(
         intermediate,
         topk_ids.shape[1],
         BLOCK_M=block_m,
-        BLOCK_N=64 if block_m == 16 else 128,
+        BLOCK_N=64,
+        BLOCK_K=128 if block_m == 16 else 64,
         num_xcds=1 if block_m == 16 else 8,
         group_size_m=4 if block_m == 16 else 8,
         split_k=1,
         w1_scale=w13_scale,
+        fp8_async=True,
     )
     output_factory = torch.zeros if expert_parallel else torch.empty
     output = output_factory(
@@ -158,6 +160,7 @@ def gluon_fp8_block_exact_mfma_moe(
         BLOCK_K=128 if block_m == 16 else 64,
         expert_parallel=expert_parallel,
         w2_scale=w2_scale,
+        fp8_async=block_m == 16,
     )
     return output
 
