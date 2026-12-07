@@ -431,12 +431,30 @@ def _chain_rows(c, R: gl.constexpr, RANKS: gl.constexpr):
 
 
 @gluon.jit
-def _chain_values(table, c, R: gl.constexpr, RANKS: gl.constexpr):
-    """``table[c // RANKS, c % RANKS]`` (a :func:`routing` tensor) of each
-    chain ``c [16]``, in the layout of ``c``."""
+def split_chain_rows(c, R: gl.constexpr, TOP_K: gl.constexpr):
+    """``(valid, row, rank)`` of chain ``c`` in the split order: the routed
+    chains first (chain ``c < TOP_K R`` is rank ``c % TOP_K`` of row ``c //
+    TOP_K``), then each row's shared chain (rank ``TOP_K`` of row ``c - TOP_K
+    R``). A group of 16 chains then holds routed or shared chains only, but
+    at most one group."""
+    valid = c < R * (TOP_K + 1)
+    routed = c < R * TOP_K
+    row = gl.where(routed, c // TOP_K, gl.where(valid, c - R * TOP_K, 0))
+    rank = gl.where(routed, c % TOP_K, gl.where(valid, TOP_K, 0))
+    return valid, row, rank
+
+
+@gluon.jit
+def _chain_values(table, c, R: gl.constexpr, RANKS: gl.constexpr, SPLIT: gl.constexpr):
+    """``table[row, rank]`` (a :func:`routing` tensor) of each chain ``c
+    [16]`` (:func:`_chain_rows`, or with ``SPLIT`` :func:`split_chain_rows`),
+    in the layout of ``c``."""
     rl: gl.constexpr = table.type.layout
     cj = gl.convert_layout(c, gl.SliceLayout(0, rl))
-    _, row, rank = _chain_rows(cj, R, RANKS)
+    if SPLIT:
+        _, row, rank = split_chain_rows(cj, R, RANKS - 1)
+    else:
+        _, row, rank = _chain_rows(cj, R, RANKS)
     rr = gl.arange(0, table.shape[0], gl.SliceLayout(1, rl))[:, None]
     picked = gl.gather(table, gl.zeros_like(table.to(gl.int32)) + rank[None, :], 1)
     # A thread holds every row of its rank (rows in registers).
@@ -461,7 +479,7 @@ def _down_tiles(
     kb = gl.arange(0, 64, gl.SliceLayout(0, gl.SliceLayout(2, bl)))
     nb = gl.arange(0, 16, gl.SliceLayout(0, gl.SliceLayout(1, bl)))
     cb = group * 16 + rb
-    eb = _chain_values(experts, cb, R, RANKS)
+    eb = _chain_values(experts, cb, R, RANKS, False)
     used_b, _, rank_b = _chain_rows(cb, R, RANKS)
     routed = used_b & (rank_b < TOP_K)
     tile_base = gl.where(
@@ -503,7 +521,7 @@ def _down_scale_words(
     rw = gl.arange(0, 16, gl.SliceLayout(1, wl))
     col = gl.arange(0, 256, gl.SliceLayout(0, wl))[None, :]
     cw = group * 16 + rw
-    ew = _chain_values(experts, cw, R, RANKS)
+    ew = _chain_values(experts, cw, R, RANKS, False)
     used, _, rank = _chain_rows(cw, R, RANKS)
     run = (task // 2) * (W2_CELLS * 256 // 4)
     base = gl.where(
@@ -702,11 +720,20 @@ def _step_scales(run, byte, layout: gl.constexpr):
 
 @gluon.jit
 def down_epilogue(
-    mb, task, accs, routes, block, out, OUT: gl.constexpr, ROUND_ROUTED: gl.constexpr
+    mb,
+    task,
+    accs,
+    routes,
+    block,
+    out,
+    OUT: gl.constexpr,
+    ROUND_ROUTED: gl.constexpr,
+    SPLIT: gl.constexpr,
 ):
     """Every row of M5 task ``task`` from the chains' accumulators ``accs``
     (``[16 chains, 16, 16]`` FP32 each, MFMA row 0 used; chain ``c`` is rank
-    ``c % RANKS`` of row ``c // RANKS``). ``block`` is :func:`block_inputs`. The
+    ``c % RANKS`` of row ``c // RANKS``, or with ``SPLIT`` in
+    :func:`split_chain_rows` order). ``block`` is :func:`block_inputs`. The
     shared expert's output is rounded to BF16; with ``ROUND_ROUTED``, so is
     each routed expert's. The epilogue:
 
@@ -738,7 +765,10 @@ def down_epilogue(
         if ROUND_ROUTED:
             chains.slice(g * 16, 16, 0).store(rounded)
         else:
-            shared = (g * 16 + batch) % RANKS == TOP_K
+            if SPLIT:
+                shared = g * 16 + batch >= R * TOP_K
+            else:
+                shared = (g * 16 + batch) % RANKS == TOP_K
             chains.slice(g * 16, 16, 0).store(gl.where(shared, rounded, accs[g]))
     gl.barrier()
     sl: gl.constexpr = _stream_layout(NW)
@@ -750,7 +780,13 @@ def down_epilogue(
     )
     x = gl.arange(0, RP * 16, gl.SliceLayout(1, gl.SliceLayout(2, wl)))[:, None, None]
     n = gl.arange(0, 16, gl.SliceLayout(0, gl.SliceLayout(1, wl)))[None, None, :]
-    chain = gl.minimum((x // 16) * RANKS + x % 16, G - 1)
+    if SPLIT:
+        chain = gl.where(
+            x % 16 < TOP_K, (x // 16) * TOP_K + x % 16, R * TOP_K + x // 16
+        )
+    else:
+        chain = (x // 16) * RANKS + x % 16
+    chain = gl.minimum(chain, G - 1)
     window = gl.reshape(chains.gather(chain + 0 * n, 0), [RP, 16, 16])
     k = gl.arange(0, 16, gl.SliceLayout(0, gl.SliceLayout(2, window.type.layout)))
     k = k[None, :, None]
@@ -1391,5 +1427,5 @@ def _down_pass(
     x_view = inputs[0].reinterpret(gl.uint8, [8 * _chain_slots(R, RANKS), 64], flat)
     accs = _down_chains(x_view, inputs[1], inputs[3], loaded, task, R, mb.plan)
     mb.stamp("m5", trace.COMPUTED)
-    down_epilogue(mb, task, accs, routes, inputs[2], out, OUT, True)
+    down_epilogue(mb, task, accs, routes, inputs[2], out, OUT, True, False)
     mb.stamp("m5", trace.END)

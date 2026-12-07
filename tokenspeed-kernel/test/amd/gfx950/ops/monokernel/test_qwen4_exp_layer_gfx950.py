@@ -1279,12 +1279,13 @@ def _dequantized(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
 
 
 # Block-FP8 routed experts (the FP8 checkpoint's) at one row (M4's row
-# stage) and several (its rows stage, and M5's chain groups).
+# stage) and several (its rows stage, and M5's routed, shared and mixed
+# chain groups).
 @pytest.mark.parametrize(
     ("geo", "lengths"),
     _cases(
-        [(999,), (999, 2998, 64, 1203)],
-        [(999,), (999, 2998, 64, 1203, 37, 1500, 400, 2050)],
+        [((999,),), ((999, 2998, 64),), ((999, 2998, 64, 1203),)],
+        [((999,),), ((999, 2998, 64, 1203, 37, 1500, 400, 2050),)],
     ),
 )
 def test_fp8_experts_equal_their_dequantized_bf16_experts(geo, lengths):

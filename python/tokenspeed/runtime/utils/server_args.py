@@ -248,6 +248,10 @@ DECODE_MONOKERNEL_ARCHITECTURES = (
     "MuseSparkForConditionalGeneration",
     "Qwen4ExpForCausalLM",
     "Qwen4ExpForConditionalGeneration",
+    # Qwen4 MoE checkpoints (Qwen4-35B-A3B) run the Qwen4-Exp runtime and its
+    # monokernel layers.
+    "Qwen4MoeForCausalLM",
+    "Qwen4MoeForConditionalGeneration",
 )
 # Checkpoint architectures that run --dense-fp8-small-m's FP8 projections.
 DENSE_FP8_SMALL_M_ARCHITECTURES = ("MuseSparkForConditionalGeneration",)
