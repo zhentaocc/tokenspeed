@@ -36,6 +36,25 @@ from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.layers.attention.configs.base import AttnComponentSpec
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
+# The narrowest width a batched draft-tree verify packs (EAGLE-Harness
+# ``_BATCH_VERIFY_WIDTH_BUCKETS``); narrower widths run padded to it.
+PACKED_TREE_VERIFY_MIN_NODES = 4
+
+
+def tree_node_state_nodes(num_nodes: int) -> int:
+    """Node states per request a ReplaySSM draft tree of ``num_nodes`` nodes
+    keeps: the widest of its full and packed verify widths that verifies step
+    by step (``gdn_tree_verify_needs_node_states``), 0 if none does."""
+    from tokenspeed_kernel.ops.attention.gdn import gdn_tree_verify_needs_node_states
+
+    if gdn_tree_verify_needs_node_states(num_nodes):
+        return num_nodes
+    if num_nodes > PACKED_TREE_VERIFY_MIN_NODES and gdn_tree_verify_needs_node_states(
+        PACKED_TREE_VERIFY_MIN_NODES
+    ):
+        return PACKED_TREE_VERIFY_MIN_NODES
+    return 0
+
 
 @dataclass(kw_only=True)
 class LinearAttnConfig(AttnComponentSpec):
