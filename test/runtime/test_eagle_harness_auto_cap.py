@@ -45,7 +45,7 @@ ARMS = (4, 8, 16)
 def test_bandit_explores_widest_first_around_the_running_epoch() -> None:
     """Every arm runs once, widest first; the running (unscored) arm is
     never chosen again while others are unscored."""
-    bandit = CapBandit(ARMS)
+    bandit = CapBandit(ARMS, min_epochs=1)
     assert bandit.arms == [16, 8, 4] and bandit.current == 16
     # The first epoch's score lands while the second runs the same arm.
     bandit.record(16, 100.0)
@@ -59,7 +59,7 @@ def test_bandit_explores_widest_first_around_the_running_epoch() -> None:
 
 
 def test_bandit_switches_only_past_the_margin() -> None:
-    bandit = CapBandit(ARMS, alpha=1.0, margin=0.05, hold_epochs=100)
+    bandit = CapBandit(ARMS, alpha=1.0, margin=0.05, hold_epochs=100, min_epochs=1)
     for arm, score in ((16, 100.0), (8, 110.0), (4, 90.0)):
         bandit.record(arm, score)
     assert bandit.choose() == 8
@@ -81,16 +81,42 @@ def test_bandit_averages_scores() -> None:
 def test_bandit_probes_neighbours_alternately() -> None:
     """After ``hold_epochs`` decisions on the incumbent it runs a narrower
     neighbour, then the incumbent, then a wider neighbour."""
-    bandit = CapBandit(ARMS, hold_epochs=2)
+    bandit = CapBandit(ARMS, hold_epochs=2, min_epochs=1)
     for arm, score in ((16, 100.0), (8, 120.0), (4, 90.0)):
         bandit.record(arm, score)
     picks = [bandit.choose() for _ in range(9)]
     assert picks == [8, 8, 4, 8, 8, 16, 8, 8, 4]
     # At an end, the only neighbour.
-    edge = CapBandit(ARMS, hold_epochs=0)
+    edge = CapBandit(ARMS, hold_epochs=0, min_epochs=1)
     for arm, score in ((16, 90.0), (8, 100.0), (4, 120.0)):
         edge.record(arm, score)
     assert [edge.choose() for _ in range(2)] == [8, 8]
+
+
+def test_bandit_holds_the_widest_arm_for_min_epochs() -> None:
+    bandit = CapBandit(ARMS, min_epochs=3)
+    bandit.record(16, 100.0)
+    assert bandit.choose() == 16
+    bandit.record(16, 100.0)
+    assert bandit.choose() == 16
+    bandit.record(16, 100.0)
+    assert bandit.choose() == 8
+
+
+def test_bandit_retreats_to_the_safe_arm() -> None:
+    bandit = CapBandit(ARMS, min_epochs=1, hold_epochs=1)
+    bandit.record(16, 100.0)
+    assert bandit.choose() == 8
+    # Exploring, nothing held yet: back to the widest.
+    bandit.retreat()
+    assert bandit.current == 16
+    for arm, score in ((8, 120.0), (4, 90.0)):
+        bandit.record(arm, score)
+    assert bandit.choose() == 8
+    # A probe of the incumbent 8: back to it.
+    assert bandit.choose() == 4
+    bandit.retreat()
+    assert bandit.current == 8
 
 
 def test_bandit_refuses_bad_arguments() -> None:
@@ -98,6 +124,8 @@ def test_bandit_refuses_bad_arguments() -> None:
         CapBandit(())
     with pytest.raises(ValueError, match="alpha"):
         CapBandit(ARMS, alpha=0.0)
+    with pytest.raises(ValueError, match="min_epochs"):
+        CapBandit(ARMS, min_epochs=0)
     with pytest.raises(ValueError, match="not an arm"):
         CapBandit(ARMS).record(2, 1.0)
 
@@ -162,7 +190,7 @@ def test_auto_cap_settles_on_the_fastest_width() -> None:
     """Serving a batch of 7 (cost batch size 8) explores 16, 8, 4 and then
     holds 8, capping every live size of cost batch size 8 alone."""
     policy, clock = _FakePolicy(), _Clock()
-    auto = _auto(policy, clock, hold_epochs=100)
+    auto = _auto(policy, clock, hold_epochs=100, min_epochs=1)
     _serve(auto, policy, clock, 7, 8 * 6, extends=False)
     bandit = auto.bandits[8]
     # Clean rounds: 6 per epoch, past the first epoch's first round and the warmup.
@@ -216,10 +244,28 @@ def test_auto_cap_skips_rounds_another_source_caps() -> None:
 
 def test_auto_cap_arms_stay_under_the_base_cap() -> None:
     policy, clock = _FakePolicy(base_cap=8), _Clock()
-    auto = _auto(policy, clock)
+    auto = _auto(policy, clock, min_epochs=1)
     _serve(auto, policy, clock, 7, 8 * 4, extends=False)
     assert auto.bandits[8].arms == [8, 4]
     assert set(auto.bandits[8].scores) == {8, 4}
+
+
+def test_auto_cap_rare_batch_sizes_retreat_uncapped() -> None:
+    """A cost data batch size whose trial epoch is never booked (served
+    for a few rounds now and then) goes back to no cap; the one served keeps
+    its bandit's choice."""
+    policy, clock = _FakePolicy(), _Clock()
+    auto = _auto(policy, clock, min_epochs=1, hold_epochs=100)
+    # An epoch of batch 3 (cost batch size 4) books 16; it then tries 8.
+    _serve(auto, policy, clock, 3, 8, extends=False)
+    assert auto.bandits[4].current == 8 and policy.verify_cap[3] == 8
+    # Batch 7 alone from now on: past two decisions batch 3 is uncapped again.
+    _serve(auto, policy, clock, 7, 8 * 2, extends=False)
+    assert policy.verify_cap[3] == 8
+    _serve(auto, policy, clock, 7, 8, extends=False)
+    assert auto.bandits[4].current == 16
+    assert policy.verify_cap[3:6] == [WINDOW] * 3
+    assert auto.bandits[8].current == 8 and policy.verify_cap[7] == 8
 
 
 def test_auto_cap_refuses_short_epochs() -> None:
