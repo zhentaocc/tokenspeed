@@ -245,7 +245,7 @@ def test_bad_parameters_are_refused() -> None:
 # --- Device policy (GPU) ---
 
 
-def _policy(data=None) -> DevicePolicy:
+def _policy(data=None, device=torch.device("cuda")) -> DevicePolicy:
     return DevicePolicy(
         data or _costs(),
         verify_num=WINDOW,
@@ -257,7 +257,7 @@ def _policy(data=None) -> DevicePolicy:
         benchmark_config="/nonexistent",
         file_group=None,
         chain_width_table=(),
-        device=torch.device("cuda"),
+        device=device,
     )
 
 
@@ -316,6 +316,15 @@ def test_set_verify_cap_takes_the_least_source() -> None:
     assert policy._verify_cap.tolist() == [WINDOW, 4, WINDOW] + [8] * (n - 3)
     with pytest.raises(ValueError):
         policy.set_verify_cap([4] * (n - 1), source="a")
+
+
+@needs_gpu
+def test_refresh_and_caps_on_a_device_named_by_string() -> None:
+    """Serving names the policy's device by a string ("cuda:0")."""
+    policy = _policy(device="cuda:0")
+    policy.refresh_tables(_costs())
+    policy.set_verify_cap([4] * (policy.max_bs + 1), source="a")
+    assert policy._verify_cap.tolist() == [4] * (policy.max_bs + 1)
 
 
 @needs_gpu

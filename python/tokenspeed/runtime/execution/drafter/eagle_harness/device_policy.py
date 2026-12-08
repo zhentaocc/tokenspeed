@@ -851,7 +851,7 @@ class DevicePolicy:
         for name, src in tables.items():
             if src.numel() == 0:
                 continue
-            if self.device.type == "cuda":
+            if torch.device(self.device).type == "cuda":
                 # The caching host allocator keeps a pinned source until its copy ran.
                 src = src.pin_memory()
             getattr(self._tables, name).copy_(src, non_blocking=True)
@@ -872,7 +872,7 @@ class DevicePolicy:
         if caps == self.verify_cap:
             return
         src = torch.tensor(caps, dtype=torch.int32)
-        if self.device.type == "cuda":
+        if torch.device(self.device).type == "cuda":
             # The caching host allocator keeps a pinned source until its copy ran.
             src = src.pin_memory()
         self._verify_cap.copy_(src, non_blocking=True)
