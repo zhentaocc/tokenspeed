@@ -43,6 +43,35 @@ def _select_route_block_size(num_tokens: int, topk: int, num_experts: int) -> in
     return 64
 
 
+# Average routes per expert at which the exact block-FP8 path moves to the next
+# routed-row tile (16 -> 32 -> 64).
+_EXACT_FP8_TILE32_ROUTES = 14
+_EXACT_FP8_TILE64_ROUTES = 24
+
+# Exact block-FP8 launch parameters per routed-row tile.
+# Stage 1: (BLOCK_N, BLOCK_K, num_xcds, group_size_m), always compact-FP8 async.
+_EXACT_FP8_STAGE1 = {16: (64, 128, 1, 4), 32: (64, 128, 1, 4), 64: (64, 64, 1, 4)}
+# Stage 2: (BLOCK_N, BLOCK_K, fp8_async).
+_EXACT_FP8_STAGE2 = {16: (64, 128, True), 32: (128, 64, False), 64: (128, 64, False)}
+
+
+def _select_exact_fp8_block_size(num_tokens: int, topk: int, num_experts: int) -> int:
+    """Choose the routed-row tile for exact block-FP8 experts.
+
+    All three tiles stream compact FP8 weights straight to LDS in stage 1 with
+    every wave on N, so each wave dequantizes its weight slice once. Smaller
+    tiles waste fewer padded rows at low average routes per expert; larger
+    tiles reuse each expert weight tile across more rows. All tiles produce
+    identical results.
+    """
+    routes = num_tokens * topk
+    if routes < _EXACT_FP8_TILE32_ROUTES * num_experts:
+        return 16
+    if routes < _EXACT_FP8_TILE64_ROUTES * num_experts:
+        return 32
+    return 64
+
+
 def gluon_fp8_block_exact_mfma_moe(
     hidden_states: torch.Tensor,
     w13: torch.Tensor,
@@ -97,8 +126,10 @@ def gluon_fp8_block_exact_mfma_moe(
     block_m = (
         64
         if expert_parallel
-        else _select_route_block_size(num_tokens, topk_ids.shape[1], num_experts)
+        else _select_exact_fp8_block_size(num_tokens, topk_ids.shape[1], num_experts)
     )
+    s1_block_n, s1_block_k, s1_xcds, s1_group_m = _EXACT_FP8_STAGE1[block_m]
+    s2_block_n, s2_block_k, s2_async = _EXACT_FP8_STAGE2[block_m]
     sorted_ids, sorted_experts, sorted_weights, num_valid = moe_align_block_size_device(
         topk_ids,
         topk_weights,
@@ -120,11 +151,13 @@ def gluon_fp8_block_exact_mfma_moe(
         intermediate,
         topk_ids.shape[1],
         BLOCK_M=block_m,
-        BLOCK_N=64 if block_m == 16 else 128,
-        num_xcds=1 if block_m == 16 else 8,
-        group_size_m=4 if block_m == 16 else 8,
+        BLOCK_N=s1_block_n,
+        BLOCK_K=s1_block_k,
+        num_xcds=s1_xcds,
+        group_size_m=s1_group_m,
         split_k=1,
         w1_scale=w13_scale,
+        fp8_async=True,
     )
     output_factory = torch.zeros if expert_parallel else torch.empty
     output = output_factory(
@@ -140,10 +173,11 @@ def gluon_fp8_block_exact_mfma_moe(
         output,
         topk_ids.shape[1],
         BLOCK_M=block_m,
-        BLOCK_N=64 if block_m == 16 else 128,
-        BLOCK_K=128 if block_m == 16 else 64,
+        BLOCK_N=s2_block_n,
+        BLOCK_K=s2_block_k,
         expert_parallel=expert_parallel,
         w2_scale=w2_scale,
+        fp8_async=s2_async,
     )
     return output
 

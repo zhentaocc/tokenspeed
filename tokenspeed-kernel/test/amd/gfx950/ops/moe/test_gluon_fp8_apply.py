@@ -247,16 +247,24 @@ def test_gluon_block_fp8_decode_matches_torch(
     torch.testing.assert_close(actual.float(), expected, rtol=0.08, atol=0.04)
 
 
-def test_gluon_block_fp8_exact_mfma_matches_materialized_bf16() -> None:
+@pytest.mark.parametrize(("experts", "route_tile"), ((4, 64), (8, 32), (16, 16)))
+def test_gluon_block_fp8_exact_mfma_matches_materialized_bf16(
+    experts: int, route_tile: int
+) -> None:
+    """All routed-row tiles preserve exact BF16 arithmetic."""
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp8 import (
         gluon_fp8_block_dequantize,
         gluon_fp8_block_exact_mfma_moe,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.exact_mfma import (
+        _select_exact_fp8_block_size,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp16 import gluon_bf16_moe
 
     generator = torch.Generator(device="cuda").manual_seed(17)
     tokens, hidden, intermediate = 64, 512, 512
-    experts, topk = 4, 2
+    topk = 2
+    assert _select_exact_fp8_block_size(tokens, topk, experts) == route_tile
     x = torch.randn(
         tokens, hidden, device="cuda", dtype=torch.bfloat16, generator=generator
     )
@@ -302,10 +310,25 @@ def test_gluon_block_fp8_exact_mfma_matches_materialized_bf16() -> None:
 
 
 @pytest.mark.parametrize(
+    ("tokens", "route_tile"),
+    ((33, 16), (320, 16), (447, 16), (448, 32), (767, 32), (768, 64), (4096, 64)),
+)
+def test_gluon_block_fp8_exact_route_tile_switch(tokens: int, route_tile: int) -> None:
+    """256 experts, top-8: 32-row tiles from 14 and 64-row tiles from 24 routes per expert."""
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.exact_mfma import (
+        _select_exact_fp8_block_size,
+    )
+
+    assert _select_exact_fp8_block_size(tokens, 8, 256) == route_tile
+
+
+@pytest.mark.parametrize("fp8_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("block_m", [16, 32, 64])
+@pytest.mark.parametrize(
     ("block_n", "block_k"), ((64, 64), (64, 128), (128, 64), (128, 128))
 )
 def test_gluon_block_fp8_stage2_aligned_scale_matches_materialized_bf16(
-    block_n: int, block_k: int
+    block_n: int, block_k: int, block_m: int, fp8_async: bool
 ) -> None:
     """Aligned scale tiles preserve exact BF16 stage-2 arithmetic."""
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp8 import (
@@ -318,7 +341,7 @@ def test_gluon_block_fp8_stage2_aligned_scale_matches_materialized_bf16(
 
     generator = torch.Generator(device="cuda").manual_seed(23)
     tokens, hidden, intermediate = 64, 512, 512
-    experts, topk, block_m = 4, 2, 16
+    experts, topk = 4, 2
     inter = torch.randn(
         tokens * topk,
         intermediate,
@@ -372,6 +395,7 @@ def test_gluon_block_fp8_stage2_aligned_scale_matches_materialized_bf16(
         BLOCK_K=block_k,
         atomic=False,
         w2_scale=scale,
+        fp8_async=fp8_async,
     )
     invoke_stage2(
         inter,
