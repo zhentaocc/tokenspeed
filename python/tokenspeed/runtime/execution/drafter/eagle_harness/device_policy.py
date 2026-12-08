@@ -791,6 +791,8 @@ class DevicePolicy:
             envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.get(), max_bs, verify_num
         )
         self.verify_cap = list(self.base_verify_cap)
+        # Each source's caps (set_verify_cap; live costs' seeding, auto caps).
+        self._cap_sources: dict[str, list[int]] = {}
         self._verify_cap = torch.tensor(
             self.base_verify_cap, dtype=torch.int32, device=device
         )
@@ -854,14 +856,19 @@ class DevicePolicy:
                 src = src.pin_memory()
             getattr(self._tables, name).copy_(src, non_blocking=True)
 
-    def set_verify_cap(self, caps: list[int]) -> None:
-        """Each live batch size's verify width cap (index 0..max_bs; never above
-        the base cap), written on the current stream where it changed."""
+    def set_verify_cap(self, caps: list[int], *, source: str) -> None:
+        """``source``'s verify width cap per live batch size (index
+        0..max_bs): each batch size's cap is the least of every source's and
+        the base cap (``TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP``), written on the
+        current stream where it changed."""
         if len(caps) != len(self.verify_cap):
             raise ValueError(
                 f"{len(caps)} verify caps for {len(self.verify_cap)} sizes"
             )
-        caps = [min(c, b) for c, b in zip(caps, self.base_verify_cap)]
+        self._cap_sources[source] = list(caps)
+        caps = list(self.base_verify_cap)
+        for source_caps in self._cap_sources.values():
+            caps = [min(c, s) for c, s in zip(caps, source_caps)]
         if caps == self.verify_cap:
             return
         src = torch.tensor(caps, dtype=torch.int32)
