@@ -49,9 +49,6 @@ import sys
 
 import torch
 from tokenspeed_kernel.ops.attention.mha import mha_decode_with_kvcache
-from tokenspeed_kernel.ops.sampling.eagle_harness import (
-    eagle_harness_device_chain_available,
-)
 from tokenspeed_kernel.ops.attention.mha.flashinfer import (
     trtllm_batch_decode_with_kv_cache,
 )
@@ -59,6 +56,9 @@ from tokenspeed_kernel.ops.attention.tree import (
     tree_decode_attention,
     tree_decode_query_dtype,
     tree_window_attention,
+)
+from tokenspeed_kernel.ops.sampling.eagle_harness import (
+    eagle_harness_device_chain_available,
 )
 
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
