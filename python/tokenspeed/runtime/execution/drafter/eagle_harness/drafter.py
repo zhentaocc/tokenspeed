@@ -712,6 +712,7 @@ class EagleHarness(Eagle4):
                     if self._live is not None:
                         logger.info(
                             f"EAGLE-Harness live costs: {self._live.costs.summary()}"
+                            f" | tiers: {self._live.tiers()}"
                         )
         state = self._round
         if bs != self._live_rows:

@@ -301,17 +301,21 @@ def test_refresh_tables_in_place() -> None:
 
 
 @needs_gpu
-def test_set_verify_cap_never_above_the_base(monkeypatch) -> None:
+def test_set_verify_cap_takes_the_least_source() -> None:
+    """Each batch size's cap is the least of every source's and the base."""
     with envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.override("4:8"):
         policy = _policy()
     n = policy.max_bs + 1
     assert policy.base_verify_cap[:4] == [WINDOW] * 4 and policy.base_verify_cap[4] == 8
-    policy.set_verify_cap([4] * n)
+    policy.set_verify_cap([4] * n, source="a")
     assert policy._verify_cap.tolist() == [4] * n
-    policy.set_verify_cap([WINDOW] * n)
+    policy.set_verify_cap([WINDOW] * n, source="a")
     assert policy._verify_cap.tolist() == policy.base_verify_cap
+    policy.set_verify_cap([WINDOW, 4] + [WINDOW] * (n - 2), source="a")
+    policy.set_verify_cap([WINDOW] * 3 + [8] * (n - 3), source="b")
+    assert policy._verify_cap.tolist() == [WINDOW, 4, WINDOW] + [8] * (n - 3)
     with pytest.raises(ValueError):
-        policy.set_verify_cap([4] * (n - 1))
+        policy.set_verify_cap([4] * (n - 1), source="a")
 
 
 @needs_gpu
@@ -331,7 +335,8 @@ class _FakePolicy:
         self.caps: list[list[int]] = []
         self.refreshed: list[dict] = []
 
-    def set_verify_cap(self, caps):
+    def set_verify_cap(self, caps, *, source):
+        assert source == "live_costs_seed"
         self.caps.append(list(caps))
 
     def refresh_tables(self, cost_data):
@@ -373,6 +378,28 @@ def test_live_cost_rounds_seed_then_refresh() -> None:
     rounds.next_round()
     rounds.next_round()
     assert len(policy.refreshed) == 1 and rounds.refreshes == 1
+
+
+def test_live_cost_rounds_report_tiers() -> None:
+    """The tier each cost batch size's latest verify reads, from the applied
+    cost data: a corrected width-8 cost of 1.6x width 1 at batch 8 is LARGE."""
+    policy = _FakePolicy()
+    rounds = LiveCostRounds(
+        policy,
+        _costs(slope=0.2 / 7),
+        window=WINDOW,
+        refresh_rounds=1,
+        recorder=False,
+        file_group=None,
+    )
+    rounds.verify_layout(8, 8, 0)
+    rounds.verify_layout(1, 8, 5)
+    assert rounds.tiers() == "bs1 i5 state=1.20 SMALL bs8 i0 state=1.20 SMALL"
+    for _ in range(3):
+        rounds.costs.record(8, 4, 0, rounds.costs.offline_graph_cost(8, 4, 0))
+        rounds.costs.record(8, 8, 0, 1.6 * rounds.costs.offline_graph_cost(8, 8, 0))
+    rounds.next_round()
+    assert "bs8 i0 state=1.92 LARGE" in rounds.tiers()
 
 
 def test_live_cost_rounds_give_up_on_unreached_widths() -> None:

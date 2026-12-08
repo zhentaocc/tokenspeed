@@ -62,6 +62,15 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
     verify_graph_width,
 )
 
+from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (
+    _HUGE,
+    _LARGE,
+    _MEDIUM,
+    _SMALL,
+    _cost_state,
+    _cost_tier,
+)
+
 if TYPE_CHECKING:
     import torch.distributed as dist
 
@@ -72,6 +81,8 @@ if TYPE_CHECKING:
 __all__ = ["LiveCostRounds", "LiveCosts"]
 
 logger = logging.getLogger(__name__)
+
+_TIER_NAMES = {_SMALL: "SMALL", _MEDIUM: "MEDIUM", _LARGE: "LARGE", _HUGE: "HUGE"}
 
 
 @dataclass
@@ -322,8 +333,12 @@ class LiveCostRounds:
         self._free_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
         # Cost batch size -> the context group of its latest verify.
         self._last_group: dict[int, int] = {}
+        # Cost batch size -> the table interval of its latest verify.
+        self._last_interval: dict[int, int] = {}
         # (cost batch size, group) -> cap updates it seeded for.
         self._tries: dict[tuple[int, int], int] = {}
+        # The cost data the policy's tables hold.
+        self.applied = cost_data
 
     def verify_layout(self, bs: int, width: int, interval: int) -> None:
         """The next replay verifies ``bs`` live requests at ``width`` rows each
@@ -331,6 +346,7 @@ class LiveCostRounds:
         cost_bs = self.policy.cost_batch_size[bs]
         self._next = (cost_bs, width, interval)
         self._last_group[cost_bs] = self.costs.group(cost_bs, interval)
+        self._last_interval[cost_bs] = interval
 
     def replay(self, graph: torch.cuda.CUDAGraph) -> None:
         """Replay a decode graph, timed when ``verify_layout`` described it."""
@@ -368,17 +384,31 @@ class LiveCostRounds:
             lambda: self._decide(refresh), self.file_group
         )
         self.seeding = seeding
-        self.policy.set_verify_cap(caps)
+        self.policy.set_verify_cap(caps, source="live_costs_seed")
         if cost_data is None:
             return
         self.refreshes += 1
         try:
             self.policy.refresh_tables(cost_data)
+            self.applied = cost_data
             self.last_error = None
         except ValueError as exc:
             if str(exc) != self.last_error:
                 logger.warning(f"EAGLE-Harness live costs kept the last tables: {exc}")
             self.last_error = str(exc)
+
+    def tiers(self) -> str:
+        """``bs<N> i<interval> state=<cost state> <tier>`` per cost batch size
+        at its latest verify's interval, from the tables' cost data (the
+        load tier EAGLE-4's tree widths follow), for the round stats log."""
+        out = []
+        for cost_bs, interval in sorted(self._last_interval.items()):
+            cost = self.applied[cost_bs]
+            target = cost.intervals[min(interval, len(cost.intervals) - 1)][0]
+            state = _cost_state(target)
+            tier = _TIER_NAMES[_cost_tier(state, cost_bs)]
+            out.append(f"bs{cost_bs} i{interval} state={state:.2f} {tier}")
+        return " ".join(out)
 
     def _decide(self, refresh: bool) -> tuple[list[int], bool, dict | None]:
         """Rank 0: each live batch size's cap (its cost batch size's narrowest
