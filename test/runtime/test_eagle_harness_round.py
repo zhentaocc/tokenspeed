@@ -99,6 +99,9 @@ from tokenspeed.runtime.execution.tree_spec import (  # noqa: E402
 from tokenspeed.runtime.layers.attention.backends.base import (  # noqa: E402
     AttentionBackend,
 )
+from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (  # noqa: E402
+    TreeVerifyInputs,
+)
 from tokenspeed.runtime.layers.logits_processor import (  # noqa: E402
     LogitsProcessorOutput,
 )
@@ -720,8 +723,8 @@ def test_one_request_verifies_at_the_narrowest_width_holding_its_tree(
     """One request's next forward verifies at the narrowest of 8, 16 and the
     full window holding the round's ``verify_num`` nodes, which its finalize
     (late here) mirrors to the host; the window rows past that width hold no
-    node. Batches verify the full window. With round stats on, the drafter
-    logs the verify widths per ``verify_num``."""
+    node. A batch verifies every request at that width. With round stats on,
+    the drafter logs the verify widths per ``verify_num``."""
     # Trees of 6, 12 or 32 nodes; the steeper the bs=1 verify cost, the
     # smaller the trees.
     _write_cost_data(
@@ -736,7 +739,7 @@ def test_one_request_verifies_at_the_narrowest_width_holding_its_tree(
         rounds.capture((MAX_BS,))
     drafter = rounds.drafter
     assert drafter.decode_graph_query_capacities(1) == (8, 16, NODES)
-    assert drafter.decode_graph_query_capacities(2) == (2 * NODES,)
+    assert drafter.decode_graph_query_capacities(2) == (16, 32, 2 * NODES)
     rng = random.Random(3)
     widths = {}
     for _ in range(num_rounds):
@@ -764,10 +767,11 @@ def test_one_request_verifies_at_the_narrowest_width_holding_its_tree(
         "; verify " + " ".join(f"{n}@w{w} {c}" for (n, w), c in sorted(widths.items()))
     )
     drafter.complete_round()
-    width = drafter.prepare_decode_graph_token_layout(
+    rows = drafter.prepare_decode_graph_token_layout(
         rounds.decode_ctx(2), actual_bs=2, padded_bs=2
     )
-    assert width == 2 * NODES
+    verify_num = int(drafter.policy.verify_num.item())
+    assert rows == 2 * next(w for w in (8, 16, NODES) if w >= verify_num)
 
 
 @torch.inference_mode()
@@ -815,6 +819,114 @@ def test_a_narrower_verify_pads_its_outputs_to_the_window() -> None:
             ),
             NODES,
         )
+
+
+@torch.inference_mode()
+def test_a_narrower_verify_of_a_batch_pads_each_requests_rows() -> None:
+    """Several requests' narrower verify outputs, request-major, each gain
+    zero rows up to their window."""
+    bs, width = 3, 8
+    logits = torch.randn((bs * width, VOCAB), device="cuda")
+    ids = torch.arange(bs * width, device="cuda")
+    hidden = torch.randn((bs * width, HIDDEN), device="cuda", dtype=torch.bfloat16)
+    padded = pad_verify_rows(
+        LogitsProcessorOutput(
+            next_token_logits=logits, next_token_ids=ids, hidden_states=hidden
+        ),
+        bs * NODES,
+        num_requests=bs,
+    )
+    for row, full in (
+        (logits, padded.next_token_logits),
+        (ids, padded.next_token_ids),
+        (hidden, padded.hidden_states),
+    ):
+        assert full.shape == (bs * NODES, *row.shape[1:]) and full.dtype == row.dtype
+        full = full.view(bs, NODES, *row.shape[1:])
+        assert torch.equal(full[:, :width], row.view(bs, width, *row.shape[1:]))
+        assert not full[:, width:].any()
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_a_narrower_verify_of_a_batch_forwards_each_requests_leading_rows(
+    tmp_path,
+) -> None:
+    """A batch's narrower verify graph forwards each request's leading window
+    rows: the target forward reads them request-major from the front of the
+    input buffers and the packed tree metadata, and both are restored for
+    the sampler and the commit; outputs pad back per request."""
+    _write_cost_data(str(tmp_path))
+    rounds = _rounds(str(tmp_path), late=None, forward_cycles=0, shape=_TREE)
+    drafter, buffers = rounds.drafter, rounds.buffers
+    bs, width = 3, 8
+    tree = drafter.tree_spec
+    mask = torch.randint(
+        -(2**62), 2**62, (MAX_BS * NODES,), device=tree.mask_buf.device
+    )
+    parent = torch.randint(
+        -1, NODES, (MAX_BS, NODES), dtype=torch.int32, device=tree.parent_buf.device
+    )
+    tree.mask_buf.copy_(mask)
+    tree.parent_buf.copy_(parent)
+    tree.verify_inputs = TreeVerifyInputs(tree.mask_buf, NODES, tree.parent_buf)
+    full = bs * NODES
+    device = buffers.input_ids_buf.device
+    ids = torch.randint(0, VOCAB, (full,), dtype=torch.int32, device=device)
+    positions = torch.randint(0, 1000, (full,), device=device)
+    buffers.input_ids_buf[:full].copy_(ids)
+    buffers.positions_buf[:full].copy_(positions)
+    buffers.mrope_positions_buf[:, :full].copy_(positions.expand(3, -1) + 7)
+    before = [
+        t.clone()
+        for t in (
+            buffers.input_ids_buf,
+            buffers.positions_buf,
+            buffers.mrope_positions_buf,
+        )
+    ]
+
+    def leading(t: torch.Tensor) -> torch.Tensor:
+        return t.view(*t.shape[:-1], bs, NODES)[..., :width].flatten(-2)
+
+    ctx = rounds.decode_ctx(bs)
+    drafter.set_decode_graph_query_extent(bs * width)
+    try:
+        with drafter.target_forward_context(ctx):
+            rows = bs * width
+            assert ctx.input_num_tokens == rows
+            assert torch.equal(buffers.input_ids_buf[:rows], leading(ids))
+            assert torch.equal(buffers.positions_buf[:rows], leading(positions))
+            assert torch.equal(
+                buffers.mrope_positions_buf[:, :rows],
+                leading(positions.expand(3, -1) + 7),
+            )
+            inputs = tree.verify_inputs
+            assert torch.equal(inputs.row_mask(bs, width), leading(mask[:full]))
+            assert torch.equal(
+                inputs.row_ancestors(bs, width), leading(mask[:full]).view(bs, width)
+            )
+            assert torch.equal(inputs.row_parent(bs, width), parent[:bs, :width])
+            assert inputs.row_parent(bs, width).is_contiguous()
+        hidden = torch.randn((bs * width, HIDDEN), device="cuda")
+        assert ctx.input_num_tokens == full
+        for buffer, saved in zip(
+            (buffers.input_ids_buf, buffers.positions_buf, buffers.mrope_positions_buf),
+            before,
+        ):
+            assert torch.equal(buffer, saved)
+        # The window buffers apply again; packed rows are refused once unpacked.
+        assert torch.equal(inputs.row_mask(bs, NODES), mask[:full])
+        with pytest.raises(RuntimeError, match="not packed"):
+            inputs.row_mask(bs, width)
+        out = drafter.target_forward_outputs(
+            ctx, LogitsProcessorOutput(next_token_logits=None, hidden_states=hidden)
+        )
+        padded = out.hidden_states.view(bs, NODES, HIDDEN)
+        assert torch.equal(padded[:, :width], hidden.view(bs, width, HIDDEN))
+        assert not padded[:, width:].any()
+    finally:
+        drafter.set_decode_graph_query_extent(None)
 
 
 # The confidence rule below 3 requests, then widths 5, 2 (depth 1 still runs) and the full 16.
