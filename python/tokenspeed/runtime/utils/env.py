@@ -343,6 +343,8 @@ class Envs:
     # EAGLE-Harness tree rounds' verify width cap by live batch size, "BS:WIDTH,..."
     # (the entry with the largest BS <= the batch applies; "": EAGLE-4's width).
     TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP = EnvStr("")
+    # EAGLE-Harness live verify costs: rounds between table refreshes (0: offline costs).
+    TOKENSPEED_EAGLE_HARNESS_LIVE_COSTS = EnvInt(0)
     TOKENSPEED_PROFILER_DIR = EnvStr("/tmp")
     # torch.cuda sync-debug mode, always armed once serving starts (after
     # capture and tuning, which synchronize legitimately): "warn" reports
