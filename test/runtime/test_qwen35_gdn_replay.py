@@ -577,7 +577,7 @@ def _verify_one_request(backend, pool, inputs, rows):
     )
 
 
-@pytest.mark.parametrize("rows", [8, 16])
+@pytest.mark.parametrize("rows", [4, 8, 16])
 @pytest.mark.parametrize("replay", [False, True])
 def test_a_narrower_tree_verify_matches_the_padded_window(replay, rows):
     """One request verifying the first ``rows`` nodes of a 32-node tree (the
@@ -585,7 +585,8 @@ def test_a_narrower_tree_verify_matches_the_padded_window(replay, rows):
     verify and commits the same accepted path: the nodes come in tree order,
     so none of the first ``rows`` reads a later one."""
     nodes = 32
-    # A binary tree: node i's parent is (i - 1) // 2; accept 0 -> 1 -> 3 -> 7.
+    # A binary tree: node i's parent is (i - 1) // 2; accept 0 -> 1 -> 3 -> 7
+    # (its nodes below ``rows``).
     tree = _tree_verify_inputs([[-1] + [(i - 1) // 2 for i in range(1, nodes)]] * 2)
     conv, recurrent = _initial_pools(state_dtype=torch.float32)
     inputs = _inputs(seed=5, draft_tokens=nodes)
@@ -601,10 +602,13 @@ def test_a_narrower_tree_verify_matches_the_padded_window(replay, rows):
         backend.bind_tree_verify(tree)
         backend.preallocate_verify_workspace(BATCH, nodes)
         outputs.append(_verify_one_request(backend, pool, inputs, width)[:, :rows])
+        # The accepted path never leaves the verified rows.
+        accept = [n for n in (0, 1, 3, 7) if n < rows]
         path = torch.full((1, nodes), -1, dtype=torch.int32, device=DEVICE)
-        path[0, :4] = torch.tensor([0, 1, 3, 7], dtype=torch.int32)
+        path[0, : len(accept)] = torch.tensor(accept, dtype=torch.int32)
         backend.commit_verified_state(
-            torch.tensor([4], dtype=torch.int32, device=DEVICE), accepted_path=path
+            torch.tensor([len(accept)], dtype=torch.int32, device=DEVICE),
+            accepted_path=path,
         )
         torch.cuda.synchronize()
         states.append(
@@ -673,7 +677,7 @@ def _verify_requests(backend, pool, inputs, width, nodes):
         backend.tree_verify.unpack()
 
 
-@pytest.mark.parametrize("rows", [8, 16])
+@pytest.mark.parametrize("rows", [4, 8, 16])
 @pytest.mark.parametrize("replay", [False, True])
 def test_a_narrower_tree_verify_of_a_batch_matches_the_padded_windows(replay, rows):
     """Two requests verifying the first ``rows`` nodes of their 32-node
@@ -683,7 +687,7 @@ def test_a_narrower_tree_verify_of_a_batch_matches_the_padded_windows(replay, ro
     the narrower one."""
     nodes = 32
     # Request 0: a binary tree, accept 0 -> 1 -> 3 -> 7; request 1: a chain,
-    # accept 0 -> 1 -> 2.
+    # accept 0 -> 1 -> 2 (each its nodes below ``rows``).
     tree = _tree_verify_inputs(
         [[-1] + [(i - 1) // 2 for i in range(1, nodes)], list(range(-1, nodes - 1))]
     )
@@ -702,11 +706,13 @@ def test_a_narrower_tree_verify_of_a_batch_matches_the_padded_windows(replay, ro
         backend.preallocate_verify_workspace(BATCH, nodes)
         out = _verify_requests(backend, pool, inputs, width, nodes)
         outputs.append(out.reshape(BATCH, width, -1)[:, :rows])
+        # The accepted paths never leave the verified rows.
+        accepts = [[n for n in a if n < rows] for a in ((0, 1, 3, 7), (0, 1, 2))]
         path = torch.full((BATCH, nodes), -1, dtype=torch.int32, device=DEVICE)
-        path[0, :4] = torch.tensor([0, 1, 3, 7], dtype=torch.int32)
-        path[1, :3] = torch.tensor([0, 1, 2], dtype=torch.int32)
+        for i, accept in enumerate(accepts):
+            path[i, : len(accept)] = torch.tensor(accept, dtype=torch.int32)
         backend.commit_verified_state(
-            torch.tensor([4, 3], dtype=torch.int32, device=DEVICE),
+            torch.tensor([len(a) for a in accepts], dtype=torch.int32, device=DEVICE),
             accepted_path=path,
         )
         torch.cuda.synchronize()
