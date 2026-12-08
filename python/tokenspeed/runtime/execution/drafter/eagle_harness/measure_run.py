@@ -454,6 +454,19 @@ def main(argv: list[str] | None = None) -> None:
         help="the engine's share of each GPU; the rest leaves room for the "
         "attention microbenchmark on rank 0's GPU",
     )
+    parser.add_argument(
+        "--draft-dense-quantization",
+        default="none",
+        choices=["none", "mxfp4"],
+        help="the draft's --speculative-draft-dense-quantization, as serving "
+        "runs it (it changes the draft's step costs)",
+    )
+    parser.add_argument(
+        "--draft-dense-quantization-max-rows",
+        type=int,
+        default=32,
+        help="the draft's --speculative-draft-dense-quantization-max-rows",
+    )
     parser.add_argument("--context-step", type=int, default=64)
     parser.add_argument("--context-stop", type=int, default=8192)
     parser.add_argument(
@@ -503,6 +516,9 @@ def main(argv: list[str] | None = None) -> None:
             "--speculative-compute-intensity", args.compute_intensity,
             "--log-level", "warning", "--mamba-ssm-dtype", args.mamba_ssm_dtype,
             "--gpu-memory-utilization", str(args.gpu_memory_utilization),
+            "--speculative-draft-dense-quantization", args.draft_dense_quantization,
+            "--speculative-draft-dense-quantization-max-rows",
+            str(args.draft_dense_quantization_max_rows),
         ],
         num_engines=1,
         routing="round_robin",

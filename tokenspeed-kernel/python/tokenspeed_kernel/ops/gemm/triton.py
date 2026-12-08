@@ -383,6 +383,51 @@ else:
 
 
 # ===-----------------------------------------------------------------------===#
+# MXFP4 linear with dynamic MXFP8 activations, few rows: Triton (AMD gfx950)
+# ===-----------------------------------------------------------------------===#
+
+
+if Platform.get().is_amd:
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp4.a8_skinny import (
+        launch_triton_mxfp4_a8_linear_gfx950 as _mxfp4_a8_linear_impl,
+    )
+
+    @register_kernel(
+        "gemm",
+        "mxfp4_a8_linear",
+        name="triton_mxfp4_a8_linear_gfx950",
+        solution="triton",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=MXFP4_LINEAR_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits={
+            "n_align": frozenset({32}),
+            "k_align": frozenset({256}),
+            "weight_layout": frozenset({MXFP4_LINEAR_LINEAR_LAYOUT}),
+        },
+    )
+    def triton_mxfp4_a8_linear_gfx950(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        *,
+        out: torch.Tensor | None,
+    ) -> torch.Tensor:
+        return _mxfp4_a8_linear_impl(x, weight, weight_scale, out=out)
+
+else:
+
+    def triton_mxfp4_a8_linear_gfx950(*args, **kwargs):
+        raise ImportError(
+            "triton_mxfp4_a8_linear_gfx950 requires tokenspeed-kernel-amd"
+        )
+
+
+# ===-----------------------------------------------------------------------===#
 # FP32 decode GEMM: Triton BF16x3 (NVIDIA SM90+)
 # ===-----------------------------------------------------------------------===#
 
