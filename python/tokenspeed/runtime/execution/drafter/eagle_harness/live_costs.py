@@ -58,10 +58,6 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     BatchCost,
     IntervalCost,
 )
-from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
-    verify_graph_width,
-)
-
 from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (
     _HUGE,
     _LARGE,
@@ -69,6 +65,9 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (
     _SMALL,
     _cost_state,
     _cost_tier,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
+    verify_graph_width,
 )
 
 if TYPE_CHECKING:
