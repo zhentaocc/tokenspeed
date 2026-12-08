@@ -819,6 +819,56 @@ def test_a_capped_batch_verifies_at_most_its_cap(tmp_path) -> None:
         assert max(uncapped) > 4
 
 
+@needs_host_chain
+@torch.inference_mode()
+def test_live_costs_seed_narrow_graphs_and_book_replays(tmp_path) -> None:
+    """With ``TOKENSPEED_EAGLE_HARNESS_LIVE_COSTS`` seeding caps a batch of
+    two at its narrowest graph from the fourth round, every replay the
+    layout described is timed into its graph's cells, and the policy's
+    tables refresh in place every sixth round."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    assert drafter._live is None
+    with envs.TOKENSPEED_EAGLE_HARNESS_LIVE_COSTS.override(6):
+        # On the timed policy _rounds bound.
+        drafter._live = live = drafter._make_live_costs()
+    assert live is not None and live.seed_period == 4
+    ptr = drafter.policy._tables.interval_f64.data_ptr()
+    graph = torch.cuda.CUDAGraph()
+    x = torch.zeros(1024, device="cuda")
+    with torch.cuda.graph(graph):
+        # A verify forward of about the offline cost (the draft over target ratio holds).
+        torch.cuda._sleep(4 * _LAG_CYCLES)
+        x.add_(1)
+    rng = random.Random(7)
+    widths = []
+    for _ in range(12):
+        slots = rounds.draft(2, rng)
+        rounds.finish_round(2)
+        drafter.complete_round()
+        rows = drafter.prepare_decode_graph_token_layout(
+            rounds.decode_ctx(2), actual_bs=2, padded_bs=2
+        )
+        widths.append(rows // 2)
+        drafter.replay_decode_graph(graph, bs=2, graph_bs=2)
+        torch.cuda.synchronize()
+        del slots
+    # Rounds 4..7 run capped at the narrowest graph (4).
+    assert widths[3:7] == [4, 4, 4, 4]
+    # Every replay but the last (booked at the next round) is in its graph's cells.
+    booked = {}
+    for (bs, w, _), cell in live.costs.cells.items():
+        assert bs == 2
+        booked[w] = booked.get(w, 0) + cell.samples
+    assert sum(booked.values()) == 11
+    assert booked[4] >= 4
+    assert live.refreshes == 2 and live.last_error is None
+    assert drafter.policy._tables.interval_f64.data_ptr() == ptr
+
+
 @torch.inference_mode()
 def test_device_chained_platforms_verify_the_full_window(tmp_path, monkeypatch) -> None:
     """With device-side graph launch one request also verifies the full
