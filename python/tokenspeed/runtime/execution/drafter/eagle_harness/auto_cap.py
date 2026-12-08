@@ -1,0 +1,309 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""EAGLE-Harness automatic verify caps: each batch size's verify width cap
+chosen by the accepted tokens per second its rounds reach.
+
+The policy sizes each round's verify from modelled costs and acceptance; a
+cap (``DevicePolicy.set_verify_cap``) bounds it to a narrower verify graph.
+Which cap serves fastest depends on the batch, the context and the requests,
+so :class:`AutoCapRounds` measures it: serving runs in epochs of
+``epoch_rounds`` rounds, each at one cap per cost data batch size, and an
+epoch's score is the accepted tokens over the host time of its clean rounds
+(same batch, no prefill, the cap applied). :class:`CapBandit` turns the
+scores into the next epoch's cap: it tries every verify graph width once,
+widest first, then holds the best, and every ``hold_epochs`` epochs probes a
+neighbouring width so the choice follows the context as it grows.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections import deque
+from typing import TYPE_CHECKING
+
+import torch
+
+from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
+    first_rank_value,
+)
+
+if TYPE_CHECKING:
+    import torch.distributed as dist
+
+    from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (
+        DevicePolicy,
+    )
+
+__all__ = ["AutoCapRounds", "CapBandit"]
+
+logger = logging.getLogger(__name__)
+
+
+class CapBandit:
+    """One cost data batch size's verify cap: arms are its verify graph
+    widths (the widest, the window, is no cap), scored by an exponential
+    average of their epochs' throughput.
+
+    :meth:`choose` returns the next epoch's arm, given that the current one's
+    epoch is still running (its score lands a decision later): an arm never
+    scored first, widest first; else the best (a challenger must beat the
+    incumbent by ``margin``), except every ``hold_epochs`` decisions on it a
+    neighbour, alternately narrower and wider, for one epoch.
+    """
+
+    def __init__(
+        self,
+        arms: tuple[int, ...] | list[int],
+        *,
+        alpha: float = 0.3,
+        margin: float = 0.02,
+        hold_epochs: int = 6,
+    ) -> None:
+        if not arms:
+            raise ValueError("a verify cap bandit needs at least one arm")
+        if not 0 < alpha <= 1:
+            raise ValueError(f"score average alpha is in (0, 1], got {alpha}")
+        self.arms = sorted(set(arms), reverse=True)
+        self.alpha = alpha
+        self.margin = margin
+        self.hold_epochs = hold_epochs
+        self.scores: dict[int, float] = {}
+        self.epochs: dict[int, int] = {arm: 0 for arm in self.arms}
+        self.current = self.arms[0]
+        self.incumbent: int | None = None
+        self._held = 0
+        self._probe_down = True
+
+    def record(self, arm: int, score: float) -> None:
+        """Book an epoch of ``arm`` that reached ``score`` (tokens per second)."""
+        if arm not in self.epochs:
+            raise ValueError(f"verify cap {arm} is not an arm of {self.arms}")
+        self.epochs[arm] += 1
+        last = self.scores.get(arm)
+        self.scores[arm] = score if last is None else last + self.alpha * (score - last)
+
+    def choose(self) -> int:
+        """The next epoch's arm (also :attr:`current`)."""
+        unscored = [a for a in self.arms if a not in self.scores and a != self.current]
+        if unscored:
+            self.current = unscored[0]
+            return self.current
+        if not self.scores:
+            return self.current
+        best = max(self.scores, key=lambda a: (self.scores[a], a))
+        incumbent = self.incumbent
+        if incumbent is None or (
+            best != incumbent
+            and self.scores[best] > self.scores[incumbent] * (1 + self.margin)
+        ):
+            if best != incumbent:
+                self._held = 0
+            incumbent = self.incumbent = best
+        self._held += 1
+        if self._held > self.hold_epochs and len(self.arms) > 1:
+            self._held = 0
+            self.current = self._neighbour(incumbent)
+            return self.current
+        self.current = incumbent
+        return self.current
+
+    def _neighbour(self, arm: int) -> int:
+        i = self.arms.index(arm)
+        down = self._probe_down
+        self._probe_down = not down
+        if down and i + 1 < len(self.arms):
+            return self.arms[i + 1]
+        if i > 0:
+            return self.arms[i - 1]
+        return self.arms[i + 1]
+
+    def summary(self) -> str:
+        scores = " ".join(
+            f"{a}:{self.scores[a]:.0f}" + ("*" if a == self.incumbent else "")
+            for a in self.arms
+            if a in self.scores
+        )
+        return f"cap={self.current} [{scores}]"
+
+
+class AutoCapRounds:
+    """A tree drafter's automatic verify caps
+    (``TOKENSPEED_EAGLE_HARNESS_AUTO_CAP``).
+
+    Rank 0 counts each round's accepted tokens on the device (``draft``
+    copies the round's accept lengths into :attr:`accept_rows`, inside the
+    decode graph; :meth:`next_round` adds the live rows' sum to a device
+    total on clean rounds) and the host time between rounds. Every
+    ``epoch_rounds`` rounds it snapshots the total into pinned memory, books
+    the epoch the previous snapshot closed (landed by then, so the host never
+    waits), and the TP ranks apply rank 0's caps (``first_rank_value``).
+
+    A round is clean when its batch and the previous round's are the same, no
+    request prefills in either, its batch size's cap is its bandit's arm, and
+    it is past the epoch's first ``warmup_rounds`` rounds (the last epoch's
+    cap may still size them). An epoch with fewer than half its rounds clean,
+    or clean rounds of more than one cost data batch size, books nothing.
+
+    Args:
+        policy: The device policy whose caps it sets.
+        arms: The verify graph widths of a live batch size (its arms).
+        epoch_rounds: Rounds per epoch.
+        recorder: This rank measures (rank 0).
+        file_group: The TP ranks' CPU group (None: this rank alone).
+        max_bs: The largest batch ``draft`` copies accept lengths of.
+        device: The accept lengths' device.
+        bandit_kwargs: Passed to each :class:`CapBandit`.
+    """
+
+    def __init__(
+        self,
+        policy: DevicePolicy,
+        arms,
+        *,
+        epoch_rounds: int,
+        recorder: bool,
+        file_group: dist.ProcessGroup | None,
+        max_bs: int,
+        device: torch.device,
+        warmup_rounds: int = 2,
+        clock=time.perf_counter,
+        **bandit_kwargs,
+    ) -> None:
+        if epoch_rounds <= warmup_rounds:
+            raise ValueError(
+                f"auto cap epochs need more than {warmup_rounds} rounds, "
+                f"got {epoch_rounds}"
+            )
+        self.policy = policy
+        self.arms = arms
+        self.epoch_rounds = epoch_rounds
+        self.recorder = recorder
+        self.file_group = file_group
+        self.warmup_rounds = warmup_rounds
+        self.clock = clock
+        self.bandit_kwargs = bandit_kwargs
+        self.bandits: dict[int, CapBandit] = {}
+        self.rounds = 0
+        self.epochs_booked = 0
+        self.epochs_dropped = 0
+        self.accept_rows = torch.zeros((max_bs,), dtype=torch.int32, device=device)
+        self._total = torch.zeros((1,), dtype=torch.int64, device=device)
+        # Snapshots of the total not yet booked: (event, pinned total, epoch).
+        self._snapshots: deque = deque()
+        self._last_total = 0
+        # The open epoch: its clean rounds' host time, count and cost batch sizes.
+        self._epoch_time = 0.0
+        self._epoch_clean = 0
+        self._epoch_buckets: set[int] = set()
+        self._prev: tuple[float, int, bool] | None = None
+
+    def next_round(self, bs: int, *, extends: bool) -> None:
+        """Before each round of ``bs`` live requests (on the forward's
+        stream, after the forward that wrote :attr:`accept_rows`)."""
+        if self.recorder:
+            now = self.clock()
+            prev, self._prev = self._prev, (now, bs, extends)
+            if self._clean(bs, extends, prev):
+                self._total.add_(self.accept_rows[:bs].sum())
+                self._epoch_time += now - prev[0]
+                self._epoch_clean += 1
+                self._epoch_buckets.add(self.policy.cost_batch_size[bs])
+        self.rounds += 1
+        if self.rounds % self.epoch_rounds == 0:
+            self._close_epoch()
+
+    def _clean(self, bs: int, extends: bool, prev) -> bool:
+        if prev is None or bs <= 0 or extends or prev[2] or prev[1] != bs:
+            return False
+        if self.rounds % self.epoch_rounds < self.warmup_rounds:
+            return False
+        bucket = self.policy.cost_batch_size[bs]
+        bandit = self.bandits.get(bucket)
+        if bandit is None:
+            self.bandits[bucket] = bandit = CapBandit(
+                self._arms(bs), **self.bandit_kwargs
+            )
+            # Its first epoch is the widest arm, already applied (no cap).
+        cap = min(self.policy.verify_cap[bs], max(bandit.arms))
+        return cap == bandit.current
+
+    def _arms(self, bs: int) -> list[int]:
+        limit = self.policy.base_verify_cap[bs]
+        arms = [a for a in self.arms(bs) if a <= limit]
+        return arms or [limit]
+
+    def _close_epoch(self) -> None:
+        epoch = None
+        if self.recorder:
+            if self._epoch_clean * 2 >= self.epoch_rounds and (
+                len(self._epoch_buckets) == 1
+            ):
+                (bucket,) = self._epoch_buckets
+                epoch = (bucket, self.bandits[bucket].current, self._epoch_time)
+            event = torch.cuda.Event() if self._total.is_cuda else None
+            pinned = torch.zeros(
+                (1,), dtype=torch.int64, pin_memory=self._total.is_cuda
+            )
+            pinned.copy_(self._total, non_blocking=True)
+            if event is not None:
+                event.record()
+            self._snapshots.append((event, pinned, epoch))
+            self._epoch_time, self._epoch_clean = 0.0, 0
+            self._epoch_buckets = set()
+        caps = first_rank_value(self._decide, self.file_group)
+        self.policy.set_verify_cap(caps, source="auto_cap")
+
+    def _decide(self) -> list[int]:
+        """Rank 0: book the landed epochs, then each batch size's cap."""
+        decided = set()
+        while self._snapshots and (
+            self._snapshots[0][0] is None or self._snapshots[0][0].query()
+        ):
+            _, pinned, epoch = self._snapshots.popleft()
+            total = int(pinned[0])
+            last, self._last_total = self._last_total, total
+            if epoch is None:
+                self.epochs_dropped += 1
+                continue
+            bucket, arm, seconds = epoch
+            bandit = self.bandits[bucket]
+            if seconds <= 0 or arm not in bandit.epochs:
+                self.epochs_dropped += 1
+                continue
+            bandit.record(arm, (total - last) / seconds)
+            self.epochs_booked += 1
+            decided.add(bucket)
+        for bucket in decided:
+            self.bandits[bucket].choose()
+        caps = list(self.policy.base_verify_cap)
+        for bs in range(1, len(caps)):
+            bandit = self.bandits.get(self.policy.cost_batch_size[bs])
+            if bandit is not None and bandit.current < max(bandit.arms):
+                caps[bs] = min(caps[bs], bandit.current)
+        return caps
+
+    def summary(self) -> str:
+        """``bs<N> cap=<arm> [<arm>:<tokens/s>...]`` per cost batch size
+        (``*``: the incumbent), for the round stats log."""
+        return " ".join(
+            f"bs{b} {bandit.summary()}" for b, bandit in sorted(self.bandits.items())
+        ) + (f" (epochs {self.epochs_booked} booked, {self.epochs_dropped} dropped)")

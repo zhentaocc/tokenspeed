@@ -72,6 +72,9 @@ from tokenspeed.runtime.execution.drafter.eagle import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.accept_stats import (
     AcceptStats,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.auto_cap import (
+    AutoCapRounds,
+)
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     EagleHarnessConfig,
     chain_table_width,
@@ -249,6 +252,8 @@ class EagleHarness(Eagle4):
         )
         # Live verify costs (TOKENSPEED_EAGLE_HARNESS_LIVE_COSTS; None: off).
         self._live: LiveCostRounds | None = None
+        # Automatic verify caps (TOKENSPEED_EAGLE_HARNESS_AUTO_CAP; None: off).
+        self._auto_cap: AutoCapRounds | None = None
         # Rank 0's acceptance curves (TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS; None: off).
         self._accept_stats: AcceptStats | None = None
 
@@ -270,6 +275,7 @@ class EagleHarness(Eagle4):
         logits_processor.do_argmax = False
         self.policy = self._make_policy(config.num_nodes, topk, depth)
         self._live = self._make_live_costs()
+        self._auto_cap = self._make_auto_cap()
         if (
             envs.TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS.get()
             and self._round_stats is not None
@@ -491,6 +497,27 @@ class EagleHarness(Eagle4):
             file_group=self._file_group,
         )
 
+    def _make_auto_cap(self) -> AutoCapRounds | None:
+        """Automatic verify caps, when on and some verify graph is narrower
+        than the window."""
+        epoch_rounds = envs.TOKENSPEED_EAGLE_HARNESS_AUTO_CAP.get()
+        if (
+            epoch_rounds <= 0
+            or not isinstance(self.policy, DevicePolicy)
+            or self._verify_full_only()
+        ):
+            return None
+        window = self.spec_num_tokens
+        return AutoCapRounds(
+            self.policy,
+            lambda bs: verify_graph_widths(bs, window, full_only=False),
+            epoch_rounds=epoch_rounds,
+            recorder=self.draft_model_runner.mapping.rank == 0,
+            file_group=self._file_group,
+            max_bs=self.input_buffers.max_bs,
+            device=self.device,
+        )
+
     def _allocate(
         self, max_bs: int, topk: int, depth: int, nodes: int, verify: int
     ) -> None:
@@ -569,6 +596,8 @@ class EagleHarness(Eagle4):
         self.tree_spec.draft_parent_buf[:bs].copy_(self.tree_spec.chain_parent)
 
         frontier = self._accepted_frontier(bs, draft_input)
+        if self._auto_cap is not None:
+            self._auto_cap.accept_rows[:bs].copy_(draft_input.accept_lengths)
         if self._accept_stats is not None:
             self._accept_stats.path[:bs].copy_(
                 self._sampling_backend.accepted_path(bs, self.spec_num_tokens)
@@ -724,6 +753,8 @@ class EagleHarness(Eagle4):
         else:
             if self._live is not None:
                 self._live.next_round()
+            if self._auto_cap is not None:
+                self._auto_cap.next_round(bs, extends=num_extends > 0)
             if self._accept_stats is not None:
                 self._accept_stats.accepted(
                     bs, num_extends, self.policy.ranked, self.policy.flat
@@ -739,6 +770,10 @@ class EagleHarness(Eagle4):
                         logger.info(
                             f"EAGLE-Harness live costs: {self._live.costs.summary()}"
                             f" | tiers: {self._live.tiers()}"
+                        )
+                    if self._auto_cap is not None:
+                        logger.info(
+                            f"EAGLE-Harness auto caps: {self._auto_cap.summary()}"
                         )
                     if self._accept_stats is not None:
                         with allow_host_sync("acceptance curve log line"):

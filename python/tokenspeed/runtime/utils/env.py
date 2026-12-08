@@ -345,6 +345,8 @@ class Envs:
     TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP = EnvStr("")
     # EAGLE-Harness live verify costs: rounds between table refreshes (0: offline costs).
     TOKENSPEED_EAGLE_HARNESS_LIVE_COSTS = EnvInt(0)
+    # EAGLE-Harness automatic verify caps: rounds per throughput epoch (0: off).
+    TOKENSPEED_EAGLE_HARNESS_AUTO_CAP = EnvInt(0)
     # EAGLE-Harness acceptance curves per verify width, logged with the round stats (0: off).
     TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS = EnvInt(0)
     TOKENSPEED_PROFILER_DIR = EnvStr("/tmp")
