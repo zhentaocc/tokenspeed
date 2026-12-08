@@ -739,7 +739,7 @@ def test_one_request_verifies_at_the_narrowest_width_holding_its_tree(
         rounds.capture((MAX_BS,))
     drafter = rounds.drafter
     assert drafter.decode_graph_query_capacities(1) == (8, 16, NODES)
-    assert drafter.decode_graph_query_capacities(2) == (16, 32, 2 * NODES)
+    assert drafter.decode_graph_query_capacities(2) == (8, 16, 32, 2 * NODES)
     rng = random.Random(3)
     widths = {}
     for _ in range(num_rounds):
@@ -771,7 +771,7 @@ def test_one_request_verifies_at_the_narrowest_width_holding_its_tree(
         rounds.decode_ctx(2), actual_bs=2, padded_bs=2
     )
     verify_num = int(drafter.policy.verify_num.item())
-    assert rows == 2 * next(w for w in (8, 16, NODES) if w >= verify_num)
+    assert rows == 2 * next(w for w in (4, 8, 16, NODES) if w >= verify_num)
 
 
 @torch.inference_mode()
