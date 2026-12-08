@@ -10,6 +10,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
+from tokenspeed_kernel.ops.attention.gdn import gdn_tree_verify_needs_node_states
 
 import tokenspeed.runtime.layers.attention.kv_cache.mha as mha_cache
 from tokenspeed.runtime.cache.transfer.layout import (
@@ -506,17 +507,18 @@ def test_qwen_recipe_preserves_backend_kernel_page_size() -> None:
     # Non-replay stages conv+ssm for 8 verify rows: 8 * (8 + 8). Replay: 64
     # conv staging bytes plus the captured payload (6 rows of 7 bf16
     # channels) and the fp32 A_log/dt_bias pairs -- 64 + 84 + 16.
-    # A replayed draft tree (topk 2) adds one 8-byte ssm state per draft position: 2 * 3 * 8.
+    # A replayed draft tree (topk 2) that verifies step by step adds one 8-byte
+    # ssm state per draft position (2 * 3 * 8 at 3 nodes), added below.
     (
         (False, True, 1, 3, 128),
         (True, False, 1, 3, 128),
         (True, True, 1, 3, 164),
         (False, True, 2, 3, 128),
-        (True, True, 2, 3, 212),
-        (True, True, 2, 7, 452),
+        (True, True, 2, 3, 164),
+        (True, True, 2, 7, 340),
         (True, True, 2, 8, 384),
         (True, True, 2, 16, 736),
-        (True, True, 2, 17, 1052),
+        (True, True, 2, 17, 780),
     ),
 )
 def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
@@ -575,6 +577,13 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
         overlap_schedule_depth=0,
     )
 
+    if (
+        topk > 1
+        and replay_enabled
+        and replay_supported
+        and gdn_tree_verify_needs_node_states(draft_tokens, state_dtype=torch.float32)
+    ):
+        expected_workspace_bytes += 2 * draft_tokens * 8
     assert setup.fixed_workspace_bytes == expected_workspace_bytes
     linear_attn = attn_config.component(LinearAttnConfig)
     assert linear_attn is not None
