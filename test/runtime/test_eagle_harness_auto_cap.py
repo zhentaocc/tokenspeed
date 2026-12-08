@@ -1,0 +1,253 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""EAGLE-Harness automatic verify caps: the cap bandit and the epochs that
+score it (host; device totals on the GPU)."""
+
+from __future__ import annotations
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import pytest  # noqa: E402
+import torch  # noqa: E402
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
+
+from tokenspeed.runtime.execution.drafter.eagle_harness.auto_cap import (  # noqa: E402
+    AutoCapRounds,
+    CapBandit,
+)
+
+WINDOW = 16
+ARMS = (4, 8, 16)
+
+
+def test_bandit_explores_widest_first_around_the_running_epoch() -> None:
+    """Every arm runs once, widest first; the running (unscored) arm is
+    never chosen again while others are unscored."""
+    bandit = CapBandit(ARMS)
+    assert bandit.arms == [16, 8, 4] and bandit.current == 16
+    # The first epoch's score lands while the second runs the same arm.
+    bandit.record(16, 100.0)
+    assert bandit.choose() == 8
+    bandit.record(16, 100.0)
+    assert bandit.choose() == 4
+    bandit.record(8, 120.0)
+    # Explored: the best.
+    assert bandit.choose() == 8
+    assert bandit.incumbent == 8
+
+
+def test_bandit_switches_only_past_the_margin() -> None:
+    bandit = CapBandit(ARMS, alpha=1.0, margin=0.05, hold_epochs=100)
+    for arm, score in ((16, 100.0), (8, 110.0), (4, 90.0)):
+        bandit.record(arm, score)
+    assert bandit.choose() == 8
+    # 4% better: not enough.
+    bandit.record(16, 114.0)
+    assert bandit.choose() == 8
+    bandit.record(16, 120.0)
+    assert bandit.choose() == 16 and bandit.incumbent == 16
+
+
+def test_bandit_averages_scores() -> None:
+    bandit = CapBandit(ARMS, alpha=0.25)
+    bandit.record(8, 100.0)
+    bandit.record(8, 200.0)
+    assert bandit.scores[8] == pytest.approx(125.0)
+    assert bandit.epochs[8] == 2
+
+
+def test_bandit_probes_neighbours_alternately() -> None:
+    """After ``hold_epochs`` decisions on the incumbent it runs a narrower
+    neighbour, then the incumbent, then a wider neighbour."""
+    bandit = CapBandit(ARMS, hold_epochs=2)
+    for arm, score in ((16, 100.0), (8, 120.0), (4, 90.0)):
+        bandit.record(arm, score)
+    picks = [bandit.choose() for _ in range(9)]
+    assert picks == [8, 8, 4, 8, 8, 16, 8, 8, 4]
+    # At an end, the only neighbour.
+    edge = CapBandit(ARMS, hold_epochs=0)
+    for arm, score in ((16, 90.0), (8, 100.0), (4, 120.0)):
+        edge.record(arm, score)
+    assert [edge.choose() for _ in range(2)] == [8, 8]
+
+
+def test_bandit_refuses_bad_arguments() -> None:
+    with pytest.raises(ValueError, match="at least one arm"):
+        CapBandit(())
+    with pytest.raises(ValueError, match="alpha"):
+        CapBandit(ARMS, alpha=0.0)
+    with pytest.raises(ValueError, match="not an arm"):
+        CapBandit(ARMS).record(2, 1.0)
+
+
+class _FakePolicy:
+    """The policy calls auto cap rounds make (caps the least of every source's)."""
+
+    def __init__(self, max_bs: int = 8, base_cap: int = WINDOW) -> None:
+        self.cost_batch_size = [0, 1, 2, 4, 4, 4, 8, 8, 8][: max_bs + 1]
+        self.base_verify_cap = [base_cap] * (max_bs + 1)
+        self.verify_cap = list(self.base_verify_cap)
+        self.sources: dict[str, list[int]] = {}
+
+    def set_verify_cap(self, caps, *, source):
+        self.sources[source] = list(caps)
+        caps = list(self.base_verify_cap)
+        for source_caps in self.sources.values():
+            caps = [min(c, s) for c, s in zip(caps, source_caps)]
+        self.verify_cap = caps
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _arms(bs: int) -> tuple[int, ...]:
+    return (8, 16) if bs == 1 else ARMS
+
+
+def _auto(policy, clock, **kwargs) -> AutoCapRounds:
+    kwargs.setdefault("epoch_rounds", 8)
+    return AutoCapRounds(
+        policy,
+        _arms,
+        recorder=True,
+        file_group=None,
+        max_bs=8,
+        device=torch.device("cpu"),
+        clock=clock,
+        **kwargs,
+    )
+
+
+# Per request accepted tokens and round seconds at each verify cap: cap 8 serves best.
+_TOKENS = {16: 5, 8: 4, 4: 2}
+_SECONDS = {16: 1.0, 8: 0.7, 4: 0.6}
+
+
+def _serve(auto: AutoCapRounds, policy, clock, bs: int, rounds: int, **kw) -> None:
+    for _ in range(rounds):
+        cap = policy.verify_cap[bs]
+        auto.accept_rows[:bs] = _TOKENS[cap]
+        clock.now += _SECONDS[cap]
+        auto.next_round(bs, **kw)
+
+
+def test_auto_cap_settles_on_the_fastest_width() -> None:
+    """Serving a batch of 7 (cost batch size 8) explores 16, 8, 4 and then
+    holds 8, capping every live size of cost batch size 8 alone."""
+    policy, clock = _FakePolicy(), _Clock()
+    auto = _auto(policy, clock, hold_epochs=100)
+    _serve(auto, policy, clock, 7, 8 * 6, extends=False)
+    bandit = auto.bandits[8]
+    # Clean rounds: 6 per epoch, past the first epoch's first round and the warmup.
+    assert bandit.scores[16] == pytest.approx(7 * 5 / 1.0)
+    assert bandit.scores[8] == pytest.approx(7 * 4 / 0.7)
+    assert bandit.scores[4] == pytest.approx(7 * 2 / 0.6)
+    assert bandit.incumbent == 8
+    assert policy.verify_cap == [WINDOW] * 6 + [8, 8, 8]
+    assert policy.sources.keys() == {"auto_cap"}
+    assert auto.epochs_booked == 6 and auto.epochs_dropped == 0
+    assert auto.summary() == (
+        "bs8 cap=8 [16:35 8:40* 4:23] (epochs 6 booked, 0 dropped)"
+    )
+
+
+def test_auto_cap_books_clean_rounds_only() -> None:
+    """Prefill rounds, the rounds after them and a changed batch are not
+    clean; an epoch with under half its rounds clean books nothing."""
+    policy, clock = _FakePolicy(), _Clock()
+    auto = _auto(policy, clock)
+    _serve(auto, policy, clock, 7, 4, extends=False)
+    _serve(auto, policy, clock, 7, 2, extends=True)
+    _serve(auto, policy, clock, 7, 2, extends=False)
+    # Rounds 2, 3 and 7 clean (0: no previous, 1: warmup, 4..6 prefill or after).
+    assert auto.epochs_dropped == 1 and auto.epochs_booked == 0
+    assert int(auto._total) == 3 * 7 * 5
+    _serve(auto, policy, clock, 7, 4, extends=False)
+    _serve(auto, policy, clock, 6, 4, extends=False)
+    # Rounds 10, 11, 13..15 (8, 9: warmup, 12: the batch changed), all of cost batch size 8.
+    assert auto.epochs_booked == 1 and auto.epochs_dropped == 1
+    assert int(auto._total) == 3 * 7 * 5 + 2 * 7 * 5 + 3 * 6 * 5
+
+
+def test_auto_cap_drops_epochs_of_two_batch_sizes() -> None:
+    policy, clock = _FakePolicy(), _Clock()
+    auto = _auto(policy, clock)
+    _serve(auto, policy, clock, 7, 5, extends=False)
+    _serve(auto, policy, clock, 2, 3, extends=False)
+    assert auto.epochs_dropped == 1 and auto.epochs_booked == 0
+
+
+def test_auto_cap_skips_rounds_another_source_caps() -> None:
+    """A round whose cap another source narrowed below the bandit's arm is
+    not the arm's."""
+    policy, clock = _FakePolicy(), _Clock()
+    auto = _auto(policy, clock)
+    policy.set_verify_cap([4] * 9, source="live_costs_seed")
+    _serve(auto, policy, clock, 7, 8, extends=False)
+    assert auto.epochs_dropped == 1 and int(auto._total) == 0
+
+
+def test_auto_cap_arms_stay_under_the_base_cap() -> None:
+    policy, clock = _FakePolicy(base_cap=8), _Clock()
+    auto = _auto(policy, clock)
+    _serve(auto, policy, clock, 7, 8 * 4, extends=False)
+    assert auto.bandits[8].arms == [8, 4]
+    assert set(auto.bandits[8].scores) == {8, 4}
+
+
+def test_auto_cap_refuses_short_epochs() -> None:
+    with pytest.raises(ValueError, match="more than 2 rounds"):
+        _auto(_FakePolicy(), _Clock(), epoch_rounds=2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_auto_cap_books_device_totals_an_epoch_late() -> None:
+    """On the GPU the total lands in pinned memory behind an event; an
+    epoch is booked once its snapshot landed, by the next epoch at latest."""
+    policy, clock = _FakePolicy(), _Clock()
+    auto = AutoCapRounds(
+        policy,
+        _arms,
+        epoch_rounds=4,
+        recorder=True,
+        file_group=None,
+        max_bs=8,
+        device=torch.device("cuda"),
+        clock=clock,
+    )
+    for _ in range(12):
+        cap = policy.verify_cap[7]
+        auto.accept_rows[:7].fill_(_TOKENS[cap])
+        clock.now += _SECONDS[cap]
+        auto.next_round(7, extends=False)
+        torch.cuda.synchronize()
+    # Epochs 1 and 2 booked (by the closes of 2 and 3), epoch 3 at the latest pending.
+    assert auto.epochs_booked >= 2
+    assert auto.bandits[8].scores[16] == pytest.approx(7 * 5 / 1.0)

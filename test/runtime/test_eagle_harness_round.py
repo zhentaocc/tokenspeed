@@ -869,6 +869,52 @@ def test_live_costs_seed_narrow_graphs_and_book_replays(tmp_path) -> None:
     assert drafter.policy._tables.interval_f64.data_ptr() == ptr
 
 
+@needs_host_chain
+@torch.inference_mode()
+def test_auto_cap_counts_accepted_tokens_and_caps_the_verify(
+    tmp_path, monkeypatch
+) -> None:
+    """With ``TOKENSPEED_EAGLE_HARNESS_AUTO_CAP`` ``draft`` copies the
+    round's accept lengths, clean rounds add them to the device total, every
+    verify graph width of a batch of two gets scored epochs, and each round's
+    verify stays within the cap its epoch applied."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    assert drafter._auto_cap is None
+    with envs.TOKENSPEED_EAGLE_HARNESS_AUTO_CAP.override(4):
+        # On the timed policy _rounds bound.
+        drafter._auto_cap = auto = drafter._make_auto_cap()
+    assert auto is not None
+    accepted = []
+    draft = drafter.draft
+
+    def counted_draft(draft_input):
+        accepted.append(int(draft_input.accept_lengths.sum()))
+        return draft(draft_input)
+
+    monkeypatch.setattr(drafter, "draft", counted_draft)
+    rng = random.Random(11)
+    for i in range(40):
+        slots = rounds.draft(2, rng)
+        rounds.finish_round(2)
+        drafter.complete_round()
+        cap = drafter.policy.verify_cap[2]
+        rows = drafter.prepare_decode_graph_token_layout(
+            rounds.decode_ctx(2), actual_bs=2, padded_bs=2
+        )
+        assert rows // 2 <= max(cap, 4), (i, cap, rows)
+        torch.cuda.synchronize()
+        del slots
+    # Clean rounds: past the first and each epoch's two warmup rounds.
+    assert int(auto._total) == sum(a for i, a in enumerate(accepted) if i % 4 >= 2)
+    bandit = auto.bandits[drafter.policy.cost_batch_size[2]]
+    assert set(bandit.scores) == set(bandit.arms)
+    assert auto.epochs_dropped == 0 and auto.epochs_booked >= len(bandit.arms)
+
+
 @torch.inference_mode()
 def test_device_chained_platforms_verify_the_full_window(tmp_path, monkeypatch) -> None:
     """With device-side graph launch one request also verifies the full
