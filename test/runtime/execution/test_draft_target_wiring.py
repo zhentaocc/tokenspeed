@@ -1368,6 +1368,7 @@ def test_setup_configures_every_stage_without_creating_a_drafter(
         SimpleNamespace(
             speculative_algorithm=algorithm,
             speculative_draft_lm_head_quantization="none",
+            speculative_draft_dense_quantization="none",
         ),
         SimpleNamespace(
             model=target, model_config=SimpleNamespace(hf_text_config=target_config)

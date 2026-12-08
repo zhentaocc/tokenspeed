@@ -301,6 +301,11 @@ def decode_monokernel_refusal(architectures: list[str]) -> str | None:
     )
 
 
+# EAGLE-4 only: ServerArgs refuses it under any other --speculative-algorithm,
+# so the MTP architecture check (draft_quantization_refusal) skips it.
+_DRAFT_DENSE_QUANTIZATION_FLAG = "--speculative-draft-dense-quantization"
+
+
 def draft_quantization_refusal(
     architectures: list[str], speculative_algorithm: str | None
 ) -> str | None:
@@ -880,6 +885,11 @@ class ServerArgs:
     # (docs/configuration/server.md); "none" keeps them as loaded.
     speculative_draft_lm_head_quantization: str = "none"
     speculative_draft_moe_quantization: str = "none"
+    # EAGLE-4 draft: its dense projections (fc, qkv, o, gate_up, down) in
+    # MXFP4 with MXFP8 activations for forwards of up to the row cap
+    # (docs/configuration/speculative-decoding.md); "none" keeps them BF16.
+    speculative_draft_dense_quantization: str = "none"
+    speculative_draft_dense_quantization_max_rows: int = 32
     speculative_num_steps: int = 3
     speculative_eagle_topk: int = 1
     speculative_num_draft_tokens: int | None = None
@@ -1457,7 +1467,7 @@ class ServerArgs:
                 raise ValueError(refusal)
         if architectures is not None:
             for flag, value in self._draft_quantization_options():
-                if value == "none":
+                if value == "none" or flag == _DRAFT_DENSE_QUANTIZATION_FLAG:
                     continue
                 refusal = draft_quantization_refusal(
                     architectures, self.speculative_algorithm
@@ -2775,6 +2785,26 @@ class ServerArgs:
             self.speculative_draft_moe_quantization,
             ("none", "mxfp4"),
         )
+        _require_choice(
+            _DRAFT_DENSE_QUANTIZATION_FLAG,
+            self.speculative_draft_dense_quantization,
+            ("none", "mxfp4"),
+        )
+        if (
+            self.speculative_draft_dense_quantization != "none"
+            and self.speculative_algorithm != "EAGLE4"
+        ):
+            raise ValueError(
+                f"{_DRAFT_DENSE_QUANTIZATION_FLAG} "
+                f"{self.speculative_draft_dense_quantization} quantizes an EAGLE-4 "
+                f"draft's dense layers, not --speculative-algorithm "
+                f"{self.speculative_algorithm}"
+            )
+        if self.speculative_draft_dense_quantization_max_rows < 1:
+            raise ValueError(
+                "--speculative-draft-dense-quantization-max-rows must be at least "
+                f"1, got {self.speculative_draft_dense_quantization_max_rows}"
+            )
         for flag, value in self._draft_quantization_options():
             if value != "none" and self.numerics in BITWISE_ENVELOPES:
                 # The batch-invariant logits path plans the dense head only,
@@ -3516,6 +3546,10 @@ class ServerArgs:
             (
                 "--speculative-draft-moe-quantization",
                 self.speculative_draft_moe_quantization,
+            ),
+            (
+                _DRAFT_DENSE_QUANTIZATION_FLAG,
+                self.speculative_draft_dense_quantization,
             ),
         )
 
@@ -5852,6 +5886,24 @@ class ServerArgs:
             "routed experts to MXFP4 at load, with the Quark scheme of the "
             "target's experts (mxfp4), so the draft runs the target's MXFP4 MoE "
             "kernels. A draft numerics change. none keeps them BF16.",
+        )
+        parser.add_argument(
+            "--speculative-draft-dense-quantization",
+            type=str,
+            default=ServerArgs.speculative_draft_dense_quantization,
+            choices=["none", "mxfp4"],
+            help="EAGLE-4: quantize a copy of the draft's dense projections (fc, "
+            "qkv, o, gate_up, down) to MXFP4 at startup (mxfp4); draft forwards "
+            "of up to --speculative-draft-dense-quantization-max-rows rows run "
+            "them with MXFP8 activations on gfx950, larger ones keep BF16. The "
+            "LM heads stay BF16. A draft numerics change. none keeps them BF16.",
+        )
+        parser.add_argument(
+            "--speculative-draft-dense-quantization-max-rows",
+            type=int,
+            default=ServerArgs.speculative_draft_dense_quantization_max_rows,
+            help="The most rows a draft forward projects through the "
+            "--speculative-draft-dense-quantization copies.",
         )
         parser.add_argument(
             "--speculative-num-steps",

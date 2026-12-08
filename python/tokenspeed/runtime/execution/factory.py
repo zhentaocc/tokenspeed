@@ -229,6 +229,19 @@ def configure_draft_target(
             draft_model.quantize_lm_head(
                 server_args.speculative_draft_lm_head_quantization
             )
+    if server_args.speculative_draft_dense_quantization != "none":
+        # Draft weight memory too, made before the KV-cache budget is
+        # profiled. ServerArgs admits the flag only for EAGLE-4 drafts.
+        with weights_region(
+            draft_model_runner.memory_saver_adapter,
+            server_args,
+            device=draft_model_runner.device,
+            is_draft_worker=True,
+        ):
+            draft_model.quantize_dense_layers(
+                server_args.speculative_draft_dense_quantization,
+                server_args.speculative_draft_dense_quantization_max_rows,
+            )
     if server_args.speculative_algorithm in AUX_CAPTURE_SPEC_ALGORITHMS:
         # capture the layers the draft was trained on, not the default
         aux_layer_ids = server_args.eagle3_layers_to_capture or _eagle_aux_layer_ids(

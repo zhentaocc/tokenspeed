@@ -45,6 +45,7 @@ from transformers import LlamaConfig
 from tokenspeed.runtime.distributed.comm_ops import all_gather
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
+from tokenspeed.runtime.layers.dense.small_m_mxfp4 import SmallMMxfp4LinearMethod
 from tokenspeed.runtime.layers.layernorm import RMSNorm
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.logits_processor import (
@@ -651,6 +652,39 @@ class LlamaForCausalLMEagle4(LlamaForCausalLMEagle3):
                 f"draft checkpoint has {len(expert_tensors)} expert tensors, expected "
                 f"up_proj and down_proj of {self.config.n_routed_experts} experts"
             )
+
+    def quantize_dense_layers(self, quantization: str, max_rows: int) -> None:
+        """Project small draft forwards through MXFP4 copies of the dense layers.
+
+        Under ``--speculative-draft-dense-quantization mxfp4``, called once
+        after loading: ``fc`` and the layer's q/k/v, o, gate/up and down
+        projections (and ``eh_proj`` when present) each get an MXFP4 copy
+        that forwards of up to ``max_rows`` rows run with MXFP8 activations.
+        The BF16 weights stay for larger forwards; the LM heads stay BF16.
+
+        Args:
+            quantization: The flag's value, ``mxfp4``.
+            max_rows: The most rows a forward projects through the copies.
+        """
+        if quantization != "mxfp4":
+            raise ValueError(f"unknown draft dense quantization {quantization!r}")
+        if getattr(self.config, "enable_moe", False):
+            raise ValueError(
+                "--speculative-draft-dense-quantization quantizes a dense draft "
+                "MLP; this draft has a latent MoE"
+            )
+        layer = self.model.midlayer
+        projections = [
+            self.model.fc,
+            layer.self_attn.qkv_proj,
+            layer.self_attn.o_proj,
+            layer.mlp.gate_up_proj,
+            layer.mlp.down_proj,
+        ]
+        if layer.eh_proj is not None:
+            projections.append(layer.eh_proj)
+        for projection in projections:
+            SmallMMxfp4LinearMethod.install(projection, max_rows)
 
     def exit_logits(
         self,

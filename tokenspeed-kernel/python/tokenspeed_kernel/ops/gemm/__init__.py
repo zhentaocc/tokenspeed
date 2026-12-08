@@ -152,6 +152,9 @@ __all__ = [
     "mxfp4_linear",
     "mxfp4_swiglu_linear",
     "prepare_mxfp4_linear",
+    # MXFP4 linear with dynamic MXFP8 activations, few rows
+    "mxfp4_a8_linear",
+    "prepare_mxfp4_a8_linear",
     "mm",
     "prepare_fp8_channel_weight",
     "mm_has_kernel_with_features",
@@ -1455,10 +1458,40 @@ def prepare_mxfp4_linear(
     Returns:
         The prepared weight; ``weight`` itself when the layout is unchanged.
     """
+    return _prepare_mxfp4_weight(
+        "mxfp4_swiglu_linear" if swiglu else "mxfp4_linear",
+        weight,
+        weight_scale,
+        solution,
+    )
+
+
+def prepare_mxfp4_a8_linear(
+    weight: torch.Tensor, weight_scale: torch.Tensor
+) -> Mxfp4LinearWeight:
+    """Prepare a checkpoint-order MXFP4 weight for ``mxfp4_a8_linear``.
+
+    Args:
+        weight: Packed E2M1 ``[N, K/2]`` uint8, the low nibble the even K
+            (``mxfp4_quantize`` order).
+        weight_scale: UE8M0 ``[N, K/32]`` uint8.
+
+    Returns:
+        The prepared weight; ``weight`` itself when the layout is unchanged.
+    """
+    return _prepare_mxfp4_weight("mxfp4_a8_linear", weight, weight_scale, None)
+
+
+def _prepare_mxfp4_weight(
+    mode: str,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    solution: str | None,
+) -> Mxfp4LinearWeight:
     n, k = weight.shape[0], weight.shape[1] * 2
     kernel = select_kernel(
         "gemm",
-        "mxfp4_swiglu_linear" if swiglu else "mxfp4_linear",
+        mode,
         MXFP4_LINEAR_SIGNATURE,
         traits=_mxfp4_linear_traits(n, k, None),
         solution=solution,
@@ -1544,6 +1577,30 @@ def mxfp4_swiglu_linear(
         BF16 ``[M, N/2]``; ``out`` when provided.
     """
     return _run_mxfp4_linear("mxfp4_swiglu_linear", x, weight, out)
+
+
+def mxfp4_a8_linear(
+    x: torch.Tensor,
+    weight: Mxfp4LinearWeight,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Dense MXFP4 linear with dynamic MXFP8 activations, for few rows.
+
+    Computes ``mxfp8(x) @ W.T`` where ``mxfp8`` scales each 32-value group of
+    ``x`` by a power of two (UE8M0, ``floor(log2(amax)) - 8``) into E4M3. The
+    kernels stream the weight once per output tile for all rows, so they pay
+    off for skinny ``x`` such as speculative draft layers.
+
+    Args:
+        x: BF16 ``[M, K]`` activations with unit inner stride.
+        weight: Weight from ``prepare_mxfp4_a8_linear``.
+        out: Optional BF16 ``[M, N]`` destination with unit inner stride.
+
+    Returns:
+        BF16 ``[M, N]``; ``out`` when provided.
+    """
+    return _run_mxfp4_linear("mxfp4_a8_linear", x, weight, out)
 
 
 # ===-----------------------------------------------------------------------===#
