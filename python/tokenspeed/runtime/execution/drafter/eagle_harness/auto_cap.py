@@ -28,9 +28,12 @@ so :class:`AutoCapRounds` measures it: serving runs in epochs of
 ``epoch_rounds`` rounds, each at one cap per cost data batch size, and an
 epoch's score is the accepted tokens over the host time of its clean rounds
 (same batch, no prefill, the cap applied). :class:`CapBandit` turns the
-scores into the next epoch's cap: it tries every verify graph width once,
-widest first, then holds the best, and every ``hold_epochs`` epochs probes a
-neighbouring width so the choice follows the context as it grows.
+scores into the next epoch's cap: once the widest width (no cap) has
+``min_epochs`` epochs it tries every narrower width once, then holds the
+best, and every ``hold_epochs`` epochs probes a neighbouring width so the
+choice follows the context as it grows. A batch size served too rarely to
+book its trial or probe epoch soon goes back to its safe width, so rare
+batch sizes run uncapped instead of at an unscored width.
 """
 
 from __future__ import annotations
@@ -64,8 +67,9 @@ class CapBandit:
     average of their epochs' throughput.
 
     :meth:`choose` returns the next epoch's arm, given that the current one's
-    epoch is still running (its score lands a decision later): an arm never
-    scored first, widest first; else the best (a challenger must beat the
+    epoch is still running (its score lands a decision later): the widest
+    arm until it has ``min_epochs`` epochs, then an arm never scored, widest
+    first; else the best (a challenger must beat the
     incumbent by ``margin``), except every ``hold_epochs`` decisions on it a
     neighbour, alternately narrower and wider, for one epoch.
     """
@@ -77,15 +81,19 @@ class CapBandit:
         alpha: float = 0.3,
         margin: float = 0.02,
         hold_epochs: int = 6,
+        min_epochs: int = 3,
     ) -> None:
         if not arms:
             raise ValueError("a verify cap bandit needs at least one arm")
+        if min_epochs < 1:
+            raise ValueError(f"min_epochs is at least 1, got {min_epochs}")
         if not 0 < alpha <= 1:
             raise ValueError(f"score average alpha is in (0, 1], got {alpha}")
         self.arms = sorted(set(arms), reverse=True)
         self.alpha = alpha
         self.margin = margin
         self.hold_epochs = hold_epochs
+        self.min_epochs = min_epochs
         self.scores: dict[int, float] = {}
         self.epochs: dict[int, int] = {arm: 0 for arm in self.arms}
         self.current = self.arms[0]
@@ -103,6 +111,9 @@ class CapBandit:
 
     def choose(self) -> int:
         """The next epoch's arm (also :attr:`current`)."""
+        if self.epochs[self.arms[0]] < self.min_epochs:
+            self.current = self.arms[0]
+            return self.current
         unscored = [a for a in self.arms if a not in self.scores and a != self.current]
         if unscored:
             self.current = unscored[0]
@@ -125,6 +136,12 @@ class CapBandit:
             return self.current
         self.current = incumbent
         return self.current
+
+    def retreat(self) -> None:
+        """Back to the safe arm (the incumbent, else the widest) when the
+        current one's epoch could not be booked."""
+        self.current = self.arms[0] if self.incumbent is None else self.incumbent
+        self._held = 0
 
     def _neighbour(self, arm: int) -> int:
         i = self.arms.index(arm)
@@ -161,7 +178,9 @@ class AutoCapRounds:
     request prefills in either, its batch size's cap is its bandit's arm, and
     it is past the epoch's first ``warmup_rounds`` rounds (the last epoch's
     cap may still size them). An epoch with fewer than half its rounds clean,
-    or clean rounds of more than one cost data batch size, books nothing.
+    or clean rounds of more than one cost data batch size, books nothing. A
+    cost data batch size none of whose epochs was booked in the last
+    ``stale_epochs`` decisions retreats to its safe arm (:meth:`CapBandit.retreat`).
 
     Args:
         policy: The device policy whose caps it sets.
@@ -171,6 +190,8 @@ class AutoCapRounds:
         file_group: The TP ranks' CPU group (None: this rank alone).
         max_bs: The largest batch ``draft`` copies accept lengths of.
         device: The accept lengths' device.
+        stale_epochs: Decisions without a booked epoch before a cost data
+            batch size retreats to its safe arm.
         bandit_kwargs: Passed to each :class:`CapBandit`.
     """
 
@@ -185,6 +206,7 @@ class AutoCapRounds:
         max_bs: int,
         device: torch.device,
         warmup_rounds: int = 2,
+        stale_epochs: int = 2,
         clock=time.perf_counter,
         **bandit_kwargs,
     ) -> None:
@@ -199,9 +221,12 @@ class AutoCapRounds:
         self.recorder = recorder
         self.file_group = file_group
         self.warmup_rounds = warmup_rounds
+        self.stale_epochs = stale_epochs
         self.clock = clock
         self.bandit_kwargs = bandit_kwargs
         self.bandits: dict[int, CapBandit] = {}
+        # Decisions since each cost data batch size's last booked epoch.
+        self._stale: dict[int, int] = {}
         self.rounds = 0
         self.epochs_booked = 0
         self.epochs_dropped = 0
@@ -292,8 +317,14 @@ class AutoCapRounds:
             bandit.record(arm, (total - last) / seconds)
             self.epochs_booked += 1
             decided.add(bucket)
-        for bucket in decided:
-            self.bandits[bucket].choose()
+        for bucket, bandit in self.bandits.items():
+            if bucket in decided:
+                self._stale[bucket] = 0
+                bandit.choose()
+                continue
+            self._stale[bucket] = stale = self._stale.get(bucket, 0) + 1
+            if stale > self.stale_epochs:
+                bandit.retreat()
         caps = list(self.policy.base_verify_cap)
         for bs in range(1, len(caps)):
             bandit = self.bandits.get(self.policy.cost_batch_size[bs])
