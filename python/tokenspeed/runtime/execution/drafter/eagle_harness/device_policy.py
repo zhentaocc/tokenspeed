@@ -94,6 +94,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     IntervalCost,
     max_batch_size,
 )
+from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.triton import tl, triton
 
 __all__ = ["DevicePolicy", "write_round_slots"]
@@ -193,22 +194,64 @@ _MAX_WIDTHS = 32
 _VERIFY_TAG_SHIFT = 8
 
 
+def parse_verify_cap(spec: str, max_bs: int, verify_num: int) -> list[int]:
+    """``TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP`` (``"BS:WIDTH,..."``, e.g.
+    ``"16:4"``) as each live batch size's verify width cap, indexed by batch
+    size 0..max_bs: the entry with the largest ``BS`` not above the batch
+    applies, ``verify_num`` (no cap) below the first.
+
+    Raises:
+        ValueError: An entry is not ``BS:WIDTH`` with ``BS >= 1`` and
+            ``WIDTH >= 1``.
+    """
+    entries = {}
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        bs, sep, width = part.partition(":")
+        if not sep or not bs.strip().isdigit() or not width.strip().isdigit():
+            raise ValueError(f"verify cap {spec!r}: entries are BS:WIDTH")
+        if int(bs) < 1 or int(width) < 1:
+            raise ValueError(f"verify cap {spec!r}: BS and WIDTH are at least 1")
+        entries[int(bs)] = int(width)
+    caps, cap = [], verify_num
+    for bs in range(max_bs + 1):
+        cap = min(entries[bs], verify_num) if bs in entries else cap
+        caps.append(cap)
+    return caps
+
+
 @triton.jit
 def _publish_verify_num_kernel(
     state_ptr,
     device_rounds_ptr,
     verify_host_ptr,
+    cap_ptr,
+    hist_ptr,
+    hist_len,
+    BATCH_SIZE: tl.constexpr,
     VERIFY_NUM: tl.constexpr,
     VERIFY_TAG_SHIFT: tl.constexpr,
 ):
-    """Stores the round's ``verify_num`` tagged with its ``begin_round``
-    count into the pinned host word the host polls."""
-    verify_num = tl.load(state_ptr + VERIFY_NUM).to(tl.int64)
+    """Caps the round's ``verify_num`` at its batch size's ``cap`` (the
+    batch's verify history books the capped width, which sizes its next
+    draft budgets), then stores it tagged with its ``begin_round`` count into
+    the pinned host word the host polls."""
+    bs = tl.load(state_ptr + BATCH_SIZE)
+    verify_num = tl.load(state_ptr + VERIFY_NUM)
+    if bs > 0:
+        cap = tl.load(cap_ptr + bs)
+        if verify_num > cap:
+            verify_num = cap
+            tl.store(state_ptr + VERIFY_NUM, verify_num)
+            last = hist_ptr + (bs - 1).to(tl.int64) * hist_len + hist_len - 1
+            tl.store(last, verify_num, mask=hist_len > 0)
     rounds = tl.load(device_rounds_ptr)
     # Write-through: the store reaches host memory, not only the device's caches.
     tl.store(
         verify_host_ptr,
-        (rounds << VERIFY_TAG_SHIFT) | verify_num,
+        (rounds << VERIFY_TAG_SHIFT) | verify_num.to(tl.int64),
         cache_modifier=".wt",
     )
 
@@ -719,6 +762,14 @@ class DevicePolicy:
             recent = torch.arange(-_RECENT_VERIFY_ROUNDS, 0)
         self._state = torch.tensor(state, dtype=torch.int32, device=device)
         self._hist = hist.to(device=device, dtype=torch.int32)
+        # Each live batch size's verify width cap (TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP).
+        self._verify_cap = torch.tensor(
+            parse_verify_cap(
+                envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.get(), max_bs, verify_num
+            ),
+            dtype=torch.int32,
+            device=device,
+        )
         self._recent = recent.to(device=device, dtype=torch.int32)
         # The ranked scores the next round sizes its verify on (none before the first).
         self._ranked = torch.zeros(
@@ -904,6 +955,10 @@ class DevicePolicy:
             self._state,
             self._device_rounds,
             self.verify_host,
+            self._verify_cap,
+            self._hist,
+            self._hist.shape[1],
+            BATCH_SIZE=_BATCH_SIZE,
             VERIFY_NUM=_VERIFY_NUM,
             VERIFY_TAG_SHIFT=_VERIFY_TAG_SHIFT,
         )
