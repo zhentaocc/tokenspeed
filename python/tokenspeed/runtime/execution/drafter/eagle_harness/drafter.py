@@ -100,6 +100,9 @@ from tokenspeed.runtime.execution.forward_batch_info import (
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.tree_spec import TreeSpec, TreeSpecConfig
 from tokenspeed.runtime.layers.attention.configs.base import resolve_cache_layer_types
+from tokenspeed.runtime.layers.attention.configs.linear_attn import (
+    PACKED_TREE_VERIFY_MIN_NODES,
+)
 from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
 from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackend,
@@ -132,7 +135,7 @@ _VERIFY_WIDTH_BUCKETS = (8, 16)
 # the step to 16 in units of a width-8 verify. Width 1 (the root alone) runs
 # as 4 rows: a one-row verify would take the attention backends' decode path,
 # and a batch's verify is weight-bound up to about 128 rows.
-_BATCH_VERIFY_WIDTH_BUCKETS = (4, 8, 16)
+_BATCH_VERIFY_WIDTH_BUCKETS = (PACKED_TREE_VERIFY_MIN_NODES, 8, 16)
 
 
 @dataclasses.dataclass

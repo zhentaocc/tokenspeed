@@ -57,6 +57,10 @@ from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.state.mamba import (
     MambaAttnBackend,
 )
+from tokenspeed.runtime.layers.attention.configs.linear_attn import (
+    PACKED_TREE_VERIFY_MIN_NODES,
+    tree_node_state_nodes,
+)
 
 BATCH = 2
 DRAFT_TOKENS = 3
@@ -341,8 +345,8 @@ def test_qwen_replay_tree_matches_staged_tree(state_dtype, parents, paths):
     replay_out = _prepare_verify(replay_backend, replay_pool, inputs)
     staged_out = _prepare_verify(staged_backend, staged_pool, inputs)
     torch.cuda.synchronize()
-    assert (replay_backend._tree_node_states is not None) == (
-        gdn_tree_verify_needs_node_states(tree.num_nodes)
+    assert (replay_backend._tree_node_states is not None) == bool(
+        tree_node_state_nodes(tree.num_nodes)
     )
     tol = dict(atol=0.0, rtol=0.0)
     if not gdn_tree_verify_needs_node_states(tree.num_nodes):
@@ -524,17 +528,20 @@ def test_qwen_replay_chain_matches_staged_verify(state_dtype, draft_tokens):
 
 
 @pytest.mark.parametrize(
-    ("draft_tokens", "node_states"), [(7, True), (8, False), (16, False), (17, True)]
+    ("draft_tokens", "node_states"),
+    [(3, 3), (4, 4), (7, 7), (8, PACKED_TREE_VERIFY_MIN_NODES), (16, 4), (17, 17)],
 )
-def test_qwen_replay_tree_keeps_node_states_only_outside_the_chunked_sizes(
+def test_qwen_replay_tree_keeps_node_states_for_its_step_by_step_widths(
     draft_tokens, node_states
 ):
+    """A tree verified step by step keeps its nodes' states; a chunked one
+    those of its packed width-4 verify."""
     conv, recurrent = _initial_pools()
     backend, _ = _make_backend(
         conv, recurrent, replay=True, draft_tree=True, draft_tokens=draft_tokens
     )
     backend.preallocate_verify_workspace(BATCH, draft_tokens)
-    assert (backend._tree_node_states is not None) == node_states
+    assert backend._tree_node_states.shape[:2] == (BATCH, node_states)
 
 
 def _verify_one_request(backend, pool, inputs, rows):
@@ -677,15 +684,18 @@ def _verify_requests(backend, pool, inputs, width, nodes):
         backend.tree_verify.unpack()
 
 
-@pytest.mark.parametrize("rows", [4, 8, 16])
+@pytest.mark.parametrize(
+    ("nodes", "rows"), [(32, 4), (32, 8), (32, 16), (16, 4), (8, 4)]
+)
 @pytest.mark.parametrize("replay", [False, True])
-def test_a_narrower_tree_verify_of_a_batch_matches_the_padded_windows(replay, rows):
-    """Two requests verifying the first ``rows`` nodes of their 32-node
+def test_a_narrower_tree_verify_of_a_batch_matches_the_padded_windows(
+    replay, nodes, rows
+):
+    """Two requests verifying the first ``rows`` nodes of their ``nodes``-node
     trees, request-major (the EAGLE-Harness verify width buckets at bs>1),
     output those rows of the full verify and commit the same accepted
     paths: the scratch rows keep the window's spacing, the ReplaySSM payload
-    the narrower one."""
-    nodes = 32
+    the narrower one. A chunked tree's width-4 verify runs step by step."""
     # Request 0: a binary tree, accept 0 -> 1 -> 3 -> 7; request 1: a chain,
     # accept 0 -> 1 -> 2 (each its nodes below ``rows``).
     tree = _tree_verify_inputs(
