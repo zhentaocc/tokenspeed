@@ -51,7 +51,9 @@ A round, on one stream (every launch graph-capturable, sizes on the device):
    ``d`` drafts and leaves ``go[d + 1]`` one depth ahead), then draft depth
    ``d`` (``widths[d]`` lanes, children from ``cumu_starts[d]``) and queue
    its work deltas when ``work_sizes[d]`` (that node count). The work deltas
-   of every depth take ``past_verify_num`` as their verify width. The
+   of every depth take ``past_verify_num`` as their verify width (the batch
+   size's widest recent verify, at least its tier's floor bounded by its
+   verify cap). The
    decision that stops the round also writes ``verify_count`` and ``flat``
    and, in a sampled round, the next sampled round's planned stop depth.
 4. Rank the pool's best ``verify_count`` of ``cumu_count`` nodes;
@@ -123,8 +125,9 @@ __all__ = ["DevicePolicy", "write_round_slots"]
     _FLAT,
     _VERIFY_NUM,
     _TABLE_WIDTH,
+    _VERIFY_CAP,
     _NUM_STATE,
-) = range(22)
+) = range(23)
 # Rows of the slot tensor (``SlotRow``).
 _WIDTH_ROW, _CUMU_START_ROW, _WORK_SIZE_ROW, _GO_ROW, _NUM_SLOT_ROWS = range(5)
 # Columns of the batch table (``BatchCol``).
@@ -567,6 +570,13 @@ def _tree_tables(
     }
 
 
+def _tree_cap_entry(policy: DevicePolicy, bs: int) -> int:
+    """A tree's batch table entry of ``bs``: its verify cap, which bounds
+    the round's verify floor (0: uncapped)."""
+    cap = policy.verify_cap[bs]
+    return cap if cap < policy.verify_num_limit else 0
+
+
 def _chain_tables(
     costs: list[BatchCost], names: list[str], depth: int
 ) -> dict[str, torch.Tensor]:
@@ -653,7 +663,10 @@ def _build_tables_host(
         row[_CHAIN_TIER_ROW_COL] = int(bs <= _CHAIN_TINY_MAX_BS)
         row[_INTERVALS_COL] = len(cost.intervals)
         row[_CACHE_STEP_COL] = cost.cache_length_step
-        row[_TABLE_WIDTH_COL] = chain_table_width(policy.chain_width_table, bs) or 0
+        if policy.chain:
+            row[_TABLE_WIDTH_COL] = chain_table_width(policy.chain_width_table, bs) or 0
+        else:
+            row[_TABLE_WIDTH_COL] = _tree_cap_entry(policy, bs)
     tables = {
         "batch_table": batch_table,
         "interval_i32": torch.zeros(0, dtype=torch.int32),
@@ -762,6 +775,14 @@ class DevicePolicy:
         self._rounds = 0
         max_bs = max_batch_size(compute_intensity)
         self.max_bs = max_bs
+        # Each live batch size's verify width cap (``verify_cap``, else
+        # TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP); the tables hold a tree's.
+        if verify_cap is None:
+            verify_cap = envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.get()
+        self.base_verify_cap = parse_verify_cap(verify_cap, max_bs, verify_num)
+        self.verify_cap = list(self.base_verify_cap)
+        # Each source's caps (set_verify_cap; live costs' seeding, auto caps).
+        self._cap_sources: dict[str, list[int]] = {}
         self._tables = _build_tables(self, cost_data, max_bs)
         # Each live batch size's cost data batch size (the tables' nearest).
         self.cost_batch_size = [0] + [
@@ -787,14 +808,6 @@ class DevicePolicy:
             recent = torch.arange(-_RECENT_VERIFY_ROUNDS, 0)
         self._state = torch.tensor(state, dtype=torch.int32, device=device)
         self._hist = hist.to(device=device, dtype=torch.int32)
-        # Each live batch size's verify width cap (``verify_cap``, else
-        # TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP).
-        if verify_cap is None:
-            verify_cap = envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.get()
-        self.base_verify_cap = parse_verify_cap(verify_cap, max_bs, verify_num)
-        self.verify_cap = list(self.base_verify_cap)
-        # Each source's caps (set_verify_cap; live costs' seeding, auto caps).
-        self._cap_sources: dict[str, list[int]] = {}
         self._verify_cap = torch.tensor(
             self.base_verify_cap, dtype=torch.int32, device=device
         )
@@ -884,6 +897,17 @@ class DevicePolicy:
         self._verify_cap.copy_(src, non_blocking=True)
         self.verify_cap = caps
         self._clamp_history()
+        if not self.chain:
+            # The tables' caps, which bound a round's verify floor.
+            column = torch.tensor(
+                [_tree_cap_entry(self, bs) for bs in range(1, self.max_bs + 1)],
+                dtype=torch.int64,
+            )
+            if torch.device(self.device).type == "cuda":
+                column = column.pin_memory()
+            self._tables.batch_table[:, _TABLE_WIDTH_COL].copy_(
+                column, non_blocking=True
+            )
 
     def _clamp_history(self) -> None:
         """Bounds each batch size's verify history by its cap: drafting sizes
