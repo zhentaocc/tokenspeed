@@ -91,6 +91,7 @@ class CapBandit:
         margin: float = 0.02,
         hold_epochs: int = 6,
         min_epochs: int = 3,
+        outlier: float = 2.0,
     ) -> None:
         if not arms:
             raise ValueError("a verify cap bandit needs at least one arm")
@@ -103,6 +104,7 @@ class CapBandit:
         self.margin = margin
         self.hold_epochs = hold_epochs
         self.min_epochs = min_epochs
+        self.outlier = outlier
         self.scores: dict[int, float] = {}
         self.epochs: dict[int, int] = {arm: 0 for arm in self.arms}
         # Paired scores: each arm's seconds per round, the widest arm's tokens
@@ -125,17 +127,25 @@ class CapBandit:
 
     def record_epoch(
         self, arm: int, rounds: int, seconds: float, tokens: list[float]
-    ) -> None:
+    ) -> bool:
         """Book an epoch of ``arm``: ``rounds`` rounds in ``seconds``, whose
         verifies accepted ``tokens[w - 1]`` tokens in their first ``w``
         slots. Then every arm with a round time and a share (the widest
         arm's epochs book the shares) scores its share of the widest arm's
-        tokens per round over its own seconds per round."""
+        tokens per round over its own seconds per round.
+
+        Returns False, booking nothing, for an epoch whose rounds took over
+        ``outlier`` times the fastest arm's (a host stall, not the cap)."""
         if arm not in self.epochs:
             raise ValueError(f"verify cap {arm} is not an arm of {self.arms}")
+        round_seconds = seconds / rounds
+        if self.round_seconds and round_seconds > self.outlier * min(
+            self.round_seconds.values()
+        ):
+            return False
         self.epochs[arm] += 1
         self.round_seconds[arm] = self._average(
-            self.round_seconds.get(arm), seconds / rounds
+            self.round_seconds.get(arm), round_seconds
         )
         widest = self.arms[0]
         total = tokens[arm - 1]
@@ -145,11 +155,11 @@ class CapBandit:
                 self.shares[a] = self._average(
                     self.shares.get(a), tokens[a - 1] / total
                 )
-        if self.widest_tokens is None:
-            return
-        for a, round_seconds in self.round_seconds.items():
-            if a in self.shares and round_seconds > 0:
-                self.scores[a] = self.shares[a] * self.widest_tokens / round_seconds
+        if self.widest_tokens is not None:
+            for a, round_seconds in self.round_seconds.items():
+                if a in self.shares and round_seconds > 0:
+                    self.scores[a] = self.shares[a] * self.widest_tokens / round_seconds
+        return True
 
     def _average(self, last: float | None, value: float) -> float:
         return value if last is None else last + self.alpha * (value - last)
@@ -386,9 +396,11 @@ class AutoCapRounds:
             if seconds <= 0 or arm not in bandit.epochs:
                 self.epochs_dropped += 1
                 continue
-            bandit.record_epoch(
+            if not bandit.record_epoch(
                 arm, rounds, seconds, [t - l for t, l in zip(total, last)]
-            )
+            ):
+                self.epochs_dropped += 1
+                continue
             self.epochs_booked += 1
             decided.add(bucket)
         for bucket, bandit in self.bandits.items():

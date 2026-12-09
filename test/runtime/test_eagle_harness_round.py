@@ -36,9 +36,9 @@ import logging
 import os
 import random
 import sys
-from types import SimpleNamespace
 from collections.abc import Callable
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pytest  # noqa: E402

@@ -220,6 +220,19 @@ def test_auto_cap_settles_on_the_fastest_width() -> None:
     )
 
 
+def test_paired_scores_drop_stalled_epochs() -> None:
+    """An epoch of rounds over twice the fastest arm's (a host stall) books
+    nothing; the arms keep their scores."""
+    bandit = CapBandit(ARMS, min_epochs=1)
+    tokens = [float(min(w, 5)) * 10 for w in range(1, WINDOW + 1)]
+    assert bandit.record_epoch(16, 10, 1.0, tokens)
+    assert bandit.record_epoch(8, 10, 0.8, tokens)
+    scores = dict(bandit.scores)
+    assert scores[8] == pytest.approx(50 / 0.8)
+    assert not bandit.record_epoch(8, 10, 1.7, tokens)
+    assert bandit.scores == scores and bandit.epochs[8] == 1
+
+
 def test_auto_cap_books_clean_rounds_only() -> None:
     """Prefill rounds, the rounds after them and a changed batch are not
     clean; an epoch with under half its rounds clean books nothing."""
