@@ -95,7 +95,9 @@ def _reference_rows(latent: torch.Tensor, rope: torch.Tensor) -> torch.Tensor:
     scale = torch.ldexp(torch.ones_like(amax), exponent - 127)
     codes = _encode_e2m1(groups / scale[..., None]).view(n, RANK)
     packed = (codes[:, 0::2] | (codes[:, 1::2] << 4)).to(torch.uint8)
-    rope_bytes = rope.to(torch.bfloat16).contiguous().view(torch.uint8)
+    # E4M3, saturated at +-448 and rounded to nearest even.
+    rope_e4m3 = rope.float().clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    rope_bytes = rope_e4m3.contiguous().view(torch.uint8)
     return torch.cat([packed, exponent.to(torch.uint8), rope_bytes], dim=1)
 
 
@@ -109,7 +111,7 @@ def _decode_rows(rows: torch.Tensor) -> torch.Tensor:
     exponent = rows[:, RANK // 2 : RANK // 2 + RANK // 32].to(torch.int32)
     scale = torch.ldexp(torch.ones(exponent.shape, device=rows.device), exponent - 127)
     latent = (values.view(n, -1, 32) * scale[..., None]).view(n, RANK)
-    rope = rows[:, RANK // 2 + RANK // 32 :].contiguous().view(torch.bfloat16)
+    rope = rows[:, RANK // 2 + RANK // 32 :].contiguous().view(torch.float8_e4m3fn)
     return torch.cat([latent, rope.float()], dim=1)
 
 
@@ -203,11 +205,10 @@ def test_sanitized_store_reads_back_finite():
         write_mask=None,
         sanitize=True,
     )
-    # NaN as 0; the latent clamped to the largest that decodes finite, the BF16
-    # RoPE key to BF16's.
+    # NaN as 0; the latent clamped to the largest that decodes finite, the E4M3
+    # RoPE key saturated at +-448.
     clean = latent.nan_to_num(nan=0.0)
     clean[:, :RANK] = clean[:, :RANK].clamp(-_MXFP4_MAX, _MXFP4_MAX)
-    clean[:, RANK:] = clean[:, RANK:].clamp(-_BF16_MAX, _BF16_MAX)
     assert torch.equal(
         _rows(cache, slots), _reference_rows(clean[:, :RANK], clean[:, RANK:])
     )
@@ -218,7 +219,7 @@ def test_sanitized_store_reads_back_finite():
     assert out[1, 300] == -_MXFP4_MAX
     assert out[1, 400] == _MXFP4_MAX
     assert out[0, 100] == 0 and out[1, RANK + 4] == 0
-    assert out[1, RANK + 3] == -_BF16_MAX
+    assert out[1, RANK + 3] == -448
 
 
 def test_store_and_gather_read_strided_slots_and_mask():
@@ -265,6 +266,30 @@ def test_store_and_gather_take_an_empty_batch(shape):
     dequant_gather_mla_latent_mxfp4(
         cache, torch.empty(0, dtype=torch.int64, device="cuda"), out, kv_lora_rank=RANK
     )
+
+
+def test_store_saturates_the_rope_key_to_e4m3():
+    latent = _latent(1, seed=6, dtype=torch.float32)
+    latent[0, RANK : RANK + 4] = torch.tensor([1000.0, -1000.0, 448.0, 0.3])
+    cache = _cache(4, paged=False)
+    slots = torch.tensor([1], device="cuda")
+    quantize_store_mla_latent_mxfp4(
+        latent[:, :RANK],
+        latent[:, RANK:],
+        cache,
+        slots,
+        write_mask=None,
+        sanitize=False,
+    )
+    rope = _rows(cache, slots)[0, RANK // 2 + RANK // 32 :]
+    assert rope.numel() == ROPE and ROW == RANK // 2 + RANK // 32 + ROPE
+    values = rope.view(torch.float8_e4m3fn).float()[:4].tolist()
+    assert values == [
+        448.0,
+        -448.0,
+        448.0,
+        float(torch.tensor(0.3).to(torch.float8_e4m3fn).float()),
+    ]
 
 
 @pytest.mark.parametrize("paged", [False, True])

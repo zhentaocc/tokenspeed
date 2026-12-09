@@ -24,14 +24,15 @@ One token's row of an MLA layer is ``kv_lora_rank`` latent values (keys and
 values share them) and ``rope_dim`` RoPE key values. An MXFP4 row stores, in
 bytes::
 
-    [ kv_lora_rank / 2 packed E2M1 | kv_lora_rank / 32 UE8M0 | rope_dim BF16 ]
+    [ kv_lora_rank / 2 packed E2M1 | kv_lora_rank / 32 UE8M0 | rope_dim E4M3 ]
 
-400 bytes for Kimi-K3.1's 512 + 64, against 576 for an FP8 row and 1152 for
+336 bytes for Kimi-K3.1's 512 + 64, against 576 for an FP8 row and 1152 for
 BF16. Each group of 32 latent values shares one power-of-two scale, the
 smallest that brings the group's absolute maximum within E2M1's 6.0 (the
 OCP MX ``ceil`` rule); the codes round to nearest with ties to the even code
 and the even element sits in the low nibble, the layout ``tl.dot_scaled``'s
-``"e2m1"`` operand reads. The RoPE part is copied as BF16.
+``"e2m1"`` operand reads. The RoPE part is stored as E4M3 (saturated at
++-448, round to nearest even), as an FP8 MLA cache stores it.
 """
 
 from __future__ import annotations
@@ -54,13 +55,11 @@ __all__ = [
 ]
 
 MXFP4_LATENT_GROUP = 32
-# torch.finfo(torch.bfloat16).max: a sanitizing write stores the RoPE key's
-# +-inf as this, as set_mla_kv_buffer_triton does for a BF16 cache.
-_BF16_MAX = tl.constexpr(3.3895313892515355e38)
 # The largest latent value that decodes finite: E2M1's 6 at the scale 2**125.
 # A sanitizing write clamps the latent here; BF16 max would round to the code
 # 4 at the scale 2**126 and decode as 2**128, which is inf.
 _MXFP4_MAX = tl.constexpr(6.0 * 2.0**125)
+_E4M3_MAX = tl.constexpr(448.0)
 
 
 def mla_mxfp4_row_bytes(kv_lora_rank: int, rope_dim: int) -> int:
@@ -71,7 +70,7 @@ def mla_mxfp4_row_bytes(kv_lora_rank: int, rope_dim: int) -> int:
         )
     if rope_dim < 0:
         raise ValueError(f"rope_dim must be non-negative, got {rope_dim}")
-    return kv_lora_rank // 2 + kv_lora_rank // MXFP4_LATENT_GROUP + 2 * rope_dim
+    return kv_lora_rank // 2 + kv_lora_rank // MXFP4_LATENT_GROUP + rope_dim
 
 
 def mla_mxfp8_query_bytes(kv_lora_rank: int, rope_dim: int) -> int:
@@ -109,9 +108,6 @@ def mla_latent_mxfp4_geometry(
             "an MXFP4 latent cache is a [slots, 1, row_bytes] or [pages, "
             f"page_size, 1, row_bytes] view, got {tuple(cache.shape)}"
         )
-    # The BF16 RoPE part is read and written through a BF16 view of the rows.
-    if any(stride % 2 for stride in geometry[1:]) or cache.data_ptr() % 2:
-        raise ValueError("MXFP4 latent cache rows must start on 2-byte boundaries")
     return geometry
 
 
@@ -258,9 +254,11 @@ def _quantize_store_mla_latent_mxfp4_kernel(
         pe = tl.load(pe_ptr + tok * pe_stride + tl.arange(0, ROPE)).to(tl.float32)
         if SANITIZE:
             pe = tl.where(pe != pe, 0.0, pe)
-            pe = tl.minimum(tl.maximum(pe, -_BF16_MAX), _BF16_MAX)
-        pe_row = (row + RANK // 2 + groups).to(tl.pointer_type(tl.bfloat16))
-        tl.store(pe_row + tl.arange(0, ROPE), pe.to(tl.bfloat16))
+        pe = tl.minimum(tl.maximum(pe, -_E4M3_MAX), _E4M3_MAX)
+        tl.store(
+            row + RANK // 2 + groups + tl.arange(0, ROPE),
+            pe.to(tl.float8e4nv).to(tl.uint8, bitcast=True),
+        )
 
 
 def quantize_store_mla_latent_mxfp4(
@@ -276,7 +274,7 @@ def quantize_store_mla_latent_mxfp4(
     query_mxfp8: torch.Tensor | None = None,
 ) -> None:
     """Quantize the leading ``slots.numel()`` latent rows to MXFP4 and store
-    them with their RoPE rows (as BF16) at ``slots``, in one launch that can
+    them with their RoPE rows (as E4M3) at ``slots``, in one launch that can
     also assemble the attention query: its RoPE channels, or the whole packed
     MXFP8 query the decode reads.
 
@@ -289,8 +287,9 @@ def quantize_store_mla_latent_mxfp4(
             ``S`` are not stored.
         write_mask: optional ``[S]`` bool, any stride; rows where it is
             False are not written.
-        sanitize: store NaN as 0, clamp the latent to +-3 * 2**126 (the
-            largest value that decodes finite) and the RoPE key to +-BF16 max.
+        sanitize: store NaN as 0 and clamp the latent to +-3 * 2**126 (the
+            largest value that decodes finite); the RoPE key saturates to
+            +-448 either way.
         q_pe: optional ``[T, heads, rope_dim]`` query RoPE rows, copied into
             ``query[..., kv_lora_rank:]`` (or ``query_mxfp8``) for all ``T``
             rows.
@@ -426,8 +425,8 @@ def _dequant_gather_mla_latent_mxfp4_kernel(
     tl.store(out + tl.arange(0, RANK), latent.to(out_ptr.dtype.element_ty))
 
     if ROPE > 0:
-        pe_row = (row + RANK // 2 + groups).to(tl.pointer_type(tl.bfloat16))
-        pe = tl.load(pe_row + tl.arange(0, ROPE), mask=valid, other=0.0)
+        pe = tl.load(row + RANK // 2 + groups + tl.arange(0, ROPE), mask=valid, other=0)
+        pe = pe.to(tl.float8e4nv, bitcast=True).to(tl.float32)
         tl.store(out + RANK + tl.arange(0, ROPE), pe.to(out_ptr.dtype.element_ty))
 
 
