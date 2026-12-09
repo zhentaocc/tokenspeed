@@ -81,16 +81,35 @@ def test_bandit_averages_scores() -> None:
 def test_bandit_probes_neighbours_alternately() -> None:
     """After ``hold_epochs`` decisions on the incumbent it runs a narrower
     neighbour, then the incumbent, then a wider neighbour."""
-    bandit = CapBandit(ARMS, hold_epochs=2, min_epochs=1)
+    bandit = CapBandit(ARMS, hold_epochs=2, min_epochs=1, max_hold=2, prune=1.0)
     for arm, score in ((16, 100.0), (8, 120.0), (4, 90.0)):
         bandit.record(arm, score)
     picks = [bandit.choose() for _ in range(9)]
     assert picks == [8, 8, 4, 8, 8, 16, 8, 8, 4]
     # At an end, the only neighbour.
-    edge = CapBandit(ARMS, hold_epochs=0, min_epochs=1)
+    edge = CapBandit(ARMS, hold_epochs=0, min_epochs=1, prune=1.0)
     for arm, score in ((16, 90.0), (8, 100.0), (4, 120.0)):
         edge.record(arm, score)
     assert [edge.choose() for _ in range(2)] == [8, 8]
+
+
+def test_bandit_backs_off_and_prunes_probes() -> None:
+    """Probes that keep the incumbent double the interval (up to
+    ``max_hold``); a neighbour scored past ``prune`` below is not probed."""
+    bandit = CapBandit(ARMS, hold_epochs=1, min_epochs=1, max_hold=4, prune=0.1)
+    for arm, score in ((16, 100.0), (8, 105.0), (4, 80.0)):
+        bandit.record(arm, score)
+    picks = [bandit.choose() for _ in range(16)]
+    # 4 is pruned (24% below): every probe is the wider 16, at intervals 1, 2, 4, 4.
+    assert picks == [8, 16, 8, 8, 16, 8, 8, 8, 8, 16, 8, 8, 8, 8, 16, 8]
+    # A new incumbent resets the interval.
+    bandit.record(16, 140.0)
+    assert [bandit.choose() for _ in range(3)] == [16, 8, 16]
+    # Both neighbours pruned: no probe.
+    lone = CapBandit(ARMS, hold_epochs=0, min_epochs=1, prune=0.05)
+    for arm, score in ((16, 80.0), (8, 100.0), (4, 80.0)):
+        lone.record(arm, score)
+    assert [lone.choose() for _ in range(3)] == [8, 8, 8]
 
 
 def test_bandit_holds_the_widest_arm_for_min_epochs() -> None:
@@ -104,7 +123,7 @@ def test_bandit_holds_the_widest_arm_for_min_epochs() -> None:
 
 
 def test_bandit_retreats_to_the_safe_arm() -> None:
-    bandit = CapBandit(ARMS, min_epochs=1, hold_epochs=1)
+    bandit = CapBandit(ARMS, min_epochs=1, hold_epochs=1, prune=1.0)
     bandit.record(16, 100.0)
     assert bandit.choose() == 8
     # Exploring, nothing held yet: back to the widest.
