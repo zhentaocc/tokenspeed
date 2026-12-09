@@ -232,8 +232,7 @@ def _model(num_layers: int, seed: int = 0) -> Qwen4ExpForCausalLM:
         ]
     )
     backbone.monokernel_state = None
-    backbone.layers_to_capture = set()
-    backbone._dflash_capture_idx_map = {}
+    backbone.init_aux_capture()
     with _model_dtype():
         backbone.hyper_connection_mixer = GatedResidualSimple(
             HyperConnectionConfig(
@@ -411,9 +410,9 @@ def test_the_last_layer_has_no_tap(model_cls):
     target.model.config = _text_config(4)
     target.model.layers = nn.ModuleList(nn.Identity() for _ in range(4))
 
-    with pytest.raises(ValueError, match=r"got ids \[3\]"):
+    with pytest.raises(ValueError, match=r"ids \[3\] have no tap"):
         target.set_dflash_layers_to_capture([1, 3])
-    with pytest.raises(ValueError, match=r"got ids \[3\]"):
+    with pytest.raises(ValueError, match=r"ids \[3\] have no tap"):
         target.set_eagle3_layers_to_capture([1, 3])
 
     # Valid explicit EAGLE3 ids still shift onto the next layer's input.
