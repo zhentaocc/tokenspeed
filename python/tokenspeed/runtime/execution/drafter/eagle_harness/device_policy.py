@@ -911,7 +911,8 @@ class DevicePolicy:
     def _clamp_history(self) -> None:
         """Bounds each batch size's verify history by its cap: drafting sizes
         its work to the history's widest verify, which a cap rules out (else a
-        capped batch size drafts for the full width for a history's rounds)."""
+        narrowed batch size keeps drafting for its old width for a history's
+        rounds)."""
         if self._hist.numel():
             torch.minimum(self._hist, self._verify_cap[1:, None], out=self._hist)
 

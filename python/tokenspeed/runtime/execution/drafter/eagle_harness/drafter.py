@@ -511,6 +511,7 @@ class EagleHarness(Eagle4):
         return AutoCapRounds(
             self.policy,
             lambda bs: verify_graph_widths(bs, window, full_only=False),
+            window=window,
             epoch_rounds=epoch_rounds,
             recorder=self.draft_model_runner.mapping.rank == 0,
             file_group=self._file_group,
@@ -596,12 +597,12 @@ class EagleHarness(Eagle4):
         self.tree_spec.draft_parent_buf[:bs].copy_(self.tree_spec.chain_parent)
 
         frontier = self._accepted_frontier(bs, draft_input)
-        if self._auto_cap is not None:
-            self._auto_cap.accept_rows[:bs].copy_(draft_input.accept_lengths)
-        if self._accept_stats is not None:
-            self._accept_stats.path[:bs].copy_(
-                self._sampling_backend.accepted_path(bs, self.spec_num_tokens)
-            )
+        if self._auto_cap is not None or self._accept_stats is not None:
+            path = self._sampling_backend.accepted_path(bs, self.spec_num_tokens)
+            if self._auto_cap is not None:
+                self._auto_cap.path[:bs].copy_(path)
+            if self._accept_stats is not None:
+                self._accept_stats.path[:bs].copy_(path)
         narrowing = AcceptedPrefixPublisher(self.attn_backend, frontier)
         logits_output, _ = self._run_first_step(bs, draft_input, narrowing)
 
