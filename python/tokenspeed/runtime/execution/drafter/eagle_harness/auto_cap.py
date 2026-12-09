@@ -39,7 +39,10 @@ sized to the verify widths). :class:`CapBandit` turns the scores into the
 next epoch's cap: once the widest width (no cap) has
 ``min_epochs`` epochs it tries every narrower width once, then holds the
 best, and every ``hold_epochs`` epochs probes a neighbouring width so the
-choice follows the context as it grows. A batch size served too rarely to
+choice follows the context as it grows; the interval doubles after each
+probe that keeps the incumbent (up to ``max_hold``), and a width scored
+``prune`` below the best is not probed, so a settled choice spends little
+on exploring. A batch size served too rarely to
 book its trial or probe epoch soon goes back to its safe width, so rare
 batch sizes run uncapped instead of at an unscored width.
 """
@@ -80,7 +83,10 @@ class CapBandit:
     arm until it has ``min_epochs`` epochs, then an arm never scored, widest
     first; else the best (a challenger must beat the
     incumbent by ``margin``), except every ``hold_epochs`` decisions on it a
-    neighbour, alternately narrower and wider, for one epoch.
+    neighbour, alternately narrower and wider, for one epoch. Each probe
+    that leaves the incumbent in place doubles the interval up to
+    ``max_hold``; a new incumbent resets it. A neighbour scored over
+    ``prune`` (a fraction) below the incumbent is not probed.
     """
 
     def __init__(
@@ -92,6 +98,8 @@ class CapBandit:
         hold_epochs: int = 6,
         min_epochs: int = 3,
         outlier: float = 2.0,
+        max_hold: int = 48,
+        prune: float = 0.08,
     ) -> None:
         if not arms:
             raise ValueError("a verify cap bandit needs at least one arm")
@@ -105,6 +113,8 @@ class CapBandit:
         self.hold_epochs = hold_epochs
         self.min_epochs = min_epochs
         self.outlier = outlier
+        self.max_hold = max(max_hold, hold_epochs)
+        self.prune = prune
         self.scores: dict[int, float] = {}
         self.epochs: dict[int, int] = {arm: 0 for arm in self.arms}
         # Paired scores: each arm's seconds per round, the widest arm's tokens
@@ -115,6 +125,7 @@ class CapBandit:
         self.current = self.arms[0]
         self.incumbent: int | None = None
         self._held = 0
+        self._hold = hold_epochs
         self._probe_down = True
 
     def record(self, arm: int, score: float) -> None:
@@ -183,10 +194,13 @@ class CapBandit:
         ):
             if best != incumbent:
                 self._held = 0
+                self._hold = self.hold_epochs
             incumbent = self.incumbent = best
         self._held += 1
-        if self._held > self.hold_epochs and len(self.arms) > 1:
+        if self._held > self._hold and len(self.arms) > 1:
             self._held = 0
+            # Back off (a probe that wins resets it with the new incumbent).
+            self._hold = min(2 * self._hold, self.max_hold)
             self.current = self._neighbour(incumbent)
             return self.current
         self.current = incumbent
@@ -199,14 +213,22 @@ class CapBandit:
         self._held = 0
 
     def _neighbour(self, arm: int) -> int:
+        """The neighbour of ``arm`` to probe, alternately narrower and wider
+        (``arm`` itself when both are pruned)."""
         i = self.arms.index(arm)
+        floor = self.scores.get(arm, 0.0) * (1 - self.prune)
+        near = [
+            j
+            for j in (i + 1, i - 1)
+            if 0 <= j < len(self.arms) and self.scores.get(self.arms[j], floor) >= floor
+        ]
+        if not near:
+            return arm
         down = self._probe_down
         self._probe_down = not down
-        if down and i + 1 < len(self.arms):
-            return self.arms[i + 1]
-        if i > 0:
-            return self.arms[i - 1]
-        return self.arms[i + 1]
+        if len(near) == 1 or down:
+            return self.arms[near[0]]
+        return self.arms[near[1]]
 
     def summary(self) -> str:
         scores = " ".join(
