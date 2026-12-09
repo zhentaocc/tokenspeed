@@ -22,7 +22,7 @@
 
 The rows are ``tokenspeed_kernel.ops.kvcache.mla_mxfp4``'s: 256 bytes of
 nibble-packed E2M1 codes (even element in the low nibble), 16 UE8M0
-exponents (one per 32 latent values), then the 64-wide BF16 RoPE key. The
+exponents (one per 32 latent values), then the 64-wide E4M3 RoPE key. The
 kernel follows ``_dsa_sparse_prefill_fp8_kernel``: one CTA per (token, 16
 heads, split), one 128-key tile at a time, the selected rows copied
 asynchronously into LDS, an online softmax across the tile. Per tile:
@@ -31,7 +31,7 @@ asynchronously into LDS, an online softmax across the tile. Per tile:
   channels, quantized once per launch exactly as the Triton kernel does)
   times the cache's codes and exponents on the block-scaled
   ``v_mfma_scale_f32_16x16x128_f8f6f4``, straight from the cache bytes;
-- RoPE ``q . k``: a BF16 MFMA;
+- RoPE ``q . k``: a BF16 MFMA (the E4M3 key widened exactly in registers);
 - ``p . v``: the E2M1 codes straight from LDS on the block-scaled MFMA, one
   32-channel group a warp. The latent's exponents run along the key axis
   there, so they fold into the probabilities instead: per group ``g`` and
@@ -62,7 +62,7 @@ _KV_LORA_RANK = 512
 _ROPE_DIM = 64
 _CODE_BYTES = _KV_LORA_RANK // 2
 _GROUPS = _KV_LORA_RANK // 32
-_ROW_BYTES = _CODE_BYTES + _GROUPS + 2 * _ROPE_DIM
+_ROW_BYTES = _CODE_BYTES + _GROUPS + _ROPE_DIM
 _BLOCK_H = 16
 _TILE_K = 128
 
@@ -129,7 +129,7 @@ def _mxfp4_sparse_prefill_kernel(
     q_fp8,  # e4m3 [tokens * heads, 512]
     q_scale,  # uint8 [tokens * heads, 16]
     kv,  # uint8 rows
-    kv_rope,  # bf16 view of the same bytes
+    kv_rope,  # float8_e4m3fn view of the same bytes
     topk_indices,
     topk_lens,
     out,
@@ -162,8 +162,8 @@ def _mxfp4_sparse_prefill_kernel(
     KB: gl.constexpr = TILE_K // 32
     # p . v runs four passes of four groups, one group a warp.
     PASS_G: gl.constexpr = 4
-    # The RoPE key's BF16 element offset within a row.
-    ROPE_START: gl.constexpr = (CODE_BYTES + GROUPS) // 2
+    # The RoPE key's byte offset within a row.
+    ROPE_START: gl.constexpr = CODE_BYTES + GROUPS
     LAST_TILE: gl.constexpr = (TOPK + TILE_K - 1) // TILE_K - 1
 
     # Scores: block-scaled 16x16x128 for the latent, BF16 16x16x32 for RoPE;
@@ -205,12 +205,12 @@ def _mxfp4_sparse_prefill_kernel(
     )
     acc_h_layout: gl.constexpr = gl.SliceLayout(0, gl.SliceLayout(2, mfma_pv))
 
-    # Async row copies: 16 code bytes, 4 exponent bytes, 8 RoPE values a lane.
+    # Async row copies: 16 code bytes, 4 exponent bytes, 16 RoPE bytes a lane.
     blk_codes: gl.constexpr = gl.BlockedLayout(
         [1, 1, 16], [1, 64, 1], [2, 2, 1], [2, 1, 0]
     )
     blk_scales: gl.constexpr = gl.BlockedLayout([4, 1], [4, 16], [1, 4], [0, 1])
-    blk_krope: gl.constexpr = gl.BlockedLayout([8, 1], [8, 8], [1, 4], [0, 1])
+    blk_krope: gl.constexpr = gl.BlockedLayout([16, 1], [4, 16], [1, 4], [0, 1])
     blk_qrope: gl.constexpr = gl.BlockedLayout([1, 8], [8, 8], [4, 1], [1, 0])
     blk_exp: gl.constexpr = gl.BlockedLayout([1, 2], [1, 64], [4, 1], [1, 0])
     # The scale and RoPE copies write each warp's rows contiguously; the
@@ -222,7 +222,7 @@ def _mxfp4_sparse_prefill_kernel(
         [[16 * GROUPS, 4]], [GROUPS, TILE_K], [0, 1]
     )
     sh_krope: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[8 * D_ROPE, 8]], [D_ROPE, TILE_K], [0, 1]
+        [[16 * D_ROPE, 16]], [D_ROPE, TILE_K], [0, 1]
     )
 
     token_idx = gl.program_id(axis=0)
@@ -299,7 +299,7 @@ def _mxfp4_sparse_prefill_kernel(
         gl.uint8, [GROUPS, TILE_K], layout=sh_scales
     )
     smem_krope = gl.allocate_shared_memory(
-        gl.bfloat16, [D_ROPE, TILE_K], layout=sh_krope
+        gl.float8e4nv, [D_ROPE, TILE_K], layout=sh_krope
     )
     offs_h_mma = hg_offset + gl.arange(0, BLOCK_H, layout=softmax_scalar_layout)
     mask_h_mma = offs_h_mma < num_heads
@@ -335,8 +335,7 @@ def _mxfp4_sparse_prefill_kernel(
         valid_r = row_r >= 0
         row_s = gl.multiple_of(gl.maximum(row_s, 0), [16])
         row_c = gl.multiple_of(gl.maximum(row_c, 0), [16])
-        # The BF16 view's element offset; page strides are even.
-        row_r = gl.multiple_of(gl.maximum(row_r, 0), [16]) // 2
+        row_r = gl.multiple_of(gl.maximum(row_r, 0), [16])
         gl.amd.cdna4.async_copy.buffer_load_to_shared(
             dest=smem_codes,
             ptr=kv,
@@ -373,7 +372,7 @@ def _mxfp4_sparse_prefill_kernel(
         )
         rope_scores = gl.zeros([BLOCK_H, TILE_K], dtype=gl.float32, layout=mfma_rope)
         rope_scores = gl.amd.cdna4.mfma(
-            q_rope_dot, smem_krope.load(dot_krope_b), rope_scores
+            q_rope_dot, smem_krope.load(dot_krope_b).to(gl.bfloat16), rope_scores
         )
         scores += gl.convert_layout(rope_scores, mfma_qk, assert_trivial=True)
         probs, alpha, m_i, l_i = _dsa_online_softmax(
@@ -536,7 +535,7 @@ def launch_gluon_mxfp4_sparse_mla_prefill_gfx950(
             channels), unit channel stride.
         kv_cache: the uint8 cache view, ``(page_size, page_stride,
             row_stride)`` its ``mla_latent_mxfp4_geometry``; a page's rows
-            must be dense (``row_stride == 400``).
+            must be dense (``row_stride == 336``).
         topk_slots: ``[tokens, topk]`` int32 cache slots; -1 is no key.
         topk_lens: ``[tokens]`` int32 live leading entries per row.
         softmax_scale: scale of ``q . k`` before the softmax.
@@ -636,7 +635,7 @@ def launch_gluon_mxfp4_sparse_mla_prefill_gfx950(
         q_fp8,
         q_scale,
         kv_cache,
-        kv_cache.view(torch.bfloat16),
+        kv_cache.view(torch.float8_e4m3fn),
         topk_slots,
         topk_lens,
         stage_out,
