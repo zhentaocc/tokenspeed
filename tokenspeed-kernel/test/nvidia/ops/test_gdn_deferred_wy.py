@@ -22,7 +22,6 @@
 
 import pytest
 import torch
-from cuda.bindings import driver as cu
 from test_gdn_wy_cute_dsl import make_case, recurrence, reference
 from tokenspeed_kernel.ops.attention.gdn import (
     GdnConvolutionPendingReplay,
@@ -320,13 +319,16 @@ def test_deferred_wy_graph_replays_both_payload_banks(batch, heads, vheads, pack
         torch.testing.assert_close(state, committed, rtol=8e-3, atol=5e-4)
 
 
-def _checked(result):
-    assert result[0] == cu.CUresult.CUDA_SUCCESS, result
-    return result[1:]
-
-
 def _graph_kernel_edges(graph):
     """Return (source name, target name, dependency type) for each graph edge."""
+    # Imported here so ROCm, which lacks cuda.bindings, still reaches the
+    # module-level skip in test_gdn_wy_cute_dsl during collection.
+    from cuda.bindings import driver as cu
+
+    def _checked(result):
+        assert result[0] == cu.CUresult.CUDA_SUCCESS, result
+        return result[1:]
+
     sources, targets, edge_types = cuda_graph_edges(graph)
     names = {}
     for handle in dict.fromkeys(sources + targets):
