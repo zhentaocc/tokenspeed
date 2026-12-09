@@ -69,6 +69,9 @@ from tokenspeed.runtime.execution.drafter.eagle import (
     Eagle,
     EagleDraftInput,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.accept_stats import (
+    AcceptStats,
+)
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     EagleHarnessConfig,
     chain_table_width,
@@ -246,6 +249,8 @@ class EagleHarness(Eagle4):
         )
         # Live verify costs (TOKENSPEED_EAGLE_HARNESS_LIVE_COSTS; None: off).
         self._live: LiveCostRounds | None = None
+        # Rank 0's acceptance curves (TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS; None: off).
+        self._accept_stats: AcceptStats | None = None
 
     @override
     def bind_tree(self, tree_spec: TreeSpec) -> None:
@@ -265,6 +270,18 @@ class EagleHarness(Eagle4):
         logits_processor.do_argmax = False
         self.policy = self._make_policy(config.num_nodes, topk, depth)
         self._live = self._make_live_costs()
+        if (
+            envs.TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS.get()
+            and self._round_stats is not None
+            and isinstance(self.policy, DevicePolicy)
+            and not self._verify_full_only()
+        ):
+            self._accept_stats = AcceptStats(
+                self.spec_num_tokens,
+                self.policy.cost_batch_size,
+                max_bs,
+                self.device,
+            )
         # Without device-side graph launch (ROCm), the host launches each depth
         # once its decision lands, as in an eager round.
         if (
@@ -552,6 +569,10 @@ class EagleHarness(Eagle4):
         self.tree_spec.draft_parent_buf[:bs].copy_(self.tree_spec.chain_parent)
 
         frontier = self._accepted_frontier(bs, draft_input)
+        if self._accept_stats is not None:
+            self._accept_stats.path[:bs].copy_(
+                self._sampling_backend.accepted_path(bs, self.spec_num_tokens)
+            )
         narrowing = AcceptedPrefixPublisher(self.attn_backend, frontier)
         logits_output, _ = self._run_first_step(bs, draft_input, narrowing)
 
@@ -703,6 +724,11 @@ class EagleHarness(Eagle4):
         else:
             if self._live is not None:
                 self._live.next_round()
+            if self._accept_stats is not None:
+                self._accept_stats.accepted(
+                    bs, num_extends, self.policy.ranked, self.policy.flat
+                )
+                self._accept_stats.open_round(bs, num_extends > 0)
             self.policy.next_round(bs)
             if self._round_stats is not None:
                 width = chain_table_width(self.harness.chain_width_table, bs)
@@ -714,6 +740,10 @@ class EagleHarness(Eagle4):
                             f"EAGLE-Harness live costs: {self._live.costs.summary()}"
                             f" | tiers: {self._live.tiers()}"
                         )
+                    if self._accept_stats is not None:
+                        with allow_host_sync("acceptance curve log line"):
+                            summary = self._accept_stats.summary()
+                        logger.info(f"EAGLE-Harness accept curves: {summary}")
         state = self._round
         if bs != self._live_rows:
             state["live_rows"].fill_(bs)
@@ -832,6 +862,8 @@ class EagleHarness(Eagle4):
             self._round_stats.record_verify(verify_num, width)
         if self._live is not None:
             self._live.verify_layout(actual_bs, width, self.policy.verify_interval)
+        if self._accept_stats is not None:
+            self._accept_stats.verify_width(width)
         ctx.attn_backend.set_verify_query_width(
             None if width == self.spec_num_tokens else width
         )
