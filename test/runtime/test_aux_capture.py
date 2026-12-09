@@ -105,20 +105,20 @@ class _DeferredReduceLayer:
 )
 def test_aux_capture_is_the_reduced_layer_input(model_cls):
     layers = [_DeferredReduceLayer() for _ in range(4)]
-    model = SimpleNamespace(
-        layers=layers,
-        layers_to_capture={1, 3},
-        _dflash_capture_idx_map={},
-        norm=None,
-    )
+    # The backbone without its modules: the forward reads only these.
+    model = object.__new__(model_cls)
+    nn.Module.__init__(model)
+    model.layers = layers
+    model.layers_to_capture = [1, 3]
+    model._dflash_capture_idx_map = {}
+    model.norm = None
     x = torch.randn(3, 8)
     ctx = SimpleNamespace(
         target_capture_sink=None,
         forward_mode=SimpleNamespace(is_idle=lambda: False),
     )
 
-    _, aux = model_cls.forward(
-        model,
+    _, aux = model.forward(
         torch.zeros(3, dtype=torch.long),
         None,
         ctx,
@@ -427,6 +427,10 @@ def test_capture_is_refused_where_forward_returns_no_taps(model_cls):
 )
 def test_capture_is_accepted_where_forward_returns_taps(model_cls):
     lm = _bare(model_cls)
+    # A backbone of the entry's class with 8 layers: the setter checks the ids.
+    lm.model = object.__new__(model_cls.model_cls)
+    nn.Module.__init__(lm.model)
+    lm.model.layers = nn.ModuleList(nn.Identity() for _ in range(8))
 
     lm.set_eagle3_layers_to_capture([1, 5])
 
