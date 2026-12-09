@@ -742,6 +742,7 @@ class DevicePolicy:
         file_group: dist.ProcessGroup | None,
         chain_width_table: ChainWidthTable,
         device: torch.device,
+        verify_cap: str | None = None,
     ) -> None:
         self.chain = compute_intensity == "chain_intensity"
         self.node_top_k = node_top_k
@@ -786,10 +787,11 @@ class DevicePolicy:
             recent = torch.arange(-_RECENT_VERIFY_ROUNDS, 0)
         self._state = torch.tensor(state, dtype=torch.int32, device=device)
         self._hist = hist.to(device=device, dtype=torch.int32)
-        # Each live batch size's verify width cap (TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP).
-        self.base_verify_cap = parse_verify_cap(
-            envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.get(), max_bs, verify_num
-        )
+        # Each live batch size's verify width cap (``verify_cap``, else
+        # TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP).
+        if verify_cap is None:
+            verify_cap = envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.get()
+        self.base_verify_cap = parse_verify_cap(verify_cap, max_bs, verify_num)
         self.verify_cap = list(self.base_verify_cap)
         # Each source's caps (set_verify_cap; live costs' seeding, auto caps).
         self._cap_sources: dict[str, list[int]] = {}

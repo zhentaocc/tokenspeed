@@ -112,6 +112,38 @@ def test_bandit_backs_off_and_prunes_probes() -> None:
     assert [lone.choose() for _ in range(3)] == [8, 8, 8]
 
 
+def test_bandit_starts_from_a_prior() -> None:
+    """A prior arm is the first incumbent: no warm-up or trial epochs, the
+    first probe wider; it holds until it is scored itself."""
+    bandit = CapBandit(ARMS, prior=8, hold_epochs=1, max_hold=1, prune=1.0)
+    assert bandit.seeded and bandit.current == 8 and bandit.incumbent == 8
+    assert [bandit.choose() for _ in range(4)] == [8, 16, 8, 4]
+    # Only a challenger scored: the prior holds.
+    bandit.record(16, 200.0)
+    assert bandit.choose() == 8 and bandit.incumbent == 8
+    bandit.record(8, 100.0)
+    assert bandit.choose() == 16 and bandit.incumbent == 16
+    # The widest arm, or no arm, is no prior.
+    assert not CapBandit(ARMS, prior=16).seeded
+    assert not CapBandit(ARMS, prior=5).seeded
+
+
+def test_auto_cap_applies_its_prior_at_once() -> None:
+    """Prior caps apply before the first round; a bandit seeded with its
+    cost data batch size's prior arm never runs the widest arm unasked."""
+    policy, clock = _FakePolicy(), _Clock()
+    auto = _auto(policy, clock, prior=[WINDOW] * 6 + [8] * 3, hold_epochs=100)
+    assert policy.verify_cap == [WINDOW] * 6 + [8] * 3
+    _serve(auto, policy, clock, 7, 8 * 3, extends=False)
+    bandit = auto.bandits[8]
+    assert bandit.seeded and bandit.incumbent == 8
+    assert bandit.epochs[16] == 0 and bandit.epochs[8] >= 1
+    assert policy.verify_cap == [WINDOW] * 6 + [8] * 3
+    # Batch size 1's arms (8, 16) under a prior of 16: unseeded.
+    _serve(auto, policy, clock, 1, 8, extends=False)
+    assert not auto.bandits[1].seeded
+
+
 def test_bandit_holds_the_widest_arm_for_min_epochs() -> None:
     bandit = CapBandit(ARMS, min_epochs=3)
     bandit.record(16, 100.0)
