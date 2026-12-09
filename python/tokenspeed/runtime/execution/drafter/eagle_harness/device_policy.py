@@ -796,6 +796,7 @@ class DevicePolicy:
         self._verify_cap = torch.tensor(
             self.base_verify_cap, dtype=torch.int32, device=device
         )
+        self._clamp_history()
         self._recent = recent.to(device=device, dtype=torch.int32)
         # The ranked scores the next round sizes its verify on (none before the first).
         self._ranked = torch.zeros(
@@ -880,6 +881,15 @@ class DevicePolicy:
             src = src.pin_memory()
         self._verify_cap.copy_(src, non_blocking=True)
         self.verify_cap = caps
+        self._clamp_history()
+
+    def _clamp_history(self) -> None:
+        """Bounds each batch size's verify history by its cap: drafting sizes
+        its work to the history's widest verify, which a cap rules out (else a
+        narrowed batch size keeps drafting for its old width for a history's
+        rounds)."""
+        if self._hist.numel():
+            torch.minimum(self._hist, self._verify_cap[1:, None], out=self._hist)
 
     def next_round(self, batch_size: int) -> None:
         """On the host before each round (its ``begin_round``) of

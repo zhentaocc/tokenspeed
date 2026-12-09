@@ -36,6 +36,7 @@ import logging
 import os
 import random
 import sys
+from types import SimpleNamespace
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -816,6 +817,8 @@ def test_a_capped_batch_verifies_at_most_its_cap(tmp_path) -> None:
             assert rows == 2 * 4
             parents = rounds.verify_tree(slots)[:bs, NODES:]
             assert (parents[:, 4:] == -1).all()
+            # The batch's verify history (its drafting width) stays within the cap.
+            assert int(drafter.policy._hist[1].max()) <= 4
         assert max(uncapped) > 4
 
 
@@ -875,7 +878,8 @@ def test_auto_cap_counts_accepted_tokens_and_caps_the_verify(
     tmp_path, monkeypatch
 ) -> None:
     """With ``TOKENSPEED_EAGLE_HARNESS_AUTO_CAP`` ``draft`` copies the
-    round's accept lengths, clean rounds add them to the device total, every
+    round's accepted paths, clean rounds add their nodes below each width to
+    the device total, every
     verify graph width of a batch of two gets scored epochs, and each round's
     verify stays within the cap its epoch applied."""
     _write_cost_data(
@@ -891,8 +895,21 @@ def test_auto_cap_counts_accepted_tokens_and_caps_the_verify(
     accepted = []
     draft = drafter.draft
 
+    n = drafter.spec_num_tokens
+    path = torch.full((2, n), -1, dtype=torch.int32, device="cuda")
+    # The sampling backend's accepted paths: each request's first accept length slots.
+    monkeypatch.setattr(
+        drafter,
+        "_sampling_backend",
+        SimpleNamespace(accepted_path=lambda bs, width: path[:bs]),
+    )
+
     def counted_draft(draft_input):
-        accepted.append(int(draft_input.accept_lengths.sum()))
+        lengths = draft_input.accept_lengths[:2].to(torch.int64)
+        slots = torch.arange(n, device="cuda")
+        flat = torch.arange(2, device="cuda")[:, None] * n + slots
+        path.copy_(torch.where(slots < lengths[:, None], flat, -1))
+        accepted.append(int(lengths.sum()))
         return draft(draft_input)
 
     monkeypatch.setattr(drafter, "draft", counted_draft)
@@ -909,7 +926,7 @@ def test_auto_cap_counts_accepted_tokens_and_caps_the_verify(
         torch.cuda.synchronize()
         del slots
     # Clean rounds: past the first and each epoch's two warmup rounds.
-    assert int(auto._total) == sum(a for i, a in enumerate(accepted) if i % 4 >= 2)
+    assert int(auto._total[-1]) == sum(a for i, a in enumerate(accepted) if i % 4 >= 2)
     bandit = auto.bandits[drafter.policy.cost_batch_size[2]]
     assert set(bandit.scores) == set(bandit.arms)
     assert auto.epochs_dropped == 0 and auto.epochs_booked >= len(bandit.arms)

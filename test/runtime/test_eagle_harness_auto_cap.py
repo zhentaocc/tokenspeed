@@ -164,6 +164,7 @@ def _auto(policy, clock, **kwargs) -> AutoCapRounds:
     return AutoCapRounds(
         policy,
         _arms,
+        window=WINDOW,
         recorder=True,
         file_group=None,
         max_bs=8,
@@ -173,15 +174,24 @@ def _auto(policy, clock, **kwargs) -> AutoCapRounds:
     )
 
 
-# Per request accepted tokens and round seconds at each verify cap: cap 8 serves best.
-_TOKENS = {16: 5, 8: 4, 4: 2}
+# Each request's accepted path slots (5 tokens; 4 in the first 8 slots, 3 in the
+# first 4) and the round seconds at each verify cap: cap 8 serves best.
+_PATH = (0, 1, 3, 6, 12)
 _SECONDS = {16: 1.0, 8: 0.7, 4: 0.6}
+
+
+def _accept(auto: AutoCapRounds, bs: int, cap: int) -> None:
+    """A round verified at width ``cap``: the path within its first ``cap`` slots."""
+    slots = [s for s in _PATH if s < cap]
+    auto.path.fill_(-1)
+    for b in range(bs):
+        auto.path[b, : len(slots)] = torch.tensor(slots) + b * WINDOW
 
 
 def _serve(auto: AutoCapRounds, policy, clock, bs: int, rounds: int, **kw) -> None:
     for _ in range(rounds):
         cap = policy.verify_cap[bs]
-        auto.accept_rows[:bs] = _TOKENS[cap]
+        _accept(auto, bs, cap)
         clock.now += _SECONDS[cap]
         auto.next_round(bs, **kw)
 
@@ -194,15 +204,19 @@ def test_auto_cap_settles_on_the_fastest_width() -> None:
     _serve(auto, policy, clock, 7, 8 * 6, extends=False)
     bandit = auto.bandits[8]
     # Clean rounds: 6 per epoch, past the first epoch's first round and the warmup.
+    # Each arm: its share of the widest arm's tokens per round over its round time.
+    assert bandit.round_seconds == pytest.approx({16: 1.0, 8: 0.7, 4: 0.6})
+    assert bandit.shares == pytest.approx({16: 1.0, 8: 0.8, 4: 0.6})
     assert bandit.scores[16] == pytest.approx(7 * 5 / 1.0)
     assert bandit.scores[8] == pytest.approx(7 * 4 / 0.7)
-    assert bandit.scores[4] == pytest.approx(7 * 2 / 0.6)
+    assert bandit.scores[4] == pytest.approx(7 * 3 / 0.6)
     assert bandit.incumbent == 8
     assert policy.verify_cap == [WINDOW] * 6 + [8, 8, 8]
     assert policy.sources.keys() == {"auto_cap"}
     assert auto.epochs_booked == 6 and auto.epochs_dropped == 0
     assert auto.summary() == (
-        "bs8 cap=8 [16:35 8:40* 4:23] (epochs 6 booked, 0 dropped)"
+        "bs8 cap=8 [16:35 8:40* 4:35] ms[16:1000.0 8:700.0 4:600.0] "
+        "share[8:0.800 4:0.600] (epochs 6 booked, 0 dropped)"
     )
 
 
@@ -216,12 +230,12 @@ def test_auto_cap_books_clean_rounds_only() -> None:
     _serve(auto, policy, clock, 7, 2, extends=False)
     # Rounds 2, 3 and 7 clean (0: no previous, 1: warmup, 4..6 prefill or after).
     assert auto.epochs_dropped == 1 and auto.epochs_booked == 0
-    assert int(auto._total) == 3 * 7 * 5
+    assert int(auto._total[-1]) == 3 * 7 * 5
     _serve(auto, policy, clock, 7, 4, extends=False)
     _serve(auto, policy, clock, 6, 4, extends=False)
     # Rounds 10, 11, 13..15 (8, 9: warmup, 12: the batch changed), all of cost batch size 8.
     assert auto.epochs_booked == 1 and auto.epochs_dropped == 1
-    assert int(auto._total) == 3 * 7 * 5 + 2 * 7 * 5 + 3 * 6 * 5
+    assert int(auto._total[-1]) == 3 * 7 * 5 + 2 * 7 * 5 + 3 * 6 * 5
 
 
 def test_auto_cap_drops_epochs_of_two_batch_sizes() -> None:
@@ -239,7 +253,7 @@ def test_auto_cap_skips_rounds_another_source_caps() -> None:
     auto = _auto(policy, clock)
     policy.set_verify_cap([4] * 9, source="live_costs_seed")
     _serve(auto, policy, clock, 7, 8, extends=False)
-    assert auto.epochs_dropped == 1 and int(auto._total) == 0
+    assert auto.epochs_dropped == 1 and int(auto._total[-1]) == 0
 
 
 def test_auto_cap_arms_stay_under_the_base_cap() -> None:
@@ -281,6 +295,7 @@ def test_auto_cap_books_device_totals_an_epoch_late() -> None:
     auto = AutoCapRounds(
         policy,
         _arms,
+        window=WINDOW,
         epoch_rounds=4,
         recorder=True,
         file_group=None,
@@ -290,7 +305,7 @@ def test_auto_cap_books_device_totals_an_epoch_late() -> None:
     )
     for _ in range(12):
         cap = policy.verify_cap[7]
-        auto.accept_rows[:7].fill_(_TOKENS[cap])
+        _accept(auto, 7, cap)
         clock.now += _SECONDS[cap]
         auto.next_round(7, extends=False)
         torch.cuda.synchronize()

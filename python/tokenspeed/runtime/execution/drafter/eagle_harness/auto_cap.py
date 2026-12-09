@@ -25,10 +25,18 @@ The policy sizes each round's verify from modelled costs and acceptance; a
 cap (``DevicePolicy.set_verify_cap``) bounds it to a narrower verify graph.
 Which cap serves fastest depends on the batch, the context and the requests,
 so :class:`AutoCapRounds` measures it: serving runs in epochs of
-``epoch_rounds`` rounds, each at one cap per cost data batch size, and an
-epoch's score is the accepted tokens over the host time of its clean rounds
-(same batch, no prefill, the cap applied). :class:`CapBandit` turns the
-scores into the next epoch's cap: once the widest width (no cap) has
+``epoch_rounds`` rounds, each at one cap per cost data batch size, booking
+the host time and the accepted tokens of its clean rounds (same batch, no
+prefill, the cap applied). The tokens are booked at every narrower width
+too: a verify tree lists its nodes in rank order, so the accepted path's
+nodes in the first ``w`` slots are what a verify of width ``w`` would have
+accepted. A cap's score (:meth:`CapBandit.record_epoch`) is then the widest
+width's tokens per round times the cap's share of them on the same rounds,
+over the cap's own round time: paired on the same requests, the acceptance
+is compared without the noise of which requests each epoch served, and the
+round time carries every cost of the cap (the verify, and the drafting
+sized to the verify widths). :class:`CapBandit` turns the scores into the
+next epoch's cap: once the widest width (no cap) has
 ``min_epochs`` epochs it tries every narrower width once, then holds the
 best, and every ``hold_epochs`` epochs probes a neighbouring width so the
 choice follows the context as it grows. A batch size served too rarely to
@@ -63,8 +71,9 @@ logger = logging.getLogger(__name__)
 
 class CapBandit:
     """One cost data batch size's verify cap: arms are its verify graph
-    widths (the widest, the window, is no cap), scored by an exponential
-    average of their epochs' throughput.
+    widths (the widest, the window, is no cap), scored by their throughput:
+    an exponential average of their epochs' scores (:meth:`record`), or of
+    the measures paired scores combine (:meth:`record_epoch`).
 
     :meth:`choose` returns the next epoch's arm, given that the current one's
     epoch is still running (its score lands a decision later): the widest
@@ -96,6 +105,11 @@ class CapBandit:
         self.min_epochs = min_epochs
         self.scores: dict[int, float] = {}
         self.epochs: dict[int, int] = {arm: 0 for arm in self.arms}
+        # Paired scores: each arm's seconds per round, the widest arm's tokens
+        # per round and each arm's share of them on the widest arm's rounds.
+        self.round_seconds: dict[int, float] = {}
+        self.widest_tokens: float | None = None
+        self.shares: dict[int, float] = {}
         self.current = self.arms[0]
         self.incumbent: int | None = None
         self._held = 0
@@ -108,6 +122,37 @@ class CapBandit:
         self.epochs[arm] += 1
         last = self.scores.get(arm)
         self.scores[arm] = score if last is None else last + self.alpha * (score - last)
+
+    def record_epoch(
+        self, arm: int, rounds: int, seconds: float, tokens: list[float]
+    ) -> None:
+        """Book an epoch of ``arm``: ``rounds`` rounds in ``seconds``, whose
+        verifies accepted ``tokens[w - 1]`` tokens in their first ``w``
+        slots. Then every arm with a round time and a share (the widest
+        arm's epochs book the shares) scores its share of the widest arm's
+        tokens per round over its own seconds per round."""
+        if arm not in self.epochs:
+            raise ValueError(f"verify cap {arm} is not an arm of {self.arms}")
+        self.epochs[arm] += 1
+        self.round_seconds[arm] = self._average(
+            self.round_seconds.get(arm), seconds / rounds
+        )
+        widest = self.arms[0]
+        total = tokens[arm - 1]
+        if arm == widest and total > 0:
+            self.widest_tokens = self._average(self.widest_tokens, total / rounds)
+            for a in self.arms:
+                self.shares[a] = self._average(
+                    self.shares.get(a), tokens[a - 1] / total
+                )
+        if self.widest_tokens is None:
+            return
+        for a, round_seconds in self.round_seconds.items():
+            if a in self.shares and round_seconds > 0:
+                self.scores[a] = self.shares[a] * self.widest_tokens / round_seconds
+
+    def _average(self, last: float | None, value: float) -> float:
+        return value if last is None else last + self.alpha * (value - last)
 
     def choose(self) -> int:
         """The next epoch's arm (also :attr:`current`)."""
@@ -159,17 +204,29 @@ class CapBandit:
             for a in self.arms
             if a in self.scores
         )
-        return f"cap={self.current} [{scores}]"
+        text = f"cap={self.current} [{scores}]"
+        if self.round_seconds:
+            ms = " ".join(
+                f"{a}:{1000 * self.round_seconds[a]:.1f}"
+                for a in self.arms
+                if a in self.round_seconds
+            )
+            shares = " ".join(
+                f"{a}:{self.shares[a]:.3f}" for a in self.arms[1:] if a in self.shares
+            )
+            text += f" ms[{ms}] share[{shares}]"
+        return text
 
 
 class AutoCapRounds:
     """A tree drafter's automatic verify caps
     (``TOKENSPEED_EAGLE_HARNESS_AUTO_CAP``).
 
-    Rank 0 counts each round's accepted tokens on the device (``draft``
-    copies the round's accept lengths into :attr:`accept_rows`, inside the
-    decode graph; :meth:`next_round` adds the live rows' sum to a device
-    total on clean rounds) and the host time between rounds. Every
+    Rank 0 counts each round's accepted tokens at every width on the device
+    (``draft`` copies the round's accepted paths into :attr:`path`, inside
+    the decode graph; :meth:`next_round` adds the live rows' path nodes
+    below each width to a device total on clean rounds) and the host time
+    between rounds. Every
     ``epoch_rounds`` rounds it snapshots the total into pinned memory, books
     the epoch the previous snapshot closed (landed by then, so the host never
     waits), and the TP ranks apply rank 0's caps (``first_rank_value``).
@@ -185,6 +242,7 @@ class AutoCapRounds:
     Args:
         policy: The device policy whose caps it sets.
         arms: The verify graph widths of a live batch size (its arms).
+        window: The verify window (slots per request of an accepted path).
         epoch_rounds: Rounds per epoch.
         recorder: This rank measures (rank 0).
         file_group: The TP ranks' CPU group (None: this rank alone).
@@ -200,6 +258,7 @@ class AutoCapRounds:
         policy: DevicePolicy,
         arms,
         *,
+        window: int,
         epoch_rounds: int,
         recorder: bool,
         file_group: dist.ProcessGroup | None,
@@ -230,11 +289,15 @@ class AutoCapRounds:
         self.rounds = 0
         self.epochs_booked = 0
         self.epochs_dropped = 0
-        self.accept_rows = torch.zeros((max_bs,), dtype=torch.int32, device=device)
-        self._total = torch.zeros((1,), dtype=torch.int64, device=device)
+        self.window = window
+        # The verify's accepted paths: flat indices (request * window + slot), -1 past.
+        self.path = torch.full((max_bs, window), -1, dtype=torch.int32, device=device)
+        self._widths = torch.arange(1, window + 1, device=device)
+        # Accepted path nodes in the first w slots, at w - 1.
+        self._total = torch.zeros((window,), dtype=torch.int64, device=device)
         # Snapshots of the total not yet booked: (event, pinned total, epoch).
         self._snapshots: deque = deque()
-        self._last_total = 0
+        self._last_total = [0] * window
         # The open epoch: its clean rounds' host time, count and cost batch sizes.
         self._epoch_time = 0.0
         self._epoch_clean = 0
@@ -243,12 +306,16 @@ class AutoCapRounds:
 
     def next_round(self, bs: int, *, extends: bool) -> None:
         """Before each round of ``bs`` live requests (on the forward's
-        stream, after the forward that wrote :attr:`accept_rows`)."""
+        stream, after the forward that wrote :attr:`path`)."""
         if self.recorder:
             now = self.clock()
             prev, self._prev = self._prev, (now, bs, extends)
             if self._clean(bs, extends, prev):
-                self._total.add_(self.accept_rows[:bs].sum())
+                path = self.path[:bs]
+                slots = torch.where(path >= 0, path % self.window, self.window)
+                self._total.add_(
+                    (slots[:, :, None] < self._widths[None, None, :]).sum(dim=(0, 1))
+                )
                 self._epoch_time += now - prev[0]
                 self._epoch_clean += 1
                 self._epoch_buckets.add(self.policy.cost_batch_size[bs])
@@ -283,10 +350,15 @@ class AutoCapRounds:
                 len(self._epoch_buckets) == 1
             ):
                 (bucket,) = self._epoch_buckets
-                epoch = (bucket, self.bandits[bucket].current, self._epoch_time)
+                epoch = (
+                    bucket,
+                    self.bandits[bucket].current,
+                    self._epoch_clean,
+                    self._epoch_time,
+                )
             event = torch.cuda.Event() if self._total.is_cuda else None
             pinned = torch.zeros(
-                (1,), dtype=torch.int64, pin_memory=self._total.is_cuda
+                (self.window,), dtype=torch.int64, pin_memory=self._total.is_cuda
             )
             pinned.copy_(self._total, non_blocking=True)
             if event is not None:
@@ -304,17 +376,19 @@ class AutoCapRounds:
             self._snapshots[0][0] is None or self._snapshots[0][0].query()
         ):
             _, pinned, epoch = self._snapshots.popleft()
-            total = int(pinned[0])
+            total = pinned.tolist()
             last, self._last_total = self._last_total, total
             if epoch is None:
                 self.epochs_dropped += 1
                 continue
-            bucket, arm, seconds = epoch
+            bucket, arm, rounds, seconds = epoch
             bandit = self.bandits[bucket]
             if seconds <= 0 or arm not in bandit.epochs:
                 self.epochs_dropped += 1
                 continue
-            bandit.record(arm, (total - last) / seconds)
+            bandit.record_epoch(
+                arm, rounds, seconds, [t - l for t, l in zip(total, last)]
+            )
             self.epochs_booked += 1
             decided.add(bucket)
         for bucket, bandit in self.bandits.items():
