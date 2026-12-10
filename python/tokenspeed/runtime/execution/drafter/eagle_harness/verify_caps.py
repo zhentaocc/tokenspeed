@@ -56,10 +56,13 @@ __all__ = [
     "AUTO_CAP_PRIOR",
     "MEASURED_W_TABLES",
     "RUN_DIR_W_TABLE",
+    "SkipRounds",
     "VerifyCaps",
     "WTable",
     "gpu_arch",
+    "parse_skip_rounds",
     "parse_w_table",
+    "resolve_skip_rounds",
     "resolve_verify_caps",
     "target_key",
     "w_table_caps",
@@ -304,3 +307,50 @@ def resolve_verify_caps(
     if measured is not None:
         return VerifyCaps("", 0, "", "measured", measured)
     return VerifyCaps("", AUTO_CAP_EPOCH_ROUNDS, AUTO_CAP_PRIOR, "auto")
+
+
+@dataclasses.dataclass(frozen=True)
+class SkipRounds:
+    """W=0 rounds (``TOKENSPEED_EAGLE_HARNESS_W0``): rounds that draft
+    nothing, each request verifying its tree's root alone. ``auto``: the
+    automatic caps weigh W=0 as their narrowest width; ``from_bs``: every
+    round of at least that many requests (0: none)."""
+
+    auto: bool = False
+    from_bs: int = 0
+
+    @property
+    def enabled(self) -> bool:
+        return self.auto or self.from_bs > 0
+
+
+def parse_skip_rounds(spec: str) -> SkipRounds:
+    """``TOKENSPEED_EAGLE_HARNESS_W0``: ``"auto"``, a batch size ``"BS"``
+    (>= 1), or ``""``/``"0"`` (off).
+
+    Raises:
+        ValueError: Anything else.
+    """
+    spec = spec.strip().lower()
+    if spec in ("", "0", "off"):
+        return SkipRounds()
+    if spec == "auto":
+        return SkipRounds(auto=True)
+    if spec.isdigit() and int(spec) >= 1:
+        return SkipRounds(from_bs=int(spec))
+    raise ValueError(
+        f"TOKENSPEED_EAGLE_HARNESS_W0 {spec!r}: 'auto', a batch size, or '' (off)"
+    )
+
+
+def resolve_skip_rounds(caps: VerifyCaps) -> tuple[SkipRounds, VerifyCaps]:
+    """The environment's W=0 rounds, and ``caps`` with the automatic caps
+    on (``AUTO_CAP_EPOCH_ROUNDS``) when W=0 is automatic and they were off:
+    automatic W=0 is an automatic cap. Off unless set (W=0 trades accepted
+    tokens for shorter rounds, which pays only under load the caps measure)."""
+    from tokenspeed.runtime.utils.env import envs
+
+    skip = parse_skip_rounds(envs.TOKENSPEED_EAGLE_HARNESS_W0.get())
+    if skip.auto and caps.auto_epoch_rounds <= 0:
+        caps = dataclasses.replace(caps, auto_epoch_rounds=AUTO_CAP_EPOCH_ROUNDS)
+    return skip, caps
