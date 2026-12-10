@@ -38,6 +38,7 @@ import random
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pytest  # noqa: E402
@@ -862,6 +863,8 @@ def test_a_capped_batch_verifies_at_most_its_cap(tmp_path) -> None:
             assert rows == 2 * 4
             parents = rounds.verify_tree(slots)[:bs, NODES:]
             assert (parents[:, 4:] == -1).all()
+            # The batch's verify history (its drafting width) stays within the cap.
+            assert int(drafter.policy._hist[1].max()) <= 4
         assert max(uncapped) > 4
 
 
@@ -913,6 +916,66 @@ def test_live_costs_seed_narrow_graphs_and_book_replays(tmp_path) -> None:
     assert booked[4] >= 4
     assert live.refreshes == 2 and live.last_error is None
     assert drafter.policy._tables.interval_f64.data_ptr() == ptr
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_auto_cap_counts_accepted_tokens_and_caps_the_verify(
+    tmp_path, monkeypatch
+) -> None:
+    """With ``TOKENSPEED_EAGLE_HARNESS_AUTO_CAP`` ``draft`` copies the
+    round's accepted paths, clean rounds add their nodes below each width to
+    the device total, every
+    verify graph width of a batch of two gets scored epochs, and each round's
+    verify stays within the cap its epoch applied."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    assert drafter._auto_cap is None
+    with envs.TOKENSPEED_EAGLE_HARNESS_AUTO_CAP.override(4):
+        # On the timed policy _rounds bound.
+        drafter._auto_cap = auto = drafter._make_auto_cap()
+    assert auto is not None
+    accepted = []
+    draft = drafter.draft
+
+    n = drafter.spec_num_tokens
+    path = torch.full((2, n), -1, dtype=torch.int32, device="cuda")
+    # The sampling backend's accepted paths: each request's first accept length slots.
+    monkeypatch.setattr(
+        drafter,
+        "_sampling_backend",
+        SimpleNamespace(accepted_path=lambda bs, width: path[:bs]),
+    )
+
+    def counted_draft(draft_input):
+        lengths = draft_input.accept_lengths[:2].to(torch.int64)
+        slots = torch.arange(n, device="cuda")
+        flat = torch.arange(2, device="cuda")[:, None] * n + slots
+        path.copy_(torch.where(slots < lengths[:, None], flat, -1))
+        accepted.append(int(lengths.sum()))
+        return draft(draft_input)
+
+    monkeypatch.setattr(drafter, "draft", counted_draft)
+    rng = random.Random(11)
+    for i in range(40):
+        slots = rounds.draft(2, rng)
+        rounds.finish_round(2)
+        drafter.complete_round()
+        cap = drafter.policy.verify_cap[2]
+        rows = drafter.prepare_decode_graph_token_layout(
+            rounds.decode_ctx(2), actual_bs=2, padded_bs=2
+        )
+        assert rows // 2 <= max(cap, 4), (i, cap, rows)
+        torch.cuda.synchronize()
+        del slots
+    # Clean rounds: past the first and each epoch's two warmup rounds.
+    assert int(auto._total[-1]) == sum(a for i, a in enumerate(accepted) if i % 4 >= 2)
+    bandit = auto.bandits[drafter.policy.cost_batch_size[2]]
+    assert set(bandit.scores) == set(bandit.arms)
+    assert auto.epochs_dropped == 0 and auto.epochs_booked >= len(bandit.arms)
 
 
 @torch.inference_mode()
