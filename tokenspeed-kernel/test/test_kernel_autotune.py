@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import time
 from collections.abc import Iterator
@@ -119,6 +120,26 @@ def test_key_names_op_shape_and_sources() -> None:
     assert key == f"gemm.mm|k=6144,n=5120|{sources}"
     assert source_digest(Path, json) == sources
     assert source_digest(json) != sources
+
+
+class _CallableKernel:
+    def __call__(self, x):
+        return x
+
+
+def test_sources_of_any_registered_callable() -> None:
+    # Registries hold partials, callable instances (FactoryRef) and builtins.
+    def kernel(x, scale):
+        return x * scale
+
+    objects = (functools.partial(kernel, scale=2), _CallableKernel(), len, json)
+    sources = source_digest(*objects)
+
+    assert source_digest(*reversed(objects)) == sources
+    # A partial and a callable instance hash their function's and class's file.
+    assert source_digest(functools.partial(kernel, scale=3)) == source_digest(kernel)
+    assert source_digest(_CallableKernel()) == source_digest(_CallableKernel)
+    assert source_digest(len) != source_digest(abs)
 
 
 def test_decide_measures_only_during_warmup(tmp_path: Path) -> None:

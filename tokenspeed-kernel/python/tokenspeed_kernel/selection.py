@@ -1029,16 +1029,46 @@ def _file_digest(path: str) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def source_digest(*objects: Any) -> str:
-    """Hash the source files that define ``objects`` (functions or modules).
+def _source_identity(obj: Any) -> str:
+    """The source file defining ``obj``, or its qualified name without one."""
+    while True:
+        obj = inspect.unwrap(obj)
+        if not isinstance(obj, functools.partial):
+            break
+        obj = obj.func
+    if not (
+        inspect.ismodule(obj)
+        or inspect.isclass(obj)
+        or inspect.isroutine(obj)
+        or inspect.iscode(obj)
+    ):
+        # A callable instance: its class holds the code.
+        obj = type(obj)
+    try:
+        path = inspect.getsourcefile(obj)
+    except TypeError:
+        # Built-in and extension callables have no Python source.
+        path = None
+    if path is not None:
+        return path
+    module = getattr(obj, "__module__", None) or getattr(obj, "__name__", "")
+    return f"{module}:{getattr(obj, '__qualname__', repr(obj))}"
 
+
+def source_digest(*objects: Any) -> str:
+    """Hash the source files that define ``objects``.
+
+    ``objects`` are modules, functions, classes, callable instances (their
+    class's file) or ``functools.partial`` (its function's file). One without
+    a Python source file, such as a built-in, contributes its qualified name.
     A measurement keyed with this digest is not reused once one of the
     compared kernels changes.
     """
-    paths = sorted({inspect.getsourcefile(inspect.unwrap(obj)) for obj in objects})
     digest = hashlib.sha256()
-    for path in paths:
-        digest.update(_file_digest(path).encode())
+    for identity in sorted({_source_identity(obj) for obj in objects}):
+        digest.update(
+            (_file_digest(identity) if os.path.isfile(identity) else identity).encode()
+        )
     return digest.hexdigest()[:16]
 
 
