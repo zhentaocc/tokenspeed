@@ -51,7 +51,9 @@ A round, on one stream (every launch graph-capturable, sizes on the device):
    ``d`` drafts and leaves ``go[d + 1]`` one depth ahead), then draft depth
    ``d`` (``widths[d]`` lanes, children from ``cumu_starts[d]``) and queue
    its work deltas when ``work_sizes[d]`` (that node count). The work deltas
-   of every depth take ``past_verify_num`` as their verify width. The
+   of every depth take ``past_verify_num`` as their verify width (the batch
+   size's widest recent verify, at least its tier's floor bounded by its
+   verify cap). The
    decision that stops the round also writes ``verify_count`` and ``flat``
    and, in a sampled round, the next sampled round's planned stop depth.
 4. Rank the pool's best ``verify_count`` of ``cumu_count`` nodes;
@@ -95,6 +97,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     IntervalCost,
     max_batch_size,
 )
+from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.triton import tl, triton
 
 __all__ = ["DevicePolicy", "write_round_slots"]
@@ -123,8 +126,9 @@ __all__ = ["DevicePolicy", "write_round_slots"]
     _FLAT,
     _VERIFY_NUM,
     _TABLE_WIDTH,
+    _VERIFY_CAP,
     _NUM_STATE,
-) = range(22)
+) = range(23)
 # Rows of the slot tensor (``SlotRow``).
 _WIDTH_ROW, _CUMU_START_ROW, _WORK_SIZE_ROW, _GO_ROW, _NUM_SLOT_ROWS = range(5)
 # Columns of the batch table (``BatchCol``).
@@ -194,22 +198,64 @@ _MAX_WIDTHS = 32
 _VERIFY_TAG_SHIFT = 8
 
 
+def parse_verify_cap(spec: str, max_bs: int, verify_num: int) -> list[int]:
+    """``TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP`` (``"BS:WIDTH,..."``, e.g.
+    ``"16:4"``) as each live batch size's verify width cap, indexed by batch
+    size 0..max_bs: the entry with the largest ``BS`` not above the batch
+    applies, ``verify_num`` (no cap) below the first.
+
+    Raises:
+        ValueError: An entry is not ``BS:WIDTH`` with ``BS >= 1`` and
+            ``WIDTH >= 1``.
+    """
+    entries = {}
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        bs, sep, width = part.partition(":")
+        if not sep or not bs.strip().isdigit() or not width.strip().isdigit():
+            raise ValueError(f"verify cap {spec!r}: entries are BS:WIDTH")
+        if int(bs) < 1 or int(width) < 1:
+            raise ValueError(f"verify cap {spec!r}: BS and WIDTH are at least 1")
+        entries[int(bs)] = int(width)
+    caps, cap = [], verify_num
+    for bs in range(max_bs + 1):
+        cap = min(entries[bs], verify_num) if bs in entries else cap
+        caps.append(cap)
+    return caps
+
+
 @triton.jit
 def _publish_verify_num_kernel(
     state_ptr,
     device_rounds_ptr,
     verify_host_ptr,
+    cap_ptr,
+    hist_ptr,
+    hist_len,
+    BATCH_SIZE: tl.constexpr,
     VERIFY_NUM: tl.constexpr,
     VERIFY_TAG_SHIFT: tl.constexpr,
 ):
-    """Stores the round's ``verify_num`` tagged with its ``begin_round``
-    count into the pinned host word the host polls."""
-    verify_num = tl.load(state_ptr + VERIFY_NUM).to(tl.int64)
+    """Caps the round's ``verify_num`` at its batch size's ``cap`` (the
+    batch's verify history books the capped width, which sizes its next
+    draft budgets), then stores it tagged with its ``begin_round`` count into
+    the pinned host word the host polls."""
+    bs = tl.load(state_ptr + BATCH_SIZE)
+    verify_num = tl.load(state_ptr + VERIFY_NUM)
+    if bs > 0:
+        cap = tl.load(cap_ptr + bs)
+        if verify_num > cap:
+            verify_num = cap
+            tl.store(state_ptr + VERIFY_NUM, verify_num)
+            last = hist_ptr + (bs - 1).to(tl.int64) * hist_len + hist_len - 1
+            tl.store(last, verify_num, mask=hist_len > 0)
     rounds = tl.load(device_rounds_ptr)
     # Write-through: the store reaches host memory, not only the device's caches.
     tl.store(
         verify_host_ptr,
-        (rounds << VERIFY_TAG_SHIFT) | verify_num,
+        (rounds << VERIFY_TAG_SHIFT) | verify_num.to(tl.int64),
         cache_modifier=".wt",
     )
 
@@ -517,6 +563,13 @@ def _tree_tables(
     }
 
 
+def _tree_cap_entry(policy: DevicePolicy, bs: int) -> int:
+    """A tree's batch table entry of ``bs``: its verify cap, which bounds
+    the round's verify floor (0: uncapped)."""
+    cap = policy.verify_cap[bs]
+    return cap if cap < policy.verify_num_limit else 0
+
+
 def _chain_tables(
     costs: list[BatchCost], names: list[str], depth: int
 ) -> dict[str, torch.Tensor]:
@@ -595,7 +648,10 @@ def _build_tables(
         row[_CHAIN_TIER_ROW_COL] = int(bs <= _CHAIN_TINY_MAX_BS)
         row[_INTERVALS_COL] = len(cost.intervals)
         row[_CACHE_STEP_COL] = cost.cache_length_step
-        row[_TABLE_WIDTH_COL] = chain_table_width(policy.chain_width_table, bs) or 0
+        if policy.chain:
+            row[_TABLE_WIDTH_COL] = chain_table_width(policy.chain_width_table, bs) or 0
+        else:
+            row[_TABLE_WIDTH_COL] = _tree_cap_entry(policy, bs)
     tables = {
         "batch_table": batch_table,
         "interval_i32": torch.zeros(0, dtype=torch.int32),
@@ -702,6 +758,12 @@ class DevicePolicy:
         # Rounds begun (next_round), which tags the go mirror's flags.
         self._rounds = 0
         max_bs = max_batch_size(compute_intensity)
+        self.max_bs = max_bs
+        # Each live batch size's verify width cap
+        # (TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP); the tables hold a tree's.
+        self.verify_cap = parse_verify_cap(
+            envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.get(), max_bs, verify_num
+        )
         self._tables = _build_tables(self, cost_data, max_bs)
         # Loaded here: the first launch may be inside a graph capture.
         eagle_harness_policy_load()
@@ -720,6 +782,10 @@ class DevicePolicy:
             recent = torch.arange(-_RECENT_VERIFY_ROUNDS, 0)
         self._state = torch.tensor(state, dtype=torch.int32, device=device)
         self._hist = hist.to(device=device, dtype=torch.int32)
+        self._verify_cap = torch.tensor(
+            self.verify_cap, dtype=torch.int32, device=device
+        )
+        self._clamp_history()
         self._recent = recent.to(device=device, dtype=torch.int32)
         # The ranked scores the next round sizes its verify on (none before the first).
         self._ranked = torch.zeros(
@@ -758,6 +824,13 @@ class DevicePolicy:
         self.cumu_count = self._state[_CUMU_COUNT : _CUMU_COUNT + 1]
         self.verify_count = self._state[_VERIFY_COUNT : _VERIFY_COUNT + 1]
         self.verify_num = self._state[_VERIFY_NUM : _VERIFY_NUM + 1]
+
+    def _clamp_history(self) -> None:
+        """Bounds each batch size's verify history by its cap: drafting sizes
+        its work to the history's widest verify, which a cap rules out (else a
+        capped batch size drafts for the full width for a history's rounds)."""
+        if self._hist.numel():
+            torch.minimum(self._hist, self._verify_cap[1:, None], out=self._hist)
 
     def next_round(self, batch_size: int) -> None:
         """On the host before each round (its ``begin_round``) of
@@ -914,6 +987,10 @@ class DevicePolicy:
             self._state,
             self._device_rounds,
             self.verify_host,
+            self._verify_cap,
+            self._hist,
+            self._hist.shape[1],
+            BATCH_SIZE=_BATCH_SIZE,
             VERIFY_NUM=_VERIFY_NUM,
             VERIFY_TAG_SHIFT=_VERIFY_TAG_SHIFT,
         )
