@@ -37,14 +37,21 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (  # 
     AUTO_CAP_EPOCH_ROUNDS,
     AUTO_CAP_PRIOR,
     MEASURED_VERIFY_CAPS,
+    SkipRounds,
     VerifyCaps,
     gpu_arch,
+    parse_skip_rounds,
+    resolve_skip_rounds,
     resolve_verify_caps,
     target_key,
 )
 
 QWEN = ("qwen3_5_text", 5120, 64)
-_ENV = ("TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP", "TOKENSPEED_EAGLE_HARNESS_AUTO_CAP")
+_ENV = (
+    "TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP",
+    "TOKENSPEED_EAGLE_HARNESS_AUTO_CAP",
+    "TOKENSPEED_EAGLE_HARNESS_W0",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -105,3 +112,37 @@ def test_target_key_and_arch() -> None:
     assert target_key(config) == QWEN
     assert target_key(SimpleNamespace()) == ("", 0, 0)
     assert gpu_arch("cpu") == ""
+
+
+def test_w0_rounds_parse() -> None:
+    """``TOKENSPEED_EAGLE_HARNESS_W0``: off, automatic, or from a batch size."""
+    for off in ("", "0", "off", " OFF "):
+        assert parse_skip_rounds(off) == SkipRounds() and not SkipRounds().enabled
+    assert parse_skip_rounds("auto") == SkipRounds(auto=True)
+    assert parse_skip_rounds("64") == SkipRounds(from_bs=64)
+    assert parse_skip_rounds("64").enabled
+    for bad in ("-1", "on", "1.5", "auto:8"):
+        with pytest.raises(ValueError, match="TOKENSPEED_EAGLE_HARNESS_W0"):
+            parse_skip_rounds(bad)
+
+
+def test_w0_rounds_are_off_unless_set(monkeypatch) -> None:
+    """W=0 is off by default, whatever the caps; automatic W=0 turns the
+    automatic caps on where they were off (measured caps stay their base),
+    a fixed batch size leaves the caps alone."""
+    measured = resolve_verify_caps(QWEN, 16, "gfx950")
+    auto = resolve_verify_caps(("llama", 4096, 32), 16, "gfx950")
+    assert resolve_skip_rounds(measured) == (SkipRounds(), measured)
+    monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W0", "auto")
+    assert resolve_skip_rounds(measured) == (
+        SkipRounds(auto=True),
+        VerifyCaps("16:8", AUTO_CAP_EPOCH_ROUNDS, "", "measured"),
+    )
+    assert resolve_skip_rounds(auto) == (SkipRounds(auto=True), auto)
+    none = VerifyCaps("", 0, "", "none")
+    assert resolve_skip_rounds(none) == (
+        SkipRounds(auto=True),
+        VerifyCaps("", AUTO_CAP_EPOCH_ROUNDS, "", "none"),
+    )
+    monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W0", "32")
+    assert resolve_skip_rounds(measured) == (SkipRounds(from_bs=32), measured)

@@ -253,9 +253,8 @@ def checkpoints(tmp_path_factory) -> Path:
     return root
 
 
-@pytest.mark.parametrize("mode", list(_MODES))
-def test_eagle4_serves_a_batch_with_dummy_weights(checkpoints: Path, mode: str):
-    topk, steps, draft_tokens, harness = _MODES[mode]
+def _engine_args(checkpoints: Path, mode: str | None) -> list[str]:
+    """``ts serve``'s arguments for ``mode`` (None: no speculative decoding)."""
     args = [
         "--model",
         str(checkpoints / "target"),
@@ -278,6 +277,11 @@ def test_eagle4_serves_a_batch_with_dummy_weights(checkpoints: Path, mode: str):
         "--gpu-memory-utilization",
         "0.3",
         "--disable-kvstore",
+    ]
+    if mode is None:
+        return args
+    topk, steps, draft_tokens, harness = _MODES[mode]
+    args += [
         "--speculative-algorithm",
         "EAGLE4",
         "--speculative-draft-model-path",
@@ -300,10 +304,40 @@ def test_eagle4_serves_a_batch_with_dummy_weights(checkpoints: Path, mode: str):
             "--speculative-data-path",
             str(checkpoints / "harness"),
         ]
-    prompts = [
+    return args
+
+
+def _prompts() -> list[list[int]]:
+    return [
         [(17 * i + 5 * j) % (_VOCAB - 16) + 3 for j in range(16 + 8 * i)]
         for i in range(_MAX_NUM_SEQS)
     ]
+
+
+def _serve(args: list[str], max_new_tokens: list[int]):
+    """Greedy completions of :func:`_prompts`, ``max_new_tokens`` each."""
+    with WireDriver(
+        args, num_engines=1, routing="round_robin", startup_timeout_s=1200
+    ) as driver:
+        return driver.generate(
+            [
+                generate_request(
+                    prompt,
+                    {
+                        "temperature": 0.0,
+                        "max_new_tokens": n,
+                        "ignore_eos": True,
+                    },
+                )
+                for prompt, n in zip(_prompts(), max_new_tokens)
+            ]
+        )
+
+
+@pytest.mark.parametrize("mode", list(_MODES))
+def test_eagle4_serves_a_batch_with_dummy_weights(checkpoints: Path, mode: str):
+    args = _engine_args(checkpoints, mode)
+    prompts = _prompts()
     with WireDriver(
         args, num_engines=1, routing="round_robin", startup_timeout_s=1200
     ) as driver:
@@ -332,3 +366,30 @@ def test_eagle4_serves_a_batch_with_dummy_weights(checkpoints: Path, mode: str):
                 result.spec_verify_ct
                 <= -(-(_MAX_NEW_TOKENS - 1) // _CHAIN_ACCEPT_LENGTH) + 1
             ), (result.spec_verify_ct, result.accept_draft_tokens)
+
+
+def test_eagle_harness_w0_rounds_keep_greedy_outputs(checkpoints: Path, monkeypatch):
+    """EAGLE-Harness with W=0 rounds from four live requests on
+    (``TOKENSPEED_EAGLE_HARNESS_W0=4``): requests of different lengths
+    finish one after another, so the batch passes from W=0 rounds (the
+    one-row-per-request verify graph) back to drafting rounds, and every
+    request's greedy tokens are those of plain decoding and of EAGLE-Harness
+    without W=0. Host-launched rounds only (ROCm)."""
+    from tokenspeed_kernel.ops.sampling.eagle_harness import (
+        eagle_harness_device_chain_available,
+    )
+
+    if eagle_harness_device_chain_available():
+        pytest.skip("W=0 rounds need host-launched rounds")
+    lengths = [8 + 6 * i for i in range(_MAX_NUM_SEQS)]
+    monkeypatch.delenv("TOKENSPEED_EAGLE_HARNESS_W0", raising=False)
+    plain = _serve(_engine_args(checkpoints, None), lengths)
+    harness = _serve(_engine_args(checkpoints, "harness"), lengths)
+    monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W0", "4")
+    w0 = _serve(_engine_args(checkpoints, "harness"), lengths)
+    for n, a, b, c in zip(lengths, plain, harness, w0):
+        assert len(a.output_ids) == len(b.output_ids) == len(c.output_ids) == n
+        assert c.output_ids == a.output_ids, (n, a.output_ids, c.output_ids)
+        assert b.output_ids == a.output_ids
+        # Every token after the prefill's came from a verify round.
+        assert 1 <= c.spec_verify_ct <= n - 1
