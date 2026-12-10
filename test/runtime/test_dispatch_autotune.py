@@ -599,13 +599,15 @@ def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(
 @pytest.mark.parametrize("blas", [False, True])
 @pytest.mark.parametrize("gemv", [False, True])
 @pytest.mark.parametrize("global_rank", [0, 1])
+@pytest.mark.parametrize("prefill_only", [False, True])
 def test_online_kernel_tuning_runs_blas_before_gemv_routing(
-    monkeypatch, tmp_path, blas, gemv, global_rank
+    monkeypatch, tmp_path, blas, gemv, global_rank, prefill_only
 ):
     # TOKENSPEED_KERNEL_AUTOTUNE=1 turns both on: BLAS solutions are tuned on
     # the captured decode steps first, then each GEMV routing is timed
     # against them; the BLAS cache is read before and the first rank saves
-    # it after all tuning blocks.
+    # it after all tuning blocks. A prefill-only role tunes neither: it only
+    # enters the cached GEMV routings.
     events = []
 
     def forward(**kwargs):
@@ -633,9 +635,9 @@ def test_online_kernel_tuning_runs_blas_before_gemv_routing(
         yield
         events.append("end_defer_gemv")
 
-    def tune_gemv(tuning):
+    def tune_gemv(tuning, *, measure):
         assert tuning_module.is_warming_up()
-        events.append(("gemv", tuning is not None))
+        events.append(("gemv", tuning is not None, measure))
         if tuning is not None:
             with tuning():
                 pass
@@ -647,6 +649,7 @@ def test_online_kernel_tuning_runs_blas_before_gemv_routing(
             chunked_prefill_size=16,
             autotune_cache_key={},
             global_rank=global_rank,
+            prefill_only=prefill_only,
         ),
         forward=forward,
         input_buffers=_InputBuffersDouble(
@@ -682,8 +685,11 @@ def test_online_kernel_tuning_runs_blas_before_gemv_routing(
 
     ModelExecutor.autotune(executor, keep_loaded_tactics=False)
 
+    blas = blas and not prefill_only
     blas_events = ["blas_on", ("decode", (1, 2, 4)), "blas_off"]
-    gemv_events = [("gemv", blas)] + (["blas_on", "blas_off"] if blas else [])
+    gemv_events = [("gemv", blas, not prefill_only)] + (
+        ["blas_on", "blas_off"] if blas else []
+    )
     assert events == [
         *([("read_blas_cache", "b.csv")] if blas else []),
         *(["defer_gemv"] if gemv else []),

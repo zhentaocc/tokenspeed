@@ -428,6 +428,27 @@ def test_deferred_gemv_routing_needs_its_block() -> None:
                 pass
 
 
+def test_cached_gemv_routings_apply_without_measuring(gemv) -> None:
+    fake, events = gemv
+    autotune = fake.autotune
+    with kernel_warmup(enabled=True), autotune.deferred_gemv_autotune():
+        autotune.maybe_tune_gluon_bf16_gemv_gfx950(64, 128, "cpu")
+        autotune.tune_deferred_gemv_routings()
+    decided = fake.routing[(64, 128)]
+
+    # A role that must not measure (prefill-only) enters cached routings and
+    # leaves the others on the default path, settled.
+    fake.forget()
+    events.clear()
+    with kernel_warmup(enabled=True), autotune.deferred_gemv_autotune():
+        for shape in [(64, 128), (32, 128)]:
+            autotune.maybe_tune_gluon_bf16_gemv_gfx950(*shape, "cpu")
+        autotune.tune_deferred_gemv_routings(_blas_tuning(events), measure=False)
+    assert events == []
+    assert fake.routing == {(64, 128): decided}
+    assert autotune._settled == {(64, 128), (32, 128)}
+
+
 @pytest.mark.parametrize(
     "shape",
     [

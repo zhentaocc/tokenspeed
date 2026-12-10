@@ -395,9 +395,22 @@ def _measure(
     return routing.to_json()
 
 
-def _tune(n: int, k: int, device: torch.device, blas_tuning: BlasTuning | None) -> None:
+def _tune(
+    n: int,
+    k: int,
+    device: torch.device,
+    blas_tuning: BlasTuning | None,
+    measure: bool = True,
+) -> None:
     shape = (n, k)
     key = autotune_key(_OP, {"n": n, "k": k}, _sources())
+    if not measure:
+        decision = default_autotune_cache().get(key)
+        # Settled either way: a miss keeps the default routing in this process.
+        _settled.add(shape)
+        if decision is not None:
+            _apply(n, k, GemvRouting.from_json(decision))
+        return
     _tuning.add(shape)
     try:
         decision = autotune_decide(
@@ -461,7 +474,9 @@ def deferred_gemv_autotune() -> Iterator[None]:
         _deferred = None
 
 
-def tune_deferred_gemv_routings(blas_tuning: BlasTuning | None = None) -> None:
+def tune_deferred_gemv_routings(
+    blas_tuning: BlasTuning | None = None, *, measure: bool = True
+) -> None:
     """Decide the routing of every weight queued so far, in meeting order.
 
     Call inside :func:`deferred_gemv_autotune` and kernel warmup, outside
@@ -473,6 +488,8 @@ def tune_deferred_gemv_routings(blas_tuning: BlasTuning | None = None) -> None:
             eager default-routing GEMMs on every timed row count, so BLAS
             solutions the loaded files miss are tuned and in effect while
             the GEMVs are timed against them.
+        measure: When False, only cached decisions are entered; a weight
+            without one keeps the default routing for the process, unmeasured.
 
     Raises:
         RuntimeError: Called outside :func:`deferred_gemv_autotune`.
@@ -484,4 +501,4 @@ def tune_deferred_gemv_routings(blas_tuning: BlasTuning | None = None) -> None:
     while _deferred:
         shape = next(iter(_deferred))
         device = _deferred.pop(shape)
-        _tune(*shape, device, blas_tuning)
+        _tune(*shape, device, blas_tuning, measure)

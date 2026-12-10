@@ -1453,7 +1453,11 @@ class ModelExecutor:
         blas_tune = (
             tune and hipblaslt_autotune_enabled() and not self.config.prefill_only
         )
-        gemv_tune = tune and gemv_autotune_enabled()
+        gemv_routing = gemv_autotune_enabled()
+        # A prefill-only role would time the GEMVs against untuned BLAS and
+        # share those decisions with decode roles through the cache; it only
+        # reads the cached ones.
+        gemv_tune = tune and gemv_routing and not self.config.prefill_only
         set_autotune_process_group(cpu_group)
         try:
             # Capture later refreshes the metadata created here in place.
@@ -1481,7 +1485,7 @@ class ModelExecutor:
                 ),
                 # GEMV routing waits for BLAS tuning; until then mm keeps its
                 # default path, so BLAS tuning sees those GEMMs too.
-                deferred_gemv_autotune() if gemv_tune else contextlib.nullcontext(),
+                deferred_gemv_autotune() if gemv_routing else contextlib.nullcontext(),
             ):
                 # Dummy forwards must not borrow live Engram history or masks.
                 ib.fill_dummy_decode_buffers(
@@ -1536,10 +1540,12 @@ class ModelExecutor:
                             batch_sizes=tuple(self.forward_step.capture_bs),
                             graph_phase=False,
                         )
-                if gemv_tune:
-                    # Each weight's GEMV routing races its tuned BLAS GEMMs.
+                if gemv_routing:
+                    # Each weight's GEMV routing races its tuned BLAS GEMMs;
+                    # without gemv_tune, cached routings apply, none is timed.
                     tune_deferred_gemv_routings(
-                        hipblaslt_online_tuning if blas_tune else None
+                        hipblaslt_online_tuning if blas_tune else None,
+                        measure=gemv_tune,
                     )
                 self._warmup_runtime_and_scheduler_kernels()
                 if self._samples_from_vocab_shard:
