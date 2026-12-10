@@ -56,6 +56,9 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (
     write_round_slots,
 )
+from tokenspeed.runtime.layers.attention.configs.linear_attn import (
+    PACKED_TREE_VERIFY_MIN_NODES,
+)
 
 __all__ = [
     "FORCED_TOKEN",
@@ -63,6 +66,8 @@ __all__ = [
     "CostMeasurement",
     "MeasurePolicy",
     "draft_widths",
+    "verify_graph_width",
+    "verify_graph_widths",
     "verify_widths",
 ]
 
@@ -70,6 +75,43 @@ __all__ = [
 FORCED_TOKEN = 888
 # Verify (and draft) samples a batch records before it ends.
 MEASURED_ROUNDS = 512
+
+# Verify widths a one-request decode graph captures below the full window
+# (num_draft_tokens, always captured too); EAGLE-4's measured verify widths.
+VERIFY_WIDTH_BUCKETS = (8, 16)
+# A batch's buckets add width 4: a batch's verify cost grows with its rows,
+# and EAGLE-4 normalizes every width's cost by width 1's and tiers the batch
+# size by width 8's ratio to it. Padding widths 1 and 4 to 8 rows reads as a
+# flat cost up to width 8 (the cheapest tier at every batch size) and prices
+# the step to 16 in units of a width-8 verify. Width 1 (the root alone) runs
+# as 4 rows: a one-row verify would take the attention backends' decode path,
+# and a batch's verify is weight-bound up to about 128 rows.
+BATCH_VERIFY_WIDTH_BUCKETS = (PACKED_TREE_VERIFY_MIN_NODES, 8, 16)
+
+
+def verify_graph_widths(
+    batch_size: int, window: int, *, full_only: bool
+) -> tuple[int, ...]:
+    """The rows per request a tree round's verify graphs of ``batch_size``
+    requests forward, ascending: the buckets below the ``window``
+    (num_draft_tokens), then the window; the window alone when ``full_only``
+    (chains, and rounds chained on the device)."""
+    if full_only:
+        return (window,)
+    buckets = VERIFY_WIDTH_BUCKETS if batch_size == 1 else BATCH_VERIFY_WIDTH_BUCKETS
+    return tuple(w for w in buckets if w < window) + (window,)
+
+
+def verify_graph_width(
+    batch_size: int, verify_num: int, window: int, *, full_only: bool
+) -> int:
+    """The rows per request the verify of a round's ``verify_num`` nodes
+    forwards: the narrowest :func:`verify_graph_widths` holding them."""
+    return next(
+        w
+        for w in verify_graph_widths(batch_size, window, full_only=full_only)
+        if w >= min(verify_num, window)
+    )
 
 
 def draft_widths(batch_size: int, compute_intensity: str, node_top_k: int) -> list[int]:
