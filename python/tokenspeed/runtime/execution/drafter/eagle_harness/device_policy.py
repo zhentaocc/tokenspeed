@@ -850,6 +850,9 @@ class DevicePolicy:
         self.cumu_count = self._state[_CUMU_COUNT : _CUMU_COUNT + 1]
         self.verify_count = self._state[_VERIFY_COUNT : _VERIFY_COUNT + 1]
         self.verify_num = self._state[_VERIFY_NUM : _VERIFY_NUM + 1]
+        # The last tree round's ranked score prefix sums and flat flag (acceptance curves).
+        self.ranked = self._ranked
+        self.flat = self._state[_FLAT : _FLAT + 1]
 
     def refresh_tables(self, cost_data: dict[int, BatchCost]) -> None:
         """Rebuild the tables from ``cost_data`` (live costs) into the
