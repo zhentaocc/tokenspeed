@@ -45,6 +45,14 @@ probe that keeps the incumbent (up to ``max_hold``), and a width scored
 on exploring. A batch size served too rarely to
 book its trial or probe epoch soon goes back to its safe width, so rare
 batch sizes run uncapped instead of at an unscored width.
+
+With W=0 rounds (``TOKENSPEED_EAGLE_HARNESS_W0=auto``) every bandit has a
+width-1 arm, :data:`W0_ARM`: rounds that draft nothing and verify each
+request's root alone. Its paired share is the root's (one token per request
+and round) over the widest width's tokens, over its own, shorter, rounds.
+Every other probe tries it (unless pruned), and it takes over only by
+``w0_margin``, so serving switches in or out of W=0 on a clear, lasting
+difference alone.
 """
 
 from __future__ import annotations
@@ -67,9 +75,12 @@ if TYPE_CHECKING:
         DevicePolicy,
     )
 
-__all__ = ["AutoCapRounds", "CapBandit"]
+__all__ = ["AutoCapRounds", "CapBandit", "W0_ARM"]
 
 logger = logging.getLogger(__name__)
+
+# The W=0 arm: rounds drafting nothing, each request's root verified alone.
+W0_ARM = 1
 
 
 class CapBandit:
@@ -89,6 +100,13 @@ class CapBandit:
     ``prune`` (a fraction) below the incumbent is not probed. A ``prior``
     arm narrower than the widest starts as the incumbent, explored only by
     the probes (the first one wider).
+
+    A :data:`W0_ARM` among several arms is W=0: every other probe of a
+    drafting incumbent tries it instead of a neighbour (unless pruned),
+    and it takes over by ``w0_margin`` (it leaves by ``margin``), a wider
+    band so the choice does not flap between drafting and W=0. A W=0
+    incumbent's probe is the best drafting arm. Outlier epochs are judged
+    against the arms of their kind (W=0 rounds are much shorter).
     """
 
     def __init__(
@@ -103,6 +121,7 @@ class CapBandit:
         max_hold: int = 48,
         prune: float = 0.08,
         prior: int | None = None,
+        w0_margin: float = 0.05,
     ) -> None:
         if not arms:
             raise ValueError("a verify cap bandit needs at least one arm")
@@ -118,6 +137,11 @@ class CapBandit:
         self.outlier = outlier
         self.max_hold = max(max_hold, hold_epochs)
         self.prune = prune
+        self.w0_margin = w0_margin
+        # Whether W=0 is an arm beside drafting ones.
+        self.w0 = W0_ARM in self.arms and len(self.arms) > 1
+        # Whether the next probe of a drafting incumbent tries W=0.
+        self._probe_w0 = False
         self.scores: dict[int, float] = {}
         self.epochs: dict[int, int] = {arm: 0 for arm in self.arms}
         # Paired scores: each arm's seconds per round, the widest arm's tokens
@@ -160,9 +184,13 @@ class CapBandit:
         if arm not in self.epochs:
             raise ValueError(f"verify cap {arm} is not an arm of {self.arms}")
         round_seconds = seconds / rounds
-        if self.round_seconds and round_seconds > self.outlier * min(
-            self.round_seconds.values()
-        ):
+        # W=0 rounds draft nothing: judged against their own kind's.
+        peers = [
+            s
+            for a, s in self.round_seconds.items()
+            if (a == W0_ARM) == (arm == W0_ARM) or not self.w0
+        ]
+        if peers and round_seconds > self.outlier * min(peers):
             return False
         self.epochs[arm] += 1
         self.round_seconds[arm] = self._average(
@@ -202,9 +230,10 @@ class CapBandit:
         incumbent = self.incumbent
         if self.scores and (incumbent is None or incumbent in self.scores):
             best = max(self.scores, key=lambda a: (self.scores[a], a))
+            margin = self.w0_margin if self.w0 and best == W0_ARM else self.margin
             if incumbent is None or (
                 best != incumbent
-                and self.scores[best] > self.scores[incumbent] * (1 + self.margin)
+                and self.scores[best] > self.scores[incumbent] * (1 + margin)
             ):
                 if best != incumbent:
                     self._held = 0
@@ -215,7 +244,7 @@ class CapBandit:
             self._held = 0
             # Back off (a probe that wins resets it with the new incumbent).
             self._hold = min(2 * self._hold, self.max_hold)
-            self.current = self._neighbour(incumbent)
+            self.current = self._probe(incumbent)
             return self.current
         self.current = incumbent
         return self.current
@@ -225,6 +254,23 @@ class CapBandit:
         current one's epoch could not be booked."""
         self.current = self.arms[0] if self.incumbent is None else self.incumbent
         self._held = 0
+
+    def _probe(self, incumbent: int) -> int:
+        """The arm a probe of ``incumbent`` tries: with W=0 an arm, every
+        other probe of a drafting incumbent W=0 (unless pruned), and a W=0
+        incumbent's the best drafting arm (unless pruned); else
+        :meth:`_neighbour`."""
+        if not self.w0:
+            return self._neighbour(incumbent)
+        floor = self.scores.get(incumbent, 0.0) * (1 - self.prune)
+        if incumbent == W0_ARM:
+            drafting = [a for a in self.arms if a != W0_ARM]
+            best = max(drafting, key=lambda a: (self.scores.get(a, floor), a))
+            return best if self.scores.get(best, floor) >= floor else incumbent
+        probe_w0, self._probe_w0 = self._probe_w0, not self._probe_w0
+        if probe_w0 and self.scores.get(W0_ARM, floor) >= floor:
+            return W0_ARM
+        return self._neighbour(incumbent)
 
     def _neighbour(self, arm: int) -> int:
         """The neighbour of ``arm`` to probe, alternately narrower and wider
@@ -299,6 +345,9 @@ class AutoCapRounds:
             entry is its first incumbent, applied at once (None: no cap).
         stale_epochs: Decisions without a booked epoch before a cost data
             batch size retreats to its safe arm.
+        w0: Every bandit also weighs W=0 (:data:`W0_ARM`); a batch size whose
+            bandit's arm is W=0 runs W=0 rounds (:attr:`skip`), its verify
+            cap left at the base (W=0 rounds run no policy).
         bandit_kwargs: Passed to each :class:`CapBandit`.
     """
 
@@ -317,6 +366,7 @@ class AutoCapRounds:
         stale_epochs: int = 2,
         clock=time.perf_counter,
         prior: list[int] | None = None,
+        w0: bool = False,
         **bandit_kwargs,
     ) -> None:
         if epoch_rounds <= warmup_rounds:
@@ -353,6 +403,9 @@ class AutoCapRounds:
         self._epoch_clean = 0
         self._epoch_buckets: set[int] = set()
         self._prev: tuple[float, int, bool] | None = None
+        self.w0 = w0
+        # Per live batch size (index 0..max_bs): its rounds are W=0 rounds.
+        self.skip = [False] * len(policy.base_verify_cap)
         self.prior = prior
         if prior is not None:
             caps = list(policy.base_verify_cap)
@@ -393,6 +446,8 @@ class AutoCapRounds:
                 self._arms(bs), prior=self._prior_arm(bs), **self.bandit_kwargs
             )
             # Its first epoch is its prior arm, else the widest, already applied.
+        if self.skip[bs]:
+            return bandit.current == W0_ARM
         cap = min(self.policy.verify_cap[bs], max(bandit.arms))
         return cap == bandit.current
 
@@ -410,8 +465,10 @@ class AutoCapRounds:
 
     def _arms(self, bs: int) -> list[int]:
         limit = self.policy.base_verify_cap[bs]
-        arms = [a for a in self.arms(bs) if a <= limit]
-        return arms or [limit]
+        arms = [a for a in self.arms(bs) if a <= limit] or [limit]
+        if self.w0 and W0_ARM not in arms:
+            arms.append(W0_ARM)
+        return arms
 
     def _close_epoch(self) -> None:
         epoch = None
@@ -436,11 +493,12 @@ class AutoCapRounds:
             self._snapshots.append((event, pinned, epoch))
             self._epoch_time, self._epoch_clean = 0.0, 0
             self._epoch_buckets = set()
-        caps = first_rank_value(self._decide, self.file_group)
+        caps, self.skip = first_rank_value(self._decide, self.file_group)
         self.policy.set_verify_cap(caps, source="auto_cap")
 
-    def _decide(self) -> list[int]:
-        """Rank 0: book the landed epochs, then each batch size's cap."""
+    def _decide(self) -> tuple[list[int], list[bool]]:
+        """Rank 0: book the landed epochs, then each batch size's cap and
+        whether it runs W=0 rounds."""
         decided = set()
         while self._snapshots and (
             self._snapshots[0][0] is None or self._snapshots[0][0].query()
@@ -472,11 +530,16 @@ class AutoCapRounds:
             if stale > self.stale_epochs:
                 bandit.retreat()
         caps = list(self.policy.base_verify_cap)
+        skip = [False] * len(caps)
         for bs in range(1, len(caps)):
             bandit = self.bandits.get(self.policy.cost_batch_size[bs])
-            if bandit is not None and bandit.current < max(bandit.arms):
+            if bandit is None:
+                continue
+            if self.w0 and bandit.current == W0_ARM:
+                skip[bs] = True
+            elif bandit.current < max(bandit.arms):
                 caps[bs] = min(caps[bs], bandit.current)
-        return caps
+        return caps, skip
 
     def summary(self) -> str:
         """``bs<N> cap=<arm> [<arm>:<tokens/s>...]`` per cost batch size

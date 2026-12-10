@@ -34,6 +34,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 from tokenspeed.runtime.execution.drafter.eagle_harness.auto_cap import (  # noqa: E402
+    W0_ARM,
     AutoCapRounds,
     CapBandit,
 )
@@ -179,6 +180,72 @@ def test_bandit_refuses_bad_arguments() -> None:
         CapBandit(ARMS, min_epochs=0)
     with pytest.raises(ValueError, match="not an arm"):
         CapBandit(ARMS).record(2, 1.0)
+
+
+W0_ARMS = (*ARMS, W0_ARM)
+
+
+def test_bandit_enters_w0_by_a_wider_margin_than_it_leaves() -> None:
+    """W=0 takes over a drafting incumbent only past ``w0_margin``, and a
+    drafting arm takes it back past ``margin``: switches need a clear lead."""
+    bandit = CapBandit(W0_ARMS, alpha=1.0, hold_epochs=100, min_epochs=1)
+    assert bandit.w0 and bandit.arms == [16, 8, 4, 1]
+    for arm, score in ((16, 100.0), (8, 110.0), (4, 90.0), (W0_ARM, 100.0)):
+        bandit.record(arm, score)
+    assert bandit.choose() == 8
+    # 2.7% better: under the W=0 margin (it would pass the drafting one).
+    bandit.record(W0_ARM, 113.0)
+    assert bandit.choose() == 8
+    bandit.record(W0_ARM, 116.0)
+    assert bandit.choose() == W0_ARM and bandit.incumbent == W0_ARM
+    # 1% better: W=0 holds; 2.6% better: drafting resumes.
+    bandit.record(8, 117.0)
+    assert bandit.choose() == W0_ARM
+    bandit.record(8, 119.0)
+    assert bandit.choose() == 8 and bandit.incumbent == 8
+    # W=0 alone, or no W=0 arm: no W=0 handling.
+    assert not CapBandit((W0_ARM,)).w0 and not CapBandit(ARMS).w0
+
+
+def test_bandit_probes_w0_every_other_probe() -> None:
+    """A drafting incumbent's probes alternate between W=0 and its
+    neighbours; a pruned W=0 is not probed; a W=0 incumbent probes the best
+    drafting arm."""
+    bandit = CapBandit(W0_ARMS, hold_epochs=2, min_epochs=1, max_hold=2, prune=1.0)
+    for arm, score in ((16, 100.0), (8, 120.0), (4, 90.0), (W0_ARM, 80.0)):
+        bandit.record(arm, score)
+    picks = [bandit.choose() for _ in range(12)]
+    assert picks == [8, 8, 4, 8, 8, 1, 8, 8, 16, 8, 8, 1]
+    pruned = CapBandit(W0_ARMS, hold_epochs=2, min_epochs=1, max_hold=2, prune=0.15)
+    for arm, score in ((16, 110.0), (8, 120.0), (4, 90.0), (W0_ARM, 80.0)):
+        pruned.record(arm, score)
+    assert [pruned.choose() for _ in range(6)] == [8, 8, 16, 8, 8, 16]
+    w0 = CapBandit(W0_ARMS, hold_epochs=2, min_epochs=1, max_hold=2, prune=1.0)
+    for arm, score in ((16, 100.0), (8, 110.0), (4, 90.0), (W0_ARM, 130.0)):
+        w0.record(arm, score)
+    assert [w0.choose() for _ in range(6)] == [1, 1, 8, 1, 1, 8]
+    # Every drafting arm pruned: the W=0 incumbent is not probed away.
+    lone = CapBandit(W0_ARMS, hold_epochs=0, min_epochs=1, prune=0.05)
+    for arm, score in ((16, 100.0), (8, 110.0), (4, 90.0), (W0_ARM, 130.0)):
+        lone.record(arm, score)
+    assert [lone.choose() for _ in range(3)] == [1, 1, 1]
+
+
+def test_paired_scores_judge_outliers_by_their_kind() -> None:
+    """W=0 rounds are far shorter than drafting ones: an epoch is an outlier
+    against the fastest arm of its own kind only."""
+    bandit = CapBandit((16, 8, W0_ARM), min_epochs=1)
+    tokens = [float(min(w, 5)) * 10 for w in range(1, WINDOW + 1)]
+    assert bandit.record_epoch(16, 10, 1.0, tokens)
+    assert bandit.record_epoch(W0_ARM, 10, 0.3, tokens)
+    # 0.08 s rounds: over twice W=0's, within twice 16's.
+    assert bandit.record_epoch(8, 10, 0.8, tokens)
+    # W=0's share is the root's: one token of five.
+    assert bandit.shares[W0_ARM] == pytest.approx(0.2)
+    assert bandit.scores[W0_ARM] == pytest.approx(0.2 * 5 / 0.03)
+    # A stalled W=0 epoch.
+    assert not bandit.record_epoch(W0_ARM, 10, 0.7, tokens)
+    assert bandit.epochs[W0_ARM] == 1
 
 
 class _FakePolicy:
@@ -376,3 +443,32 @@ def test_auto_cap_books_device_totals_an_epoch_late() -> None:
     # Epochs 1 and 2 booked (by the closes of 2 and 3), epoch 3 at the latest pending.
     assert auto.epochs_booked >= 2
     assert auto.bandits[8].scores[16] == pytest.approx(7 * 5 / 1.0)
+
+
+def _serve_w0(auto: AutoCapRounds, policy, clock, bs: int, rounds: int, seconds):
+    """``_serve`` with W=0 rounds (the root alone accepted) where chosen."""
+    for _ in range(rounds):
+        cap = W0_ARM if auto.skip[bs] else policy.verify_cap[bs]
+        _accept(auto, bs, cap)
+        clock.now += seconds[cap]
+        auto.next_round(bs, extends=False)
+
+
+@pytest.mark.parametrize("w0_seconds, chosen", [(0.15, W0_ARM), (0.25, 8)])
+def test_auto_cap_weighs_w0_rounds(w0_seconds, chosen) -> None:
+    """With ``w0`` every bandit also scores W=0 rounds (one accepted token
+    per request): one fast enough runs W=0 for its cost batch size alone,
+    leaving its verify cap at the base; one too slow is never chosen."""
+    policy, clock = _FakePolicy(), _Clock()
+    auto = _auto(policy, clock, hold_epochs=100, min_epochs=1, w0=True)
+    seconds = {**_SECONDS, W0_ARM: w0_seconds}
+    _serve_w0(auto, policy, clock, 7, 8 * 8, seconds)
+    bandit = auto.bandits[8]
+    assert bandit.arms == [16, 8, 4, W0_ARM]
+    assert bandit.shares[W0_ARM] == pytest.approx(0.2)
+    assert bandit.scores[W0_ARM] == pytest.approx(7 * 1 / w0_seconds)
+    assert bandit.incumbent == chosen
+    assert auto.skip == [False] * 6 + [chosen == W0_ARM] * 3
+    cap = WINDOW if chosen == W0_ARM else chosen
+    assert policy.verify_cap == [WINDOW] * 6 + [cap] * 3
+    assert auto.epochs_dropped == 0
