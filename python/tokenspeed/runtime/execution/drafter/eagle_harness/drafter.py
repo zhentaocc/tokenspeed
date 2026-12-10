@@ -83,11 +83,11 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.device_chain import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (
     DevicePolicy,
 )
-from tokenspeed.runtime.execution.drafter.eagle_harness.live_costs import (
-    LiveCostRounds,
-)
 from tokenspeed.runtime.execution.drafter.eagle_harness.lanes import (
     Eagle4TreeLanes,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.live_costs import (
+    LiveCostRounds,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
     CostMeasurement,
