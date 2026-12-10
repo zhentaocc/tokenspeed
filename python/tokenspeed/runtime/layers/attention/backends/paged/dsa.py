@@ -3419,7 +3419,14 @@ class DSABackend(PagedAttentionBackend):
         if self.kv_cache_mxfp4:
             if local_partial is not None:
                 raise ValueError("the MXFP4 latent core merges no local partial")
-            if value_projection is not None:
+            if value_projection is not None and self.projects_decode_values(
+                layer,
+                tokens=num_tokens,
+                topk=topk_slots.shape[1],
+                q_len_per_req=q_len_per_req,
+                value_head_dim=value_projection.weight.shape[2],
+                gated=value_projection.gate is not None,
+            ):
                 if layer.logit_cap and layer.logit_cap > 0:
                     raise RuntimeError("the MXFP4 latent cache's core has no logit cap")
                 out = mxfp4_sparse_mla_decode_projected_value(
