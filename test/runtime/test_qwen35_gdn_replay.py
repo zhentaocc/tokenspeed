@@ -52,6 +52,9 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_replay_commit_supported,
     gdn_tree_verify_needs_node_states,
 )
+from tokenspeed_kernel.ops.sampling.eagle_harness import (
+    eagle_harness_device_chain_available,
+)
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.state.mamba import (
@@ -535,12 +538,19 @@ def test_qwen_replay_tree_keeps_node_states_for_its_step_by_step_widths(
     draft_tokens, node_states
 ):
     """A tree verified step by step keeps its nodes' states; a chunked one
-    those of its packed width-4 verify."""
+    those of its packed width-4 verify (none where device-side graph launch
+    verifies the full window only)."""
+    packed = node_states == PACKED_TREE_VERIFY_MIN_NODES < draft_tokens
+    if packed and eagle_harness_device_chain_available():
+        node_states = 0
     conv, recurrent = _initial_pools()
     backend, _ = _make_backend(
         conv, recurrent, replay=True, draft_tree=True, draft_tokens=draft_tokens
     )
     backend.preallocate_verify_workspace(BATCH, draft_tokens)
+    if node_states == 0:
+        assert backend._tree_node_states is None
+        return
     assert backend._tree_node_states.shape[:2] == (BATCH, node_states)
 
 
@@ -696,6 +706,9 @@ def test_a_narrower_tree_verify_of_a_batch_matches_the_padded_windows(
     output those rows of the full verify and commit the same accepted
     paths: the scratch rows keep the window's spacing, the ReplaySSM payload
     the narrower one. A chunked tree's width-4 verify runs step by step."""
+    if replay and not gdn_tree_verify_needs_node_states(nodes):
+        if eagle_harness_device_chain_available():
+            pytest.skip("device-side graph launch verifies the full window only")
     # Request 0: a binary tree, accept 0 -> 1 -> 3 -> 7; request 1: a chain,
     # accept 0 -> 1 -> 2 (each its nodes below ``rows``).
     tree = _tree_verify_inputs(
