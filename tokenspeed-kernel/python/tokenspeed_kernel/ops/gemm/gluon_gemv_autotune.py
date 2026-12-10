@@ -81,8 +81,14 @@ ROWS_TILE = (4, 4)
 # reads them from HBM rather than the last-level cache.
 _MIN_WEIGHT_BYTES = 512 << 20
 _REPEATS = 8
+# Caps a graph at _REPEATS * _MAX_COPIES launches. Weights under
+# _MIN_WEIGHT_BYTES / _MAX_COPIES (2 MiB) cycle through fewer bytes, so part
+# of them may stay in the last-level cache.
+_MAX_COPIES = 256
 # Weights of 2 GiB and more overflow the GEMVs' 32-bit offsets.
 _MAX_WEIGHT_BYTES = 1 << 31
+# gluon_rowcta_bf16_gemv_gfx950's registered n_min and k_min.
+_ROWCTA_MIN_N = _ROWCTA_MIN_K = 128
 
 # Row counts each decision is timed on (summed per routing).
 _SINGLE_ROW_MS = (1,)
@@ -222,6 +228,14 @@ def _tables():
     return gemv, decode_gemv
 
 
+def _supported(n: int, k: int) -> bool:
+    """Whether a single row of ``[N, K]`` can take either GEMV."""
+    gemv, _ = _tables()
+    return gemv.supports_gluon_gemv_a16w16_gfx950(1, n, k) or (
+        n >= _ROWCTA_MIN_N and k >= _ROWCTA_MIN_K
+    )
+
+
 def _current_routing(n: int, k: int) -> GemvRouting:
     gemv, decode_gemv = _tables()
     rows, single_row = decode_gemv.gluon_rowcta_bf16_gemv_gfx950_routing(n, k)
@@ -253,18 +267,23 @@ def _sources() -> str:
     return source_digest(gemv, decode_gemv, decode_gemm, gemm_ops)
 
 
+def _weight_copies(n: int, k: int) -> int:
+    """Copies of a ``[N, K]`` weight one timing graph cycles through."""
+    return min(_MAX_COPIES, max(2, math.ceil(_MIN_WEIGHT_BYTES / (n * k * 2))))
+
+
 class _ColdWeightTimer:
     """Times ``gemm.mm`` under each routing in captured graphs.
 
     Each graph cycles through weight copies totalling at least
-    ``_MIN_WEIGHT_BYTES``. A routing whose output disagrees with an FP32
+    ``_MIN_WEIGHT_BYTES``, at most ``_MAX_COPIES`` of them. A routing whose output disagrees with an FP32
     reference times as infinitely slow.
     """
 
     def __init__(self, n: int, k: int, device: torch.device) -> None:
         self.n, self.k = n, k
         self.device = device
-        copies = max(2, math.ceil(_MIN_WEIGHT_BYTES / (n * k * 2)))
+        copies = _weight_copies(n, k)
         generator = torch.Generator(device=device).manual_seed(0)
         self.weights = [
             torch.randn(n, k, device=device, dtype=torch.bfloat16, generator=generator)
@@ -396,7 +415,8 @@ def maybe_tune_gluon_bf16_gemv_gfx950(n: int, k: int, device: torch.device) -> N
     """Enter a measured routing for ``[N, K]`` if no table has one.
 
     Called by ``gemm.mm`` for every BF16 weight on gfx950 while
-    :func:`gemv_autotune_enabled`. Weights in any table keep their entries.
+    :func:`gemv_autotune_enabled`. Weights in any table keep their entries;
+    weights neither GEMV runs keep the default routing unmeasured.
     A miss measures only inside kernel warmup; elsewhere it keeps the default
     routing until a cached decision exists. Inside
     :func:`deferred_gemv_autotune` a miss is queued instead.
@@ -404,7 +424,13 @@ def maybe_tune_gluon_bf16_gemv_gfx950(n: int, k: int, device: torch.device) -> N
     shape = (n, k)
     if shape in _settled or shape in _tuning:
         return
-    if _current_routing(n, k) != DEFAULT_ROUTING or n * k * 2 >= _MAX_WEIGHT_BYTES:
+    if (
+        n <= 0
+        or k <= 0
+        or n * k * 2 >= _MAX_WEIGHT_BYTES
+        or not _supported(n, k)
+        or _current_routing(n, k) != DEFAULT_ROUTING
+    ):
         _settled.add(shape)
         return
     if _deferred is not None:

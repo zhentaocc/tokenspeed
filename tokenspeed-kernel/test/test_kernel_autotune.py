@@ -298,6 +298,11 @@ class _Gemv:
                 # The dense GEMV leads on every bucket.
                 return [5.0 if r.gemv_buckets else 10.0 for r in routings]
 
+        class Gemv:
+            @staticmethod
+            def supports_gluon_gemv_a16w16_gfx950(m, n, k):
+                return n >= 1 and k % 16 == 0 and k >= 64
+
         class DecodeGemv:
             @staticmethod
             def gluon_rowcta_bf16_gemv_rows_tile_fits_gfx950(n, k, *tile):
@@ -307,7 +312,7 @@ class _Gemv:
             gemv.routing[(n, k)] = routing
 
         monkeypatch.setattr(autotune, "_ColdWeightTimer", Timer)
-        monkeypatch.setattr(autotune, "_tables", lambda: (None, DecodeGemv))
+        monkeypatch.setattr(autotune, "_tables", lambda: (Gemv, DecodeGemv))
         monkeypatch.setattr(autotune, "_sources", lambda: "sources")
         monkeypatch.setattr(autotune, "_apply", apply)
         monkeypatch.setattr(
@@ -400,3 +405,34 @@ def test_deferred_gemv_routing_needs_its_block() -> None:
         with pytest.raises(RuntimeError):
             with autotune.deferred_gemv_autotune():
                 pass
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (0, 128),
+        (128, 0),
+        # K below either GEMV's minimum.
+        (512, 48),
+        # N below the row-CTA GEMV's minimum, K off the dense GEMV's grain.
+        (64, 200),
+    ],
+)
+def test_gemv_routing_skips_weights_neither_gemv_runs(gemv, shape) -> None:
+    fake, events = gemv
+    autotune = fake.autotune
+
+    with kernel_warmup(enabled=True):
+        autotune.maybe_tune_gluon_bf16_gemv_gfx950(*shape, "cpu")
+
+    assert events == [] and fake.routing == {}
+    assert shape in autotune._settled
+
+
+def test_cold_weight_copies_are_bounded() -> None:
+    from tokenspeed_kernel.ops.gemm import gluon_gemv_autotune as autotune
+
+    # A GDN a_proj or a router gate would need thousands of copies for 512 MiB.
+    assert autotune._weight_copies(32, 2048) == autotune._MAX_COPIES
+    assert autotune._weight_copies(4096, 4096) == 16
+    assert autotune._weight_copies(16384, 16384) == 2
