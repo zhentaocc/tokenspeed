@@ -88,6 +88,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.device_chain import (
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (
     DevicePolicy,
+    parse_verify_cap,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.lanes import (
     Eagle4TreeLanes,
@@ -102,6 +103,10 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.round_stats import (
     RoundStats,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
+    gpu_arch,
+    resolve_verify_caps,
 )
 from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
@@ -294,6 +299,8 @@ class EagleHarness(Eagle4):
         logits_processor.draft_top_k = topk
         # Children come from draft_topk; the head's argmax would go unread.
         logits_processor.do_argmax = False
+        # resolve_verify_caps' arguments (None: no device policy).
+        self._verify_caps_key: tuple | None = None
         self.policy = self._make_policy(config.num_nodes, topk, depth)
         self._live = self._make_live_costs()
         self._auto_cap = self._make_auto_cap()
@@ -517,6 +524,16 @@ class EagleHarness(Eagle4):
                 harness.max_requests,
                 cost_dir,
             )
+        self._verify_caps_key = (harness.target, verify_num, gpu_arch(self.device))
+        caps = resolve_verify_caps(*self._verify_caps_key)
+        if caps.source != "none":
+            logger.info(
+                "EAGLE-Harness verify caps (%s): cap %r, auto %d rounds from %r",
+                caps.source,
+                caps.cap,
+                caps.auto_epoch_rounds,
+                caps.auto_prior,
+            )
         return DevicePolicy(
             cost_data,
             verify_num=verify_num,
@@ -529,6 +546,7 @@ class EagleHarness(Eagle4):
             chain_width_table=harness.chain_width_table,
             device=self.device,
             file_group=file_group,
+            verify_cap=caps.cap,
         )
 
     def _make_live_costs(self) -> LiveCostRounds | None:
@@ -554,7 +572,10 @@ class EagleHarness(Eagle4):
     def _make_auto_cap(self) -> AutoCapRounds | None:
         """Automatic verify caps, when on and some verify graph is narrower
         than the window."""
-        epoch_rounds = envs.TOKENSPEED_EAGLE_HARNESS_AUTO_CAP.get()
+        if self._verify_caps_key is None:
+            return None
+        caps = resolve_verify_caps(*self._verify_caps_key)
+        epoch_rounds = caps.auto_epoch_rounds
         if (
             epoch_rounds <= 0
             or not isinstance(self.policy, DevicePolicy)
@@ -567,6 +588,11 @@ class EagleHarness(Eagle4):
             lambda bs: verify_graph_widths(bs, window, full_only=False),
             window=window,
             epoch_rounds=epoch_rounds,
+            prior=(
+                parse_verify_cap(caps.auto_prior, self.policy.max_bs, window)
+                if caps.auto_prior
+                else None
+            ),
             recorder=self.draft_model_runner.mapping.rank == 0,
             file_group=self._file_group,
             max_bs=self.input_buffers.max_bs,

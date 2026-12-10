@@ -344,10 +344,13 @@ class Envs:
     TOKENSPEED_EAGLE_HARNESS_ROUND_STATS = EnvInt(0)
     # EAGLE-Harness tree rounds' verify width cap by live batch size, "BS:WIDTH,..."
     # (the entry with the largest BS <= the batch applies; "": EAGLE-4's width).
+    # Unset: the measured caps of the target (eagle_harness/verify_caps.py), else
+    # automatic caps from 16:8.
     TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP = EnvStr("")
     # EAGLE-Harness live verify costs: rounds between table refreshes (0: offline costs).
     TOKENSPEED_EAGLE_HARNESS_LIVE_COSTS = EnvInt(0)
     # EAGLE-Harness automatic verify caps: rounds per throughput epoch (0: off).
+    # Unset: 32 for a target without measured caps (see VERIFY_CAP), from 16:8 unless VERIFY_CAP is set.
     TOKENSPEED_EAGLE_HARNESS_AUTO_CAP = EnvInt(0)
     # EAGLE-Harness acceptance curves per verify width, logged with the round stats (0: off).
     TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS = EnvInt(0)
