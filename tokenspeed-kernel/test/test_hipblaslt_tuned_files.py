@@ -420,6 +420,18 @@ def test_online_tuning_keeps_picks_in_process_without_write(tmp_path):
     assert not os.path.exists(cache)
 
 
+@pytest.mark.parametrize("committed", [False, True])
+def test_online_tuning_without_picks_writes_no_cache(tmp_path, committed):
+    # No GEMM ran (an all-quantized model): TunableOp may not have stamped
+    # its BLAS libraries yet, so an unstamped file would be ignored each start.
+    cache = str(tmp_path / "env.hipblaslt.csv")
+    fake = _FakeTunable(enabled=committed, results=0)
+    fake.results = [_COMMITTED] if committed else []
+    fake.get_validators = lambda: []
+    _online_tuning(fake, cache)
+    assert not os.path.exists(cache)
+
+
 def test_online_tuning_writes_no_cache_on_error(tmp_path):
     cache = str(tmp_path / "env.hipblaslt.csv")
     with pytest.raises(RuntimeError):

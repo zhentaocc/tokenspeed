@@ -405,12 +405,17 @@ def _read_online_cache(path: str, loaded: set[tuple[str, str]]) -> None:
 
 def _write_online_cache(path: str, loaded: set[tuple[str, str]]) -> None:
     tunable = torch.cuda.tunable
-    lines = [f"Validator,{key},{value}\n" for key, value in tunable.get_validators()]
-    lines += [
+    rows = [
         f"{op},{params},{solution},{ms}\n"
         for op, params, solution, ms in tunable.get_results()
         if (op, params) not in loaded
     ]
+    if not rows:
+        # Nothing tuned or read: the BLAS stamps may not be registered yet
+        # (no GEMM ran), and an unstamped file would be ignored every start.
+        return
+    lines = [f"Validator,{key},{value}\n" for key, value in tunable.get_validators()]
+    lines += rows
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
     # Replaced atomically: other processes may be reading it.
@@ -494,6 +499,7 @@ def hipblaslt_online_tuning_cache(path: str, *, write: bool) -> Iterator[None]:
         path: The results file, such as ``hipblaslt_online_cache_path()``.
         write: On a normal exit, write ``path`` with every solution not loaded
             before the block: those read from it and the newly tuned ones.
+            Nothing is written when there are none.
             One process of a group sharing the file writes it.
 
     Yields:
