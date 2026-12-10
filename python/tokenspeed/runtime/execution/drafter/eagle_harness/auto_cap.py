@@ -86,7 +86,9 @@ class CapBandit:
     neighbour, alternately narrower and wider, for one epoch. Each probe
     that leaves the incumbent in place doubles the interval up to
     ``max_hold``; a new incumbent resets it. A neighbour scored over
-    ``prune`` (a fraction) below the incumbent is not probed.
+    ``prune`` (a fraction) below the incumbent is not probed. A ``prior``
+    arm narrower than the widest starts as the incumbent, explored only by
+    the probes (the first one wider).
     """
 
     def __init__(
@@ -100,6 +102,7 @@ class CapBandit:
         outlier: float = 2.0,
         max_hold: int = 48,
         prune: float = 0.08,
+        prior: int | None = None,
     ) -> None:
         if not arms:
             raise ValueError("a verify cap bandit needs at least one arm")
@@ -127,6 +130,13 @@ class CapBandit:
         self._held = 0
         self._hold = hold_epochs
         self._probe_down = True
+        # A prior narrower than the widest arm starts as the incumbent: no
+        # warm-up or trial epochs; the first probe is wider (it books the
+        # shares that score the prior).
+        self.seeded = prior is not None and prior in self.arms and prior != self.arms[0]
+        if self.seeded:
+            self.current = self.incumbent = prior
+            self._probe_down = False
 
     def record(self, arm: int, score: float) -> None:
         """Book an epoch of ``arm`` that reached ``score`` (tokens per second)."""
@@ -177,25 +187,29 @@ class CapBandit:
 
     def choose(self) -> int:
         """The next epoch's arm (also :attr:`current`)."""
-        if self.epochs[self.arms[0]] < self.min_epochs:
-            self.current = self.arms[0]
-            return self.current
-        unscored = [a for a in self.arms if a not in self.scores and a != self.current]
-        if unscored:
-            self.current = unscored[0]
-            return self.current
-        if not self.scores:
-            return self.current
-        best = max(self.scores, key=lambda a: (self.scores[a], a))
+        if not self.seeded:
+            if self.epochs[self.arms[0]] < self.min_epochs:
+                self.current = self.arms[0]
+                return self.current
+            unscored = [
+                a for a in self.arms if a not in self.scores and a != self.current
+            ]
+            if unscored:
+                self.current = unscored[0]
+                return self.current
+            if not self.scores:
+                return self.current
         incumbent = self.incumbent
-        if incumbent is None or (
-            best != incumbent
-            and self.scores[best] > self.scores[incumbent] * (1 + self.margin)
-        ):
-            if best != incumbent:
-                self._held = 0
-                self._hold = self.hold_epochs
-            incumbent = self.incumbent = best
+        if self.scores and (incumbent is None or incumbent in self.scores):
+            best = max(self.scores, key=lambda a: (self.scores[a], a))
+            if incumbent is None or (
+                best != incumbent
+                and self.scores[best] > self.scores[incumbent] * (1 + self.margin)
+            ):
+                if best != incumbent:
+                    self._held = 0
+                    self._hold = self.hold_epochs
+                incumbent = self.incumbent = best
         self._held += 1
         if self._held > self._hold and len(self.arms) > 1:
             self._held = 0
@@ -280,6 +294,9 @@ class AutoCapRounds:
         file_group: The TP ranks' CPU group (None: this rank alone).
         max_bs: The largest batch ``draft`` copies accept lengths of.
         device: The accept lengths' device.
+        prior: Caps per live batch size (index 0..max_bs) the bandits start
+            from: each cost data batch size's widest arm not above its own
+            entry is its first incumbent, applied at once (None: no cap).
         stale_epochs: Decisions without a booked epoch before a cost data
             batch size retreats to its safe arm.
         bandit_kwargs: Passed to each :class:`CapBandit`.
@@ -299,6 +316,7 @@ class AutoCapRounds:
         warmup_rounds: int = 2,
         stale_epochs: int = 2,
         clock=time.perf_counter,
+        prior: list[int] | None = None,
         **bandit_kwargs,
     ) -> None:
         if epoch_rounds <= warmup_rounds:
@@ -335,6 +353,14 @@ class AutoCapRounds:
         self._epoch_clean = 0
         self._epoch_buckets: set[int] = set()
         self._prev: tuple[float, int, bool] | None = None
+        self.prior = prior
+        if prior is not None:
+            caps = list(policy.base_verify_cap)
+            for bs in range(1, len(caps)):
+                arm = self._prior_arm(bs)
+                if arm is not None:
+                    caps[bs] = min(caps[bs], arm)
+            policy.set_verify_cap(caps, source="auto_cap")
 
     def next_round(self, bs: int, *, extends: bool) -> None:
         """Before each round of ``bs`` live requests (on the forward's
@@ -364,11 +390,23 @@ class AutoCapRounds:
         bandit = self.bandits.get(bucket)
         if bandit is None:
             self.bandits[bucket] = bandit = CapBandit(
-                self._arms(bs), **self.bandit_kwargs
+                self._arms(bs), prior=self._prior_arm(bs), **self.bandit_kwargs
             )
-            # Its first epoch is the widest arm, already applied (no cap).
+            # Its first epoch is its prior arm, else the widest, already applied.
         cap = min(self.policy.verify_cap[bs], max(bandit.arms))
         return cap == bandit.current
+
+    def _prior_arm(self, bs: int) -> int | None:
+        """The widest arm of ``bs`` not above its cost data batch size's
+        prior cap (None: no prior, or that is the widest)."""
+        if self.prior is None:
+            return None
+        bucket = self.policy.cost_batch_size[bs]
+        cap = self.prior[min(bucket, len(self.prior) - 1)]
+        arms = self._arms(bs)
+        fitting = [a for a in arms if a <= cap]
+        arm = max(fitting) if fitting else min(arms)
+        return None if arm == max(arms) else arm
 
     def _arms(self, bs: int) -> list[int]:
         limit = self.policy.base_verify_cap[bs]
