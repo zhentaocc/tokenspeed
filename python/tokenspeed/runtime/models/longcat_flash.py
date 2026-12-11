@@ -972,6 +972,9 @@ class LongcatFlashForCausalLM(_BaseCausalLM):
             prefix=prefix,
         )
 
+    def get_input_embeddings(self) -> nn.Module:
+        return self.model.embed_tokens
+
     def post_init(self) -> None:
         # Pipeline stages hold PPMissingLayer slots for the other stages'
         # layers; only resident layers carry routed experts.

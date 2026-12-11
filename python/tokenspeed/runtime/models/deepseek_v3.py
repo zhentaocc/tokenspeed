@@ -2102,6 +2102,9 @@ class DeepseekV3ForCausalLM(BaseCausalLM):
     # Whether the checkpoint carries routed experts for this model's MoE layers.
     has_routed_experts = True
 
+    def get_input_embeddings(self) -> nn.Module:
+        return self.model.embed_tokens
+
     def post_init(self) -> None:
         self._routed_experts_weights_of_layer = LazyValue(
             lambda: {
