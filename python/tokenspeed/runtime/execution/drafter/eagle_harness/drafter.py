@@ -291,6 +291,8 @@ class EagleHarness(Eagle4):
         self._kv_only_from = 0
         # The graph the forward replays drafted K/V only: its round is W=0.
         self._kv_only_round = False
+        # The last decode forward's batch, which a prefill's requests join.
+        self._decode_bs = 0
 
     @override
     def bind_tree(self, tree_spec: TreeSpec) -> None:
@@ -912,7 +914,13 @@ class EagleHarness(Eagle4):
             if self._auto_cap is not None:
                 self._auto_cap.next_round(bs, extends=num_extends > 0)
             # A K/V-only draft step left no children: W=0 whatever the batch.
-            skip = kv_only or self._skip_round(bs)
+            # A prefill-only forward's requests join the running decode batch,
+            # whose next verify reads this round's width: decide W=0 by both
+            # (else a small prefill makes the whole batch verify full trees).
+            if num_extends == 0:
+                self._decode_bs = bs
+            joined = bs + self._decode_bs if num_extends >= bs else bs
+            skip = kv_only or self._skip_round(joined)
             if self._accept_stats is not None:
                 self._accept_stats.accepted(
                     bs, num_extends, self.policy.ranked, self.policy.flat
