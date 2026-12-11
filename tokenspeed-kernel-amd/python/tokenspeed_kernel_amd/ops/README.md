@@ -407,6 +407,10 @@ of `attention.mla_absorb_prologue`, past 8192 token-heads) and
 - Multiple input rows require an `(N, K)` bucket in `_ROWS_CONFIGS`. Each row
   is bitwise the single-row GEMV of that row; `M` is a runtime argument and
   each power-of-two bucket uses one binary.
+- `set_gluon_rowcta_bf16_gemv_gfx950_routing` enters a shape into both tables
+  at runtime (for `gemm.mm`'s opt-in online tuning of shapes missing from
+  every table); `gluon_rowcta_bf16_gemv_rows_tile_fits_gfx950` tells whether
+  a few-row tile covers a weight.
 - `gluon_gated_rowcta_bf16_gemv_gfx950` fuses per-head weightless RMSNorm and
   sigmoid gating into a single-row projection. It matches the separate
   Triton gated norm and GEMV bitwise. `gemm.mv_weightless_rmsnorm_gated_sigmoid`
@@ -514,7 +518,8 @@ decode batches, `1 <= M <= 16`, with one program per CU.
   (Qwen4-35B-A3B TP1: the MTP draft layer's shared expert, gate|up 1024 x
   2048 and down 2048 x 512, at 1-16 rows, 0.64-0.85x of hipBLASLt; the down's
   1-4 rows tie it at the 3.7 us launch floor). Direct calls take any
-  supported shape.
+  supported shape. `set_gluon_gemv_a16w16_gfx950_buckets` enters a shape at
+  runtime.
 - Two rows of a shape with a measured row-CTA tile (`_ROWS_CONFIGS`) keep
   that tile.
 - One binary per (shape, M bucket): M = 1, and M = 2-16 (M = 2-4 and 5-16
