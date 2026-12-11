@@ -866,6 +866,9 @@ class NemotronHForCausalLM(BaseCausalLM):
     model_cls = NemotronHModel
     supports_aux_capture = True
 
+    def get_input_embeddings(self) -> nn.Module:
+        return self.model.embed_tokens
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         params = dict(self.named_parameters())
         expert_loader = expert_checkpoint_loader(params, self.config, self.mapping)

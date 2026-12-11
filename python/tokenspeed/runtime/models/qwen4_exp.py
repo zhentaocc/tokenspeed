@@ -1002,6 +1002,9 @@ class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, BaseCausalLM):
         super().__init__(text_config, mapping, quant_config, prefix)
         self._checkpoint_dir: str | None = None
 
+    def get_input_embeddings(self) -> nn.Module:
+        return self.model.embed_tokens
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         return load_qwen4_exp_weights(
             self,
