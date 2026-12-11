@@ -304,7 +304,10 @@ def build_w_table(
         curves = [w for w, e in accept[bs].items() if e.get("al")]
         if not measured or not curves:
             continue
-        al = accept[bs][max(curves)]["al"]
+        # The widest well-measured curve; wider widths from the wider curves.
+        al = {}
+        for w in sorted(curves, key=lambda w: (w in measured, w)):
+            al.update(accept[bs][w]["al"])
         ref = max(measured)
         widths = verify_graph_widths(bs, verify_num, full_only=False)
         step = cost.cache_length_step
