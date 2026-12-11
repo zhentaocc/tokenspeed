@@ -287,6 +287,10 @@ class EagleHarness(Eagle4):
         self._skip = SkipRounds()
         # The next forward's inputs are a W=0 round's root-only trees.
         self._skip_inputs = False
+        # One-row verify graphs from this padded batch draft K/V only (0: none).
+        self._kv_only_from = 0
+        # The graph the forward replays drafted K/V only: its round is W=0.
+        self._kv_only_round = False
 
     @override
     def bind_tree(self, tree_spec: TreeSpec) -> None:
@@ -310,6 +314,7 @@ class EagleHarness(Eagle4):
         self._skip_asked = SkipRounds()
         self.policy = self._make_policy(config.num_nodes, topk, depth)
         self._skip = self._make_skip_rounds()
+        self._kv_only_from = self._make_kv_only_from()
         self._live = self._make_live_costs()
         self._auto_cap = self._make_auto_cap()
         if (
@@ -560,6 +565,28 @@ class EagleHarness(Eagle4):
         )
         return asked
 
+    def _make_kv_only_from(self) -> int:
+        """The padded batch from which one-row verify graphs draft K/V only
+        (TOKENSPEED_EAGLE_HARNESS_W0_KV_ONLY): W=0 from a fixed batch size,
+        so a round from it is W=0 and reads no draft output; greedy trees."""
+        skip = self._skip
+        if (
+            not envs.TOKENSPEED_EAGLE_HARNESS_W0_KV_ONLY.get()
+            or not skip.enabled
+            or skip.auto
+            or skip.from_bs <= 0
+            or self.measurement is not None
+            or self.harness.sampled_trees
+        ):
+            return 0
+        logger.info(
+            "EAGLE-Harness W=0 rounds from %d requests draft K/V only", skip.from_bs
+        )
+        return skip.from_bs
+
+    def _drafts_kv_only(self, query_width: int, graph_bs: int) -> bool:
+        return 0 < self._kv_only_from <= graph_bs and query_width == 1
+
     @property
     def root_verify_decodes(self) -> bool:
         """Whether W=0 rounds' one-row verifies decode the linear-attention
@@ -705,6 +732,16 @@ class EagleHarness(Eagle4):
             if self._accept_stats is not None:
                 self._accept_stats.path[:bs].copy_(path)
         narrowing = AcceptedPrefixPublisher(self.attn_backend, frontier)
+        query = self._graph_query_tokens
+        if query is not None and self._drafts_kv_only(query // bs, bs):
+            # A one-row verify graph from the K/V-only batch: its round is W=0
+            # (finish_round), whose tree is the root alone.
+            self._run_first_step(bs, draft_input, narrowing, kv_only=True)
+            pool["tokens"][:bs, 0] = next_tokens[:, 0]
+            state["rows"][:bs].copy_(
+                self.input_buffers.state_write_req_pool_indices_buf[:bs]
+            )
+            return next_tokens
         logits_output, _ = self._run_first_step(bs, draft_input, narrowing)
 
         # Depth 1: the root's K best children (head softmax, best first).
@@ -807,11 +844,14 @@ class EagleHarness(Eagle4):
         """
         bs = ctx.bs
         launched, self._launched_rows = self._launched_rows, None
+        kv_only, self._kv_only_round = self._kv_only_round, False
         if bs == 0 or self.input_buffers.all_extends_mid_chunk:
             return
         skip = False
         if launched is None:
-            skip = self._open_round(bs, graph_bs, num_extends=ctx.num_extends)
+            skip = self._open_round(
+                bs, graph_bs, num_extends=ctx.num_extends, kv_only=kv_only
+            )
         elif launched != graph_bs:
             raise RuntimeError(
                 f"EAGLE-Harness decode graph at {launched} rows launched a round "
@@ -842,7 +882,14 @@ class EagleHarness(Eagle4):
                 self._launch_depth(pending, 1)
                 self._advance(pending, pause_before_wait=True)
 
-    def _open_round(self, bs: int, graph_bs: int | None, *, num_extends: int) -> bool:
+    def _open_round(
+        self,
+        bs: int,
+        graph_bs: int | None,
+        *,
+        num_extends: int,
+        kv_only: bool = False,
+    ) -> bool:
         """Before a round's depth 1, on the forward's stream: refuse it when it
         could reach a depth its padded batch did not capture, count it (exec
         mode 2: book its measurement), and write its live requests and sampled
@@ -864,7 +911,8 @@ class EagleHarness(Eagle4):
                 self._live.next_round()
             if self._auto_cap is not None:
                 self._auto_cap.next_round(bs, extends=num_extends > 0)
-            skip = self._skip_round(bs)
+            # A K/V-only draft step left no children: W=0 whatever the batch.
+            skip = kv_only or self._skip_round(bs)
             if self._accept_stats is not None:
                 self._accept_stats.accepted(
                     bs, num_extends, self.policy.ranked, self.policy.flat
@@ -1035,6 +1083,7 @@ class EagleHarness(Eagle4):
         round did not draft for (another request's prefill ran it) verifies
         its older tree at the full window (one request only)."""
         capacities = self.decode_graph_query_capacities(padded_bs)
+        self._kv_only_round = False
         if len(capacities) == 1:
             return capacities[0]
         # One request (#4328's narrow path): a request the last round did not
@@ -1048,6 +1097,7 @@ class EagleHarness(Eagle4):
             verify_num = 1 if self._skip_inputs else self._wait_verify_num()
             rows = next(c for c in capacities if c >= padded_bs * verify_num)
         width = rows // padded_bs
+        self._kv_only_round = self._drafts_kv_only(width, padded_bs)
         if self._round_stats is not None:
             self._round_stats.record_verify(verify_num, width)
         self._verify_query_width = width
