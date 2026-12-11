@@ -365,6 +365,10 @@ class Envs:
     # state in place with the plain decode kernels (no verify scratch, no
     # replay commit); 0: the tree verify path, as wider rounds.
     TOKENSPEED_EAGLE_HARNESS_W0_PLAIN = EnvBool(True)
+    # EAGLE-Harness W=0 rounds from a fixed batch size: the one-row verify
+    # graphs from that size run only the draft step's K/V write (no draft
+    # attention, MLP or head), and the round after one is W=0 too.
+    TOKENSPEED_EAGLE_HARNESS_W0_KV_ONLY = EnvBool(False)
     # EAGLE-Harness acceptance curves per verify width, logged with the round stats (0: off).
     TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS = EnvInt(0)
     TOKENSPEED_PROFILER_DIR = EnvStr("/tmp")
