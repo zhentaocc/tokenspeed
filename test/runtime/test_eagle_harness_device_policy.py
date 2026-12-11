@@ -61,6 +61,10 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (
     DevicePolicy,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
+    WTable,
+    parse_w_table,
+)
 from tokenspeed.runtime.utils.env import envs
 
 register_cuda_ci(
@@ -174,6 +178,8 @@ def _policy(
     exec_mode: int = 0,
     config: str = "/nonexistent",
     table: ChainWidthTable = (),
+    verify_cap: str | None = None,
+    w_table: WTable | None = None,
 ) -> DevicePolicy:
     return DevicePolicy(
         cost_data,
@@ -187,6 +193,8 @@ def _policy(
         file_group=None,
         chain_width_table=table,
         device=_DEVICE,
+        verify_cap=verify_cap,
+        w_table=w_table,
     )
 
 
@@ -586,22 +594,30 @@ def test_triton_policy_kernels_do_not_recompile_across_rounds(tmp_path) -> None:
     not current_platform().is_amd,
     reason="the verify cap bounds the verify floor in the Triton policy build (AMD)",
 )
-def test_verify_cap_bounds_the_verify_floor(tmp_path) -> None:
-    """A batch size's verify cap bounds its rounds' verify floor, so a
-    capped round sizes its work deltas for the width it verifies; an
-    uncapped batch size keeps its floor. The CUDA build keeps its floor
-    (its verify widths stay the full window)."""
+@pytest.mark.parametrize("source", ["env", "table"])
+def test_verify_cap_bounds_the_verify_floor(tmp_path, source: str) -> None:
+    """A batch size's verify cap (VERIFY_CAP, or a width table's, whose
+    widest entry per batch size folds into the cap) bounds its rounds'
+    verify floor, so a capped round sizes its work deltas for the width it
+    verifies; an uncapped batch size keeps its floor. The CUDA build keeps
+    its floor (its verify widths stay the full window)."""
     s = _HIGH
     _write_cost_dir(
         str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
     )
+    table = parse_w_table('{"step": 1024, "caps": {"2": [4]}}')
     with envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.override("2:4"):
         policy = _policy(
             load_cost_data(str(tmp_path / "cost")),
             topk=s.topk,
             depth=s.depth,
             verify=s.verify,
+            verify_cap=None if source == "env" else "",
+            w_table=None if source == "env" else table,
         )
+    assert policy.base_verify_cap[:5] == [s.verify, s.verify, 4, 4, 4]
+    # A table constant per batch size needs no per-interval entries.
+    assert policy.w_table_intervals == 0
     device = _DeviceDrafter(policy, 8)
     rounds = iter(_rounds(8, 8, s.topk, s.depth, s.verify, s.max_count))
 
@@ -621,6 +637,58 @@ def test_verify_cap_bounds_the_verify_floor(tmp_path) -> None:
         assert outcome.past_verify_num == 4 and outcome.verify_num <= 4
         assert max(outcome.work_sizes) <= 4
     assert step(1).past_verify_num == s.verify
+
+
+@pytest.mark.skipif(
+    not current_platform().is_amd,
+    reason="the publish kernel caps verify_num in the Triton policy build (AMD)",
+)
+def test_w_table_caps_per_context_interval(tmp_path) -> None:
+    """A table that varies with context keeps each batch size's widest entry
+    as its cap and the per-interval entries for the publish kernel; the
+    kernel caps a round's verify_num at its (batch size, interval) entry and
+    books the capped width into the batch's history."""
+    s = _HIGH
+    # Cost intervals of 512 tokens (3): middles 512, 1280, 1792.
+    _write_cost_dir(
+        str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
+    )
+    table = parse_w_table('{"step": 1024, "caps": {"2": [4, 8], "4": [8]}}')
+    policy = _policy(
+        load_cost_data(str(tmp_path / "cost")),
+        topk=s.topk,
+        depth=s.depth,
+        verify=s.verify,
+        verify_cap="",
+        w_table=table,
+    )
+    assert policy.base_verify_cap[:5] == [s.verify, s.verify, 8, 8, 8]
+    assert policy.w_table_intervals == 3
+    entries = policy._w_table.tolist()
+    assert entries[1] == [s.verify] * 3
+    assert entries[2] == entries[3] == [4, 8, 8]
+    assert entries[4] == [8] * 3
+
+    dp = device_policy
+    state, rounds = policy._state, policy._device_rounds
+
+    def publish(bs: int, interval: int, verify_num: int) -> int:
+        state[dp._BATCH_SIZE] = bs
+        state[dp._INTERVAL] = interval
+        state[dp._VERIFY_NUM] = verify_num
+        rounds.fill_(7)
+        policy._publish_verify_num()
+        torch.cuda.synchronize()
+        value = int(policy.verify_host.item())
+        assert value >> dp._VERIFY_TAG_SHIFT == 7
+        return value & 0xFF
+
+    assert publish(2, 0, 12) == 4
+    assert int(policy._hist[1, -1]) == 4
+    assert publish(2, 1, 12) == 8
+    assert publish(2, 9, 12) == 8  # past the cost data: its last interval
+    assert publish(1, 0, 12) == 12  # an uncapped batch size
+    assert publish(4, 0, 6) == 6  # never wider than the round's own
 
 
 @pytest.mark.parametrize("sampled", [False, True])

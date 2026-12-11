@@ -97,6 +97,10 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     IntervalCost,
     max_batch_size,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
+    WTable,
+    w_table_caps,
+)
 from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.triton import tl, triton
 
@@ -234,6 +238,8 @@ def _publish_verify_num_kernel(
     device_rounds_ptr,
     verify_host_ptr,
     cap_ptr,
+    w_table_ptr,
+    w_table_intervals,
     hist_ptr,
     hist_len,
     BATCH_SIZE: tl.constexpr,
@@ -242,22 +248,29 @@ def _publish_verify_num_kernel(
     VERIFY_INTERVAL_SHIFT: tl.constexpr,
     VERIFY_TAG_SHIFT: tl.constexpr,
 ):
-    """Caps the round's ``verify_num`` at its batch size's ``cap`` (the
-    batch's verify history books the capped width, which sizes its next
-    draft budgets), then stores it and the round's context interval tagged
-    with its ``begin_round`` count into the pinned host word the host
-    polls."""
+    """Caps the round's ``verify_num`` at its batch size's ``cap`` and, with
+    a verify width table (``w_table_intervals`` > 0 columns per batch size),
+    at its (batch size, context interval) entry (the batch's verify history
+    books the capped width, which sizes its next draft budgets), then stores
+    it and the round's context interval tagged with its ``begin_round``
+    count into the pinned host word the host polls."""
     bs = tl.load(state_ptr + BATCH_SIZE)
     verify_num = tl.load(state_ptr + VERIFY_NUM)
+    interval = tl.minimum(tl.maximum(tl.load(state_ptr + INTERVAL), 0), 255)
     if bs > 0:
         cap = tl.load(cap_ptr + bs)
+        if w_table_intervals > 0:
+            column = tl.minimum(interval, w_table_intervals - 1)
+            cap = tl.minimum(
+                cap,
+                tl.load(w_table_ptr + bs.to(tl.int64) * w_table_intervals + column),
+            )
         if verify_num > cap:
             verify_num = cap
             tl.store(state_ptr + VERIFY_NUM, verify_num)
             last = hist_ptr + (bs - 1).to(tl.int64) * hist_len + hist_len - 1
             tl.store(last, verify_num, mask=hist_len > 0)
     rounds = tl.load(device_rounds_ptr)
-    interval = tl.minimum(tl.maximum(tl.load(state_ptr + INTERVAL), 0), 255)
     # Write-through: the store reaches host memory, not only the device's caches.
     tl.store(
         verify_host_ptr,
@@ -757,6 +770,7 @@ class DevicePolicy:
         chain_width_table: ChainWidthTable,
         device: torch.device,
         verify_cap: str | None = None,
+        w_table: WTable | None = None,
     ) -> None:
         self.chain = compute_intensity == "chain_intensity"
         self.node_top_k = node_top_k
@@ -776,20 +790,39 @@ class DevicePolicy:
         self._rounds = 0
         max_bs = max_batch_size(compute_intensity)
         self.max_bs = max_bs
-        # Each live batch size's verify width cap (``verify_cap``, else
-        # TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP); the tables hold a tree's.
-        if verify_cap is None:
-            verify_cap = envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.get()
-        self.base_verify_cap = parse_verify_cap(verify_cap, max_bs, verify_num)
-        self.verify_cap = list(self.base_verify_cap)
-        # Each source's caps (set_verify_cap; live costs' seeding, auto caps).
-        self._cap_sources: dict[str, list[int]] = {}
-        self._tables = _build_tables(self, cost_data, max_bs)
         # Each live batch size's cost data batch size (the tables' nearest).
         self.cost_batch_size = [0] + [
             min(cost_data, key=lambda m: (abs(m - bs), -m))
             for bs in range(1, max_bs + 1)
         ]
+        # Each live batch size's verify width cap (``verify_cap``, else
+        # TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP); the tables hold a tree's.
+        if verify_cap is None:
+            verify_cap = envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.get()
+        base_cap = parse_verify_cap(verify_cap, max_bs, verify_num)
+        # A verify width table's caps per (live batch size, cost interval):
+        # each batch size's widest joins its base cap (which bounds its
+        # verify floor and history); the publish kernel reads the round's
+        # entry when some batch size's caps vary with the context.
+        w_caps = None
+        if w_table is not None:
+            batches = [cost_data[m] for m in self.cost_batch_size[1:]]
+            w_caps = w_table_caps(
+                w_table,
+                max_bs,
+                verify_num,
+                [c.cache_length_step for c in batches],
+                [len(c.intervals) for c in batches],
+            )
+            base_cap = [min(c, max(row)) for c, row in zip(base_cap, w_caps)]
+            if all(min(row) == max(row) for row in w_caps):
+                w_caps = None
+        self.w_table_intervals = len(w_caps[0]) if w_caps else 0
+        self.base_verify_cap = base_cap
+        self.verify_cap = list(self.base_verify_cap)
+        # Each source's caps (set_verify_cap; live costs' seeding, auto caps).
+        self._cap_sources: dict[str, list[int]] = {}
+        self._tables = _build_tables(self, cost_data, max_bs)
         # The context interval of the round verify_ready last returned.
         self.verify_interval = 0
         # Loaded here: the first launch may be inside a graph capture.
@@ -811,6 +844,9 @@ class DevicePolicy:
         self._hist = hist.to(device=device, dtype=torch.int32)
         self._verify_cap = torch.tensor(
             self.base_verify_cap, dtype=torch.int32, device=device
+        )
+        self._w_table = torch.tensor(
+            w_caps or [[verify_num]], dtype=torch.int32, device=device
         )
         self._clamp_history()
         self._recent = recent.to(device=device, dtype=torch.int32)
@@ -1079,6 +1115,8 @@ class DevicePolicy:
             self._device_rounds,
             self.verify_host,
             self._verify_cap,
+            self._w_table,
+            self.w_table_intervals,
             self._hist,
             self._hist.shape[1],
             BATCH_SIZE=_BATCH_SIZE,
