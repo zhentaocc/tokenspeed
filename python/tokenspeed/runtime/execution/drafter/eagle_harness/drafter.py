@@ -598,6 +598,13 @@ class EagleHarness(Eagle4):
         )
         return asked
 
+    @property
+    def root_verify_decodes(self) -> bool:
+        """Whether W=0 rounds' one-row verifies decode the linear-attention
+        state in place (TOKENSPEED_EAGLE_HARNESS_W0_PLAIN): the root is always
+        accepted, so the plain decode step writes what its commit would."""
+        return self._skip.enabled and envs.TOKENSPEED_EAGLE_HARNESS_W0_PLAIN.get()
+
     def _make_live_costs(self) -> LiveCostRounds | None:
         """Live verify costs, when on and some verify graph is narrower than
         the window (the host then picks each round's graph, whose replay it

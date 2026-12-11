@@ -361,6 +361,10 @@ class Envs:
     # runs them), "BS" (every round of BS or more requests), ""/"0": off.
     # Host-launched rounds only (not with device-side graph launch).
     TOKENSPEED_EAGLE_HARNESS_W0 = EnvStr("")
+    # EAGLE-Harness W=0 rounds' one-row verify updates the linear-attention
+    # state in place with the plain decode kernels (no verify scratch, no
+    # replay commit); 0: the tree verify path, as wider rounds.
+    TOKENSPEED_EAGLE_HARNESS_W0_PLAIN = EnvBool(True)
     # EAGLE-Harness acceptance curves per verify width, logged with the round stats (0: off).
     TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS = EnvInt(0)
     TOKENSPEED_PROFILER_DIR = EnvStr("/tmp")
