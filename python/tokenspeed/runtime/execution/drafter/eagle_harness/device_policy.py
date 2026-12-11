@@ -234,6 +234,8 @@ def _publish_verify_num_kernel(
     device_rounds_ptr,
     verify_host_ptr,
     cap_ptr,
+    w_table_ptr,
+    w_table_intervals,
     hist_ptr,
     hist_len,
     BATCH_SIZE: tl.constexpr,
@@ -242,22 +244,29 @@ def _publish_verify_num_kernel(
     VERIFY_INTERVAL_SHIFT: tl.constexpr,
     VERIFY_TAG_SHIFT: tl.constexpr,
 ):
-    """Caps the round's ``verify_num`` at its batch size's ``cap`` (the
-    batch's verify history books the capped width, which sizes its next
-    draft budgets), then stores it and the round's context interval tagged
-    with its ``begin_round`` count into the pinned host word the host
-    polls."""
+    """Caps the round's ``verify_num`` at its batch size's ``cap`` and, with
+    a verify width table (``w_table_intervals`` > 0), at its (batch size,
+    context interval) entry (the batch's verify history books the capped
+    width, which sizes its next draft budgets), then stores it and the
+    round's context interval tagged with its ``begin_round`` count into the
+    pinned host word the host polls."""
     bs = tl.load(state_ptr + BATCH_SIZE)
     verify_num = tl.load(state_ptr + VERIFY_NUM)
+    interval = tl.minimum(tl.maximum(tl.load(state_ptr + INTERVAL), 0), 255)
     if bs > 0:
         cap = tl.load(cap_ptr + bs)
+        if w_table_intervals > 0:
+            column = tl.minimum(interval, w_table_intervals - 1)
+            table_cap = tl.load(
+                w_table_ptr + bs.to(tl.int64) * w_table_intervals + column
+            )
+            cap = tl.minimum(cap, table_cap)
         if verify_num > cap:
             verify_num = cap
             tl.store(state_ptr + VERIFY_NUM, verify_num)
             last = hist_ptr + (bs - 1).to(tl.int64) * hist_len + hist_len - 1
             tl.store(last, verify_num, mask=hist_len > 0)
     rounds = tl.load(device_rounds_ptr)
-    interval = tl.minimum(tl.maximum(tl.load(state_ptr + INTERVAL), 0), 255)
     # Write-through: the store reaches host memory, not only the device's caches.
     tl.store(
         verify_host_ptr,
@@ -574,7 +583,7 @@ def _tree_tables(
 def _tree_cap_entry(policy: DevicePolicy, bs: int) -> int:
     """A tree's batch table entry of ``bs``: its verify cap, which bounds
     the round's verify floor (0: uncapped)."""
-    cap = policy.verify_cap[bs]
+    cap = min(policy.verify_cap[bs], policy.w_table_max[bs])
     return cap if cap < policy.verify_num_limit else 0
 
 
@@ -757,6 +766,8 @@ class DevicePolicy:
         chain_width_table: ChainWidthTable,
         device: torch.device,
         verify_cap: str | None = None,
+        budget_caps: list[int] | None = None,
+        w_table: list[list[int]] | None = None,
     ) -> None:
         self.chain = compute_intensity == "chain_intensity"
         self.node_top_k = node_top_k
@@ -781,6 +792,24 @@ class DevicePolicy:
         if verify_cap is None:
             verify_cap = envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.get()
         self.base_verify_cap = parse_verify_cap(verify_cap, max_bs, verify_num)
+        if budget_caps is not None:
+            # A verify token budget's caps (offline_w.token_budget_caps).
+            self.base_verify_cap = [
+                min(c, b) for c, b in zip(self.base_verify_cap, budget_caps)
+            ]
+        # A verify width table's caps per (live batch size, context interval)
+        # (offline_w.w_table_caps; none: one uncapped column, unread), and
+        # each batch size's widest, which bounds its verify floor.
+        if w_table is None:
+            w_table = [[verify_num] for _ in range(max_bs + 1)]
+            self.w_table_intervals = 0
+        else:
+            if len(w_table) != max_bs + 1:
+                raise ValueError(
+                    f"verify width table of {len(w_table)} sizes for {max_bs + 1}"
+                )
+            self.w_table_intervals = len(w_table[0])
+        self.w_table_max = [max(row) for row in w_table]
         self.verify_cap = list(self.base_verify_cap)
         # Each source's caps (set_verify_cap; live costs' seeding, auto caps).
         self._cap_sources: dict[str, list[int]] = {}
@@ -812,6 +841,7 @@ class DevicePolicy:
         self._verify_cap = torch.tensor(
             self.base_verify_cap, dtype=torch.int32, device=device
         )
+        self._w_table = torch.tensor(w_table, dtype=torch.int32, device=device)
         self._clamp_history()
         self._recent = recent.to(device=device, dtype=torch.int32)
         # The ranked scores the next round sizes its verify on (none before the first).
@@ -1079,6 +1109,8 @@ class DevicePolicy:
             self._device_rounds,
             self.verify_host,
             self._verify_cap,
+            self._w_table,
+            self.w_table_intervals,
             self._hist,
             self._hist.shape[1],
             BATCH_SIZE=_BATCH_SIZE,

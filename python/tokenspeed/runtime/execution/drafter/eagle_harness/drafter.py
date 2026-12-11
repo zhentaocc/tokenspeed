@@ -82,7 +82,10 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     check_cost_tp_size,
     first_rank_value,
 )
-from tokenspeed.runtime.execution.drafter.eagle_harness.cost import load_cost_data
+from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
+    load_cost_data,
+    max_batch_size,
+)
 from tokenspeed.runtime.execution.drafter.eagle_harness.device_chain import (
     DeviceChain,
 )
@@ -100,6 +103,12 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
     CostMeasurement,
     MeasurePolicy,
     verify_graph_widths,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.offline_w import (
+    parse_w_table,
+    resolve_token_budget,
+    token_budget_caps,
+    w_table_caps,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.round_stats import (
     RoundStats,
@@ -534,6 +543,7 @@ class EagleHarness(Eagle4):
                 caps.auto_epoch_rounds,
                 caps.auto_prior,
             )
+        budget_caps, w_table = self._offline_w_caps(cost_data, verify_num)
         return DevicePolicy(
             cost_data,
             verify_num=verify_num,
@@ -547,7 +557,56 @@ class EagleHarness(Eagle4):
             device=self.device,
             file_group=file_group,
             verify_cap=caps.cap,
+            budget_caps=budget_caps,
+            w_table=w_table,
         )
+
+    def _offline_w_caps(
+        self, cost_data: dict, verify_num: int
+    ) -> tuple[list[int] | None, list[list[int]] | None]:
+        """The verify token budget's caps per live batch size and the verify
+        width table's per (batch size, cost interval), when asked for
+        (``TOKENSPEED_EAGLE_HARNESS_TOKEN_BUDGET`` / ``_W_TABLE``)."""
+        max_bs = max_batch_size(self.harness.compute_intensity)
+        full_only = self._verify_full_only()
+        budget = resolve_token_budget(
+            envs.TOKENSPEED_EAGLE_HARNESS_TOKEN_BUDGET.get(), cost_data
+        )
+        budget_caps = None
+        if budget > 0:
+            budget_caps = token_budget_caps(
+                budget, max_bs, verify_num, full_only=full_only
+            )
+            edges = [
+                f"{bs}:{budget_caps[bs]}"
+                for bs in range(1, max_bs + 1)
+                if budget_caps[bs] != budget_caps[bs - 1]
+            ]
+            logger.info(
+                "EAGLE-Harness verify token budget %d rows: caps %s",
+                budget,
+                ",".join(edges) or "none",
+            )
+        table = parse_w_table(envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.get())
+        w_table = None
+        if table is not None:
+            nearest = [
+                cost_data[min(cost_data, key=lambda m: (abs(m - bs), -m))]
+                for bs in range(1, max_bs + 1)
+            ]
+            w_table = w_table_caps(
+                table,
+                max_bs,
+                verify_num,
+                [c.cache_length_step for c in nearest],
+                [len(c.intervals) for c in nearest],
+            )
+            logger.info(
+                "EAGLE-Harness verify width table (step %d): %s",
+                table.step,
+                "; ".join(f"{bs}:{list(w)}" for bs, w in table.rows),
+            )
+        return budget_caps, w_table
 
     def _make_live_costs(self) -> LiveCostRounds | None:
         """Live verify costs, when on and some verify graph is narrower than

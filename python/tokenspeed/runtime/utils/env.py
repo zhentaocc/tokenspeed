@@ -352,6 +352,12 @@ class Envs:
     TOKENSPEED_EAGLE_HARNESS_AUTO_CAP = EnvInt(0)
     # EAGLE-Harness acceptance curves per verify width, logged with the round stats (0: off).
     TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS = EnvInt(0)
+    # EAGLE-Harness verify width caps per (batch size, mean cached length), a JSON
+    # table or its path (eagle_harness/offline_w.py; "": none).
+    TOKENSPEED_EAGLE_HARNESS_W_TABLE = EnvStr("")
+    # EAGLE-Harness verify token budget: each batch size verifies at most the widest
+    # graph within this many rows ("auto": the cost data's knee; "" / 0: none).
+    TOKENSPEED_EAGLE_HARNESS_TOKEN_BUDGET = EnvStr("")
     TOKENSPEED_PROFILER_DIR = EnvStr("/tmp")
     # torch.cuda sync-debug mode, always armed once serving starts (after
     # capture and tuning, which synchronize legitimately): "warn" reports
