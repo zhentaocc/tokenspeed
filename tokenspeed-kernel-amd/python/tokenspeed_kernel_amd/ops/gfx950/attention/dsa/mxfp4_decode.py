@@ -70,7 +70,7 @@ _KV_LORA_RANK = 512
 _ROPE_DIM = 64
 _CODE_BYTES = _KV_LORA_RANK // 2
 _GROUPS = _KV_LORA_RANK // 32
-_ROW_BYTES = _CODE_BYTES + _GROUPS + 2 * _ROPE_DIM
+_ROW_BYTES = _CODE_BYTES + _GROUPS + _ROPE_DIM
 _BLOCK_H = 16
 _TILE_K = 128
 _MAX_SPLITS = 64
@@ -117,7 +117,7 @@ def _issue_tile(
     blk_krope: gl.constexpr,
 ):
     """Start the async copies of ``tile``'s selected rows into LDS:
-    E2M1 codes (group-major), UE8M0 exponents and the BF16 RoPE key. Keys
+    E2M1 codes (group-major), UE8M0 exponents and the E4M3 RoPE key. Keys
     past the split's end, past ``valid_len`` or at -1 slots copy in as zero
     bytes. Returns the keys' row offsets, -1 where masked, which the tile's
     softmax mask reuses."""
@@ -125,7 +125,7 @@ def _issue_tile(
     D_ROPE: gl.constexpr = 64
     CODE_BYTES: gl.constexpr = D_V // 2
     GROUPS: gl.constexpr = D_V // 32
-    ROPE_START: gl.constexpr = (CODE_BYTES + GROUPS) // 2
+    ROPE_START: gl.constexpr = CODE_BYTES + GROUPS
     live = tile < tile_end
     local_s = gl.arange(0, TILE_K, layout=gl.SliceLayout(0, blk_scales))
     valid = live & ((tile * TILE_K + local_s) < valid_len) & (idx >= 0)
@@ -141,8 +141,7 @@ def _issue_tile(
     valid_r = row_r >= 0
     row_s = gl.multiple_of(gl.maximum(row, 0), [16])
     row_c = gl.multiple_of(gl.maximum(row_c, 0), [16])
-    # The BF16 view's element offset; page strides are even.
-    row_r = gl.multiple_of(gl.maximum(row_r, 0), [16]) // 2
+    row_r = gl.multiple_of(gl.maximum(row_r, 0), [16])
     offs_g_c = gl.arange(
         0, GROUPS, layout=gl.SliceLayout(1, gl.SliceLayout(2, blk_codes))
     )
@@ -226,7 +225,9 @@ def _attend_tile(
         scores,
     )
     rope_scores = gl.zeros([BLOCK_H, TILE_K], dtype=gl.float32, layout=mfma_rope)
-    rope_scores = gl.amd.cdna4.mfma(q_rope_dot, krope.load(dot_krope_b), rope_scores)
+    # The E4M3 RoPE key widens exactly to BF16 for the BF16 MFMA.
+    k_rope = krope.load(dot_krope_b).to(gl.bfloat16)
+    rope_scores = gl.amd.cdna4.mfma(q_rope_dot, k_rope, rope_scores)
     scores += gl.convert_layout(rope_scores, mfma_qk, assert_trivial=True)
     probs, alpha, m_i, l_i = _dsa_online_softmax(
         scores, valid_mma, mask_h_mma, m_i, l_i, scale
@@ -307,7 +308,7 @@ def _mxfp4_sparse_decode_kernel(
     q,  # bf16 [tokens, heads, 576], or uint8 packed MXFP8 rows (Q_PACKED)
     q_bf16,  # bf16 view of q (its RoPE channels)
     kv,  # uint8 rows
-    kv_rope,  # bf16 view of the same bytes
+    kv_rope,  # float8_e4m3fn view of the same bytes
     topk_indices,
     topk_lens,
     out,
@@ -373,12 +374,12 @@ def _mxfp4_sparse_decode_kernel(
     # The query, a row per (head, 32-channel group): a lane holds a group.
     blk_q: gl.constexpr = gl.BlockedLayout([1, 32], [64, 1], [4, 1], [1, 0])
     blk_qrope: gl.constexpr = gl.BlockedLayout([1, 8], [8, 8], [4, 1], [1, 0])
-    # Async row copies: 16 code bytes, 4 exponent bytes, 8 RoPE values a lane.
+    # Async row copies: 16 code bytes, 4 exponent bytes, 16 RoPE bytes a lane.
     blk_codes: gl.constexpr = gl.BlockedLayout(
         [1, 1, 16], [1, 64, 1], [2, 2, 1], [2, 1, 0]
     )
     blk_scales: gl.constexpr = gl.BlockedLayout([4, 1], [4, 16], [1, 4], [0, 1])
-    blk_krope: gl.constexpr = gl.BlockedLayout([8, 1], [8, 8], [1, 4], [0, 1])
+    blk_krope: gl.constexpr = gl.BlockedLayout([16, 1], [4, 16], [1, 4], [0, 1])
 
     # Group-major codes: each group's [TILE_K, 16] bytes are contiguous, as
     # the transposed fp4 load of the value operand needs. The scale and RoPE
@@ -389,7 +390,7 @@ def _mxfp4_sparse_decode_kernel(
         [[16 * GROUPS, 4]], [GROUPS, TILE_K], [0, 1]
     )
     sh_krope: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[8 * D_ROPE, 8]], [D_ROPE, TILE_K], [0, 1]
+        [[16 * D_ROPE, 16]], [D_ROPE, TILE_K], [0, 1]
     )
 
     token_idx = gl.program_id(axis=0)
@@ -419,7 +420,7 @@ def _mxfp4_sparse_decode_kernel(
         gl.uint8, [GROUPS, TILE_K], layout=sh_scales
     )
     smem_krope = gl.allocate_shared_memory(
-        gl.bfloat16, [D_ROPE, TILE_K], layout=sh_krope
+        gl.float8e4nv, [D_ROPE, TILE_K], layout=sh_krope
     )
     # The query loads first so its latency overlaps the slots' and rows'.
     q_row = gl.arange(0, BLOCK_H * GROUPS, layout=gl.SliceLayout(1, blk_q))
@@ -725,7 +726,7 @@ def _launch_decode_core(
         q,
         q_bf16,
         kv_cache,
-        kv_cache.view(torch.bfloat16),
+        kv_cache.view(torch.float8_e4m3fn),
         topk_slots,
         topk_lens,
         stage_out,
@@ -824,7 +825,7 @@ def launch_gluon_mxfp4_sparse_mla_decode_gfx950(
             channel stride.
         kv_cache: the uint8 cache view, ``(page_size, page_stride,
             row_stride)`` its ``mla_latent_mxfp4_geometry``; a page's rows
-            must be dense (``row_stride == 400``).
+            must be dense (``row_stride == 336``).
         topk_slots: ``[tokens, topk]`` int32 cache slots; -1 is no key.
         topk_lens: ``[tokens]`` int32 live leading entries per row.
         softmax_scale: scale of ``q . k`` before the softmax.

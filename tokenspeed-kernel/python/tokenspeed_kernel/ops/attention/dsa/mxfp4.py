@@ -22,7 +22,7 @@
 
 The rows are ``ops.kvcache.mla_mxfp4``'s: ``kv_lora_rank / 2`` bytes of
 nibble-packed E2M1 codes, one UE8M0 exponent per 32 latent values, then the
-BF16 RoPE key. The kernel reads the selected rows in place -- no BF16 copy
+E4M3 RoPE key. The kernel reads the selected rows in place -- no BF16 copy
 of the cache -- and attends them with the absorbed query, as the BF16 DSA
 cores do (``dsa.triton``: same key ranges, split merge and output layout).
 
@@ -39,7 +39,8 @@ The latent ``q . k`` takes one of two explicit forms (``qk_format``):
 
 The value product ``p . v`` always runs in BF16 on the decoded tile: the
 latent's scales run along the key axis there, which a block-scaled MFMA
-(scales along the reduction axis) cannot apply. The RoPE ``q . k`` is BF16.
+(scales along the reduction axis) cannot apply. The RoPE ``q . k`` is BF16
+(the E4M3 key widened exactly).
 """
 
 from __future__ import annotations
@@ -83,7 +84,6 @@ _BLOCK_N = 32
 def _mxfp4_sparse_mla_kernel(
     q,
     kv,  # u8 view of the cache rows
-    kv_rope,  # bf16 view of the same bytes
     topk_indices,
     topk_lens,
     out,
@@ -141,8 +141,8 @@ def _mxfp4_sparse_mla_kernel(
             mask=head_mask[:, None],
             other=0.0,
         ).to(tl.bfloat16)
-        # The RoPE key's BF16 element offset within a row.
-        rope_start: tl.constexpr = (kv_lora_rank // 2 + groups) // 2
+        # The E4M3 RoPE key's byte offset within a row.
+        rope_start: tl.constexpr = kv_lora_rank // 2 + groups
 
     start, end = _dsa_key_range(topk_lens, token, split, topk, NUM_SPLITS, BLOCK_N)
     m_i = tl.full([BLOCK_H], -float("inf"), tl.float32)
@@ -181,10 +181,11 @@ def _mxfp4_sparse_mla_kernel(
             scores = tl.dot(q_nope, tl.trans(latent))
         if qk_rope_head_dim > 0:
             k_rope = tl.load(
-                kv_rope + (kv_rows[:, None] // 2 + rope_start) + rope_dims[None, :],
+                kv + kv_rows[:, None] + rope_start + rope_dims[None, :],
                 mask=valid[:, None],
-                other=0.0,
+                other=0,
             )
+            k_rope = k_rope.to(tl.float8e4nv, bitcast=True).to(tl.bfloat16)
             scores = tl.dot(q_rope, tl.trans(k_rope), scores)
         m_i, l_i, acc = _dsa_softmax_update(
             scores, valid, latent, m_i, l_i, acc, softmax_scale
@@ -302,7 +303,6 @@ def mxfp4_sparse_mla_attention(
     _mxfp4_sparse_mla_kernel[(tokens, head_blocks, num_splits)](
         q,
         kv_cache,
-        kv_cache.view(torch.bfloat16),
         topk_slots,
         topk_lens,
         result,
@@ -437,7 +437,7 @@ def mxfp4_sparse_mla_prefill(
     """Sparse MLA prefill over MXFP4 latent rows on gfx950's Gluon kernel.
 
     The arithmetic of ``mxfp4_sparse_mla_attention(qk_format="mxfp8")`` --
-    MXFP8 query times the MXFP4 codes on the block-scaled MFMA, BF16 RoPE,
+    MXFP8 query times the MXFP4 codes on the block-scaled MFMA, BF16 RoPE (E4M3 key),
     BF16 ``p . v`` on the exactly decoded values -- scheduled for prefill
     rows (``launch_gluon_mxfp4_sparse_mla_prefill_gfx950``). It serves the
     DeepSeek/Kimi MLA geometry only: a BF16 query of 512 latent and 64 RoPE

@@ -207,7 +207,7 @@ class AttnConfig:
     # MXFP8 KV: UE8M0 vec-32 scale sidecar in pool buffers; kv_cache_dtype alone can't express it
     kv_cache_mxfp8: bool = False
     # MXFP4 MLA latent rows (kv_cache_dtype uint8): E2M1 latent codes, a UE8M0
-    # exponent per 32 of them and the BF16 RoPE key (ops.kvcache.mla_mxfp4).
+    # exponent per 32 of them and the E4M3 RoPE key (ops.kvcache.mla_mxfp4).
     kv_cache_mxfp4: bool = False
     # Tokens covered by one attention-kernel page. None picks the backend's
     # per-kernel default (flexible kernels use their group's block
