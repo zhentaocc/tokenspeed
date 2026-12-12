@@ -68,6 +68,9 @@ from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.engine.scheduler_utils import make_config  # noqa: E402
 from tokenspeed.runtime.execution.context import ForwardContext  # noqa: E402
 from tokenspeed.runtime.execution.drafter.eagle import EagleDraftInput  # noqa: E402
+from tokenspeed.runtime.execution.drafter.eagle_harness.auto_cap import (  # noqa: E402
+    W0_ARM,
+)
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (  # noqa: E402
     ChainWidthEntry,
     ChainWidthTable,
@@ -1201,6 +1204,122 @@ def test_auto_cap_counts_accepted_tokens_and_caps_the_verify(
     bandit = auto.bandits[drafter.policy.cost_batch_size[2]]
     assert set(bandit.scores) == set(bandit.arms)
     assert auto.epochs_dropped == 0 and auto.epochs_booked >= len(bandit.arms)
+
+
+@needs_host_chain
+@pytest.mark.parametrize("graphs", [False, True])
+@torch.inference_mode()
+def test_w0_rounds_verify_the_root_alone_and_drafting_resumes(
+    tmp_path, monkeypatch, graphs
+) -> None:
+    """With ``TOKENSPEED_EAGLE_HARNESS_W0=2`` a round of two or more
+    requests is a W=0 round: it launches no depth and leaves the policy
+    alone (no ``next_round``, no decision), and each request's next verify
+    tree is its root alone, on the one-row graph, without waiting for a
+    ``verify_num``. The one-request rounds between them draft the trees of a
+    drafter that never ran the W=0 rounds: the drafting state resumes as if
+    they had not happened."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    root = str(tmp_path)
+    with envs.TOKENSPEED_EAGLE_HARNESS_W0.override("2"):
+        rounds = _rounds(root, late=True, forward_cycles=0, shape=_TREE)
+    reference = _rounds(root, late=True, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    assert drafter._skip.from_bs == 2 and not reference.drafter._skip.enabled
+    assert drafter.decode_graph_query_capacities(1) == (1, 8, 16, NODES)
+    assert drafter.decode_graph_query_capacities(2) == (2, 8, 16, 32, 2 * NODES)
+    if graphs:
+        rounds.capture((MAX_BS,))
+        reference.capture((MAX_BS,))
+    policy_rounds = []
+    next_round = drafter.policy.next_round
+    monkeypatch.setattr(
+        drafter.policy,
+        "next_round",
+        lambda bs: (policy_rounds.append(bs), next_round(bs))[1],
+    )
+    waits = []
+    wait = drafter._wait_verify_num
+    monkeypatch.setattr(drafter, "_wait_verify_num", lambda: waits.append(1) or wait())
+    runner = drafter.draft_model_runner
+    for i, bs in enumerate([1, 3, 1, 2, 8, 1, 5, 1]):
+        skip = bs >= 2
+        forwards = runner.forwards
+        slots = random.Random(100 + i).sample(range(POOL), bs)
+        rounds.draft(bs, random.Random(i), slots)
+        rounds.finish_round(bs)
+        drafter.complete_round()
+        rows = drafter.prepare_decode_graph_token_layout(
+            rounds.decode_ctx(bs), actual_bs=bs, padded_bs=bs
+        )
+        tree = rounds.verify_tree(slots)
+        if skip:
+            assert rows == bs and drafter._verify_query_width == 1
+            # The root (draft's next input), its slots repeated, no parents.
+            roots = drafter._pool["tokens"][:bs, 0].to(torch.int32)
+            assert torch.equal(tree[:, :NODES], roots[:, None].expand(-1, NODES))
+            assert (tree[:, NODES:] == -1).all()
+            if not graphs:
+                # The first step alone (draft's), no depth.
+                assert runner.forwards == forwards + 1
+            continue
+        # A drafting round: as a drafter without W=0 drafts it.
+        reference.draft(bs, random.Random(i), slots)
+        reference.finish_round(bs)
+        reference.drafter.complete_round()
+        assert torch.equal(tree, reference.verify_tree(slots))
+        assert rows == next(
+            w for w in (8, 16, NODES) if w >= int(drafter.policy.verify_num.item())
+        )
+        assert max(_depths(tree[0, NODES:])) > 0
+    assert policy_rounds == [1, 1, 1, 1] and len(waits) == 4
+    assert drafter.policy._rounds == reference.drafter.policy._rounds
+    assert torch.equal(drafter.policy._hist, reference.drafter.policy._hist)
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_auto_w0_rounds_follow_the_automatic_caps(tmp_path, monkeypatch) -> None:
+    """With ``TOKENSPEED_EAGLE_HARNESS_W0=auto`` the automatic caps run (and
+    weigh W=0 for every batch size); a batch size whose bandit chose W=0
+    runs W=0 rounds, the others draft."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    with envs.TOKENSPEED_EAGLE_HARNESS_W0.override("auto"):
+        rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+        drafter = rounds.drafter
+        assert drafter._skip.auto
+        with envs.TOKENSPEED_EAGLE_HARNESS_AUTO_CAP.override(4):
+            # On the timed policy _rounds bound.
+            drafter._auto_cap = auto = drafter._make_auto_cap()
+    assert auto is not None and auto.w0
+    auto.skip[2] = True
+    # The sampling backend's accepted paths, which the automatic caps count.
+    path = torch.full(
+        (MAX_BS, drafter.spec_num_tokens), -1, dtype=torch.int32, device="cuda"
+    )
+    monkeypatch.setattr(
+        drafter,
+        "_sampling_backend",
+        SimpleNamespace(accepted_path=lambda bs, width: path[:bs]),
+    )
+    rng = random.Random(13)
+    for bs in (2, 1, 2):
+        slots = rounds.draft(bs, rng)
+        rounds.finish_round(bs)
+        drafter.complete_round()
+        rows = drafter.prepare_decode_graph_token_layout(
+            rounds.decode_ctx(bs), actual_bs=bs, padded_bs=bs
+        )
+        parents = rounds.verify_tree(slots)[:, NODES:]
+        if bs == 2:
+            assert rows == 2 and (parents == -1).all()
+        else:
+            assert rows >= 8 and max(_depths(parents[0])) > 0
+    assert W0_ARM in auto._arms(2) and W0_ARM in auto._arms(1)
 
 
 @torch.inference_mode()

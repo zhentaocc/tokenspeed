@@ -356,6 +356,19 @@ class Envs:
     # EAGLE-Harness automatic verify caps: rounds per throughput epoch (0: off).
     # Unset: 32 for a target without a width table (see VERIFY_CAP), from 16:8 unless VERIFY_CAP or W_TABLE is set.
     TOKENSPEED_EAGLE_HARNESS_AUTO_CAP = EnvInt(0)
+    # EAGLE-Harness W=0 rounds (no drafting, each request verifies its root
+    # alone on a one-row graph): "auto" (automatic caps weigh W=0 as a width;
+    # runs them), "BS" (every round of BS or more requests), ""/"0": off.
+    # Host-launched rounds only (not with device-side graph launch).
+    TOKENSPEED_EAGLE_HARNESS_W0 = EnvStr("")
+    # EAGLE-Harness W=0 rounds' one-row verify updates the linear-attention
+    # state in place with the plain decode kernels (no verify scratch, no
+    # replay commit); 0: the tree verify path, as wider rounds.
+    TOKENSPEED_EAGLE_HARNESS_W0_PLAIN = EnvBool(True)
+    # EAGLE-Harness W=0 rounds from a fixed batch size: the one-row verify
+    # graphs from that size run only the draft step's K/V write (no draft
+    # attention, MLP or head), and the round after one is W=0 too.
+    TOKENSPEED_EAGLE_HARNESS_W0_KV_ONLY = EnvBool(False)
     # EAGLE-Harness acceptance curves per verify width, logged with the round stats (0: off).
     TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS = EnvInt(0)
     TOKENSPEED_PROFILER_DIR = EnvStr("/tmp")
