@@ -36,10 +36,10 @@ round time: ``AL(W) / t(W, L)``, where
 Calibrate, then build::
 
     # 1. cost data (measure_run), e.g. into RUN
-    # 2. serve on RUN uncapped, logging the curves, at the batch sizes of
-    #    interest (a benchmark at a few concurrencies):
-    TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP= TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 \\
-        TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=200 tokenspeed serve ... \\
+    # 2. serve on RUN logging the curves (ACCEPT_STATS turns the table off),
+    #    at the batch sizes of interest (a benchmark at a few concurrencies):
+    TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=200 \\
+        tokenspeed serve ... \\
         --speculative-data-path RUN > acc_c64.log
     # 3. the table, into RUN/w_table.json (serving on RUN then runs it):
     python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \\

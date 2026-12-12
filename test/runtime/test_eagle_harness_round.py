@@ -79,7 +79,6 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (  # noqa: E
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (  # noqa: E402
     DevicePolicy,
-    parse_verify_cap,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.drafter import (  # noqa: E402
     EagleHarness,
@@ -476,6 +475,7 @@ def _rounds(
             file_group=None,
             chain_width_table=harness.chain_width_table,
             device=drafter.device,
+            w_table=drafter._verify_caps.w_table,
             late=late,
         )
     return _Rounds(drafter, buffers, states, nodes)
@@ -1047,28 +1047,19 @@ def test_a_prefill_joining_after_a_recapture_waits_for_no_old_round(
     assert _verify_width(rounds, 2) == next(c for c in capacities if c >= verify_num)
 
 
-def test_verify_cap_parses_per_batch_size() -> None:
-    """``BS:WIDTH`` entries cap each live batch size from ``BS`` on (the
-    largest ``BS`` not above it), never above the full window; no entry, no
-    cap; malformed entries are refused."""
-    assert parse_verify_cap("", 4, 32) == [32] * 5
-    assert parse_verify_cap("2:8, 4:4", 5, 32) == [32, 32, 8, 8, 4, 4]
-    assert parse_verify_cap("1:64", 2, 32) == [32, 32, 32]
-    for bad in ("4", "0:4", "4:0", "a:4", "4:-1"):
-        with pytest.raises(ValueError, match="verify cap"):
-            parse_verify_cap(bad, 4, 32)
-
-
 @needs_host_chain
 @torch.inference_mode()
 def test_a_capped_batch_verifies_at_most_its_cap(tmp_path) -> None:
-    """With ``TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP`` a batch of two verifies at
-    most its cap's nodes per request on the cap's width bucket, while one
-    request keeps EAGLE-4's width; the capped trees hold no node past it."""
+    """With a verify width table capping two requests at 4
+    (``TOKENSPEED_EAGLE_HARNESS_W_TABLE``) a batch of two verifies at most
+    its cap's nodes per request on the cap's width bucket, while one request
+    keeps EAGLE-4's width; the capped trees hold no node past it."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
     )
-    with envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.override("2:4"):
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        '{"step": 1024, "caps": {"2": [4]}}'
+    ):
         rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
         drafter = rounds.drafter
         rng = random.Random(5)
@@ -1093,114 +1084,89 @@ def test_a_capped_batch_verifies_at_most_its_cap(tmp_path) -> None:
         assert max(uncapped) > 4
 
 
+def _prefill_round(rounds: _Rounds, rng: random.Random, slots: list[int]) -> None:
+    """A prefill-only round of the new requests in ``slots``."""
+    bs = len(slots)
+    rounds.draft(bs, rng, slots=slots)
+    rounds.drafter.prepare_round_sampling([SamplingParams(temperature=0.0)] * bs)
+    rounds.drafter.finish_round(
+        replace(rounds.decode_ctx(bs), num_extends=bs), rounds.graph_bs(bs)
+    )
+    rounds.drafter.complete_round()
+
+
 @needs_host_chain
 @torch.inference_mode()
-def test_live_costs_seed_narrow_graphs_and_book_replays(tmp_path) -> None:
-    """With ``TOKENSPEED_EAGLE_HARNESS_LIVE_COSTS`` seeding caps a batch of
-    two at its narrowest graph from the fourth round, every replay the
-    layout described is timed into its graph's cells, and the policy's
-    tables refresh in place every sixth round."""
+@pytest.mark.parametrize("graphs", [False, True])
+def test_a_prefill_joining_a_capped_batch_drafts_at_its_cap(tmp_path, graphs) -> None:
+    """A prefill-only round's requests join the decode batch, whose next
+    verify reads their trees with the batch's: the round takes the joined
+    batch's cap (two or more requests capped at 4 here), not its own
+    uncapped one (one request), so its trees hold at most the cap's nodes and
+    the joined batch verifies on the cap's width bucket, not a full-width
+    one. The next decode round of one request is uncapped again."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
     )
-    rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        '{"step": 1024, "caps": {"2": [4]}}'
+    ):
+        rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    if graphs:
+        rounds.capture((1, 2, 4, MAX_BS))
     drafter = rounds.drafter
-    assert drafter._live is None
-    with envs.TOKENSPEED_EAGLE_HARNESS_LIVE_COSTS.override(6):
-        # On the timed policy _rounds bound.
-        drafter._live = live = drafter._make_live_costs()
-    assert live is not None and live.seed_period == 4
-    ptr = drafter.policy._tables.interval_f64.data_ptr()
-    graph = torch.cuda.CUDAGraph()
-    x = torch.zeros(1024, device="cuda")
-    with torch.cuda.graph(graph):
-        # A verify forward of about the offline cost (the draft over target ratio holds).
-        torch.cuda._sleep(4 * _LAG_CYCLES)
-        x.add_(1)
-    rng = random.Random(7)
-    widths = []
-    for _ in range(12):
-        slots = rounds.draft(2, rng)
+    rng = random.Random(5)
+    uncapped = []
+    for _ in range(4):
+        batch = rounds.draft(2, rng, slots=[0, 1])
         rounds.finish_round(2)
         drafter.complete_round()
+        # One request joins two: a batch of three, capped at 4.
+        _prefill_round(rounds, rng, [2])
+        assert int(drafter.policy.verify_num.item()) <= 4
+        parents = rounds.verify_tree([2])[0, NODES:]
+        assert (parents[4:] == -1).all()
+        rounds.buffers.req_pool_indices_host = (*batch, 2)
         rows = drafter.prepare_decode_graph_token_layout(
-            rounds.decode_ctx(2), actual_bs=2, padded_bs=2
+            rounds.decode_ctx(3), actual_bs=3, padded_bs=3
         )
-        widths.append(rows // 2)
-        drafter.replay_decode_graph(graph, bs=2, graph_bs=2)
-        torch.cuda.synchronize()
-        del slots
-    # Rounds 4..7 run capped at the narrowest graph (4).
-    assert widths[3:7] == [4, 4, 4, 4]
-    # Every replay but the last (booked at the next round) is in its graph's cells.
-    booked = {}
-    for (bs, w, _), cell in live.costs.cells.items():
-        assert bs == 2
-        booked[w] = booked.get(w, 0) + cell.samples
-    assert sum(booked.values()) == 11
-    assert booked[4] >= 4
-    assert live.refreshes == 2 and live.last_error is None
-    assert drafter.policy._tables.interval_f64.data_ptr() == ptr
+        assert rows == 3 * 4
+        # A decode round of one request takes its own (uncapped) width again.
+        rounds.draft(1, rng, slots=[2])
+        rounds.finish_round(1)
+        drafter.complete_round()
+        uncapped.append(int(drafter.policy.verify_num.item()))
+    assert max(uncapped) > 4
 
 
 @needs_host_chain
 @torch.inference_mode()
-def test_auto_cap_counts_accepted_tokens_and_caps_the_verify(
-    tmp_path, monkeypatch
+def test_consecutive_prefills_take_the_cap_of_the_batch_they_all_join(
+    tmp_path,
 ) -> None:
-    """With ``TOKENSPEED_EAGLE_HARNESS_AUTO_CAP`` ``draft`` copies the
-    round's accepted paths, clean rounds add their nodes below each width to
-    the device total, every
-    verify graph width of a batch of two gets scored epochs, and each round's
-    verify stays within the cap its epoch applied."""
+    """Prefill-only rounds in a row each join the batch the ones before
+    joined: the second of two one-request prefills after a decode round of
+    two takes the cap of four requests."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
     )
-    rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        '{"step": 1024, "caps": {"4": [4]}}'
+    ):
+        rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
     drafter = rounds.drafter
-    assert drafter._auto_cap is None
-    with envs.TOKENSPEED_EAGLE_HARNESS_AUTO_CAP.override(4):
-        # On the timed policy _rounds bound.
-        drafter._auto_cap = auto = drafter._make_auto_cap()
-    assert auto is not None
-    accepted = []
-    draft = drafter.draft
-
-    n = drafter.spec_num_tokens
-    path = torch.full((2, n), -1, dtype=torch.int32, device="cuda")
-    # The sampling backend's accepted paths: each request's first accept length slots.
-    monkeypatch.setattr(
-        drafter,
-        "_sampling_backend",
-        SimpleNamespace(accepted_path=lambda bs, width: path[:bs]),
-    )
-
-    def counted_draft(draft_input):
-        lengths = draft_input.accept_lengths[:2].to(torch.int64)
-        slots = torch.arange(n, device="cuda")
-        flat = torch.arange(2, device="cuda")[:, None] * n + slots
-        path.copy_(torch.where(slots < lengths[:, None], flat, -1))
-        accepted.append(int(lengths.sum()))
-        return draft(draft_input)
-
-    monkeypatch.setattr(drafter, "draft", counted_draft)
-    rng = random.Random(11)
-    for i in range(40):
-        slots = rounds.draft(2, rng)
+    rng = random.Random(5)
+    for _ in range(4):
+        rounds.draft(2, rng, slots=[0, 1])
         rounds.finish_round(2)
         drafter.complete_round()
-        cap = drafter.policy.verify_cap[2]
-        rows = drafter.prepare_decode_graph_token_layout(
-            rounds.decode_ctx(2), actual_bs=2, padded_bs=2
-        )
-        assert rows // 2 <= max(cap, 4), (i, cap, rows)
-        torch.cuda.synchronize()
-        del slots
-    # Clean rounds: past the first and each epoch's two warmup rounds.
-    assert int(auto._total[-1]) == sum(a for i, a in enumerate(accepted) if i % 4 >= 2)
-    bandit = auto.bandits[drafter.policy.cost_batch_size[2]]
-    assert set(bandit.scores) == set(bandit.arms)
-    assert auto.epochs_dropped == 0 and auto.epochs_booked >= len(bandit.arms)
+        _prefill_round(rounds, rng, [2])
+        assert drafter.policy._cap_batch_size_host == 3
+        _prefill_round(rounds, rng, [3])
+        assert drafter.policy._cap_batch_size_host == 4
+        assert int(drafter.policy.verify_num.item()) <= 4
+        parents = rounds.verify_tree([3])[0, NODES:]
+        assert (parents[4:] == -1).all()
 
 
 @torch.inference_mode()

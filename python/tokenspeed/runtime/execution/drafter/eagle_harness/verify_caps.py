@@ -18,29 +18,30 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""EAGLE-Harness default verify caps.
+"""EAGLE-Harness verify width tables.
 
 Whether a narrower verify pays depends on the target, the draft head, the
 GPU and the batch's context: the share of accepted tokens the narrower width
 keeps, against how much faster its rounds run. A verify width table
-(:class:`WTable`) caps each round's width per (live batch size, mean cached
-length bucket); ``offline_w build`` derives one from measure_run's cost data
-and logged acceptance curves (``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS``).
+(:class:`WTable`, the Verify CAP matrix) caps each tree round's verify width
+per (live batch size, mean cached length bucket). It is built offline, before
+serving: ``measure_run`` measures the cost data, a serving run with
+``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` (which turns the table off) logs
+the acceptance curves, and ``offline_w build`` scores each width by accepted tokens per
+round millisecond and writes ``<speculative-data-path>/w_table.json``.
 
-A drafter's caps, the first that applies:
+A drafter's table, the first that applies:
 
-1. The environment, when ``TOKENSPEED_EAGLE_HARNESS_W_TABLE``,
-   ``TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP`` or
-   ``TOKENSPEED_EAGLE_HARNESS_AUTO_CAP`` is set (only what is set):
-   ``W_TABLE`` a table, ``VERIFY_CAP`` caps per batch size (both apply,
-   the least wins), and ``AUTO_CAP`` automatic caps' epoch rounds (0: off),
-   starting from :data:`AUTO_CAP_PRIOR` unless caps are set too.
-2. The run directory's table (``<speculative-data-path>/w_table.json``,
-   :data:`RUN_DIR_W_TABLE`), which ``offline_w build`` writes next to the
-   cost data it was built from.
-3. The measured table of the (target, verify window, GPU)
+1. ``TOKENSPEED_EAGLE_HARNESS_W_TABLE`` when set: inline JSON or a JSON
+   file's path; empty for none (full-width verifies).
+2. None while ``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` calibrates: the
+   acceptance curves are measured at the full width.
+3. The run directory's table (``<speculative-data-path>/w_table.json``,
+   :data:`RUN_DIR_W_TABLE`).
+4. The shipped table of the (target, verify window, GPU)
    (:data:`MEASURED_W_TABLES`).
-4. Automatic caps (:mod:`auto_cap`) starting from :data:`AUTO_CAP_PRIOR`.
+5. None: every round verifies its full width (the drafter warns that the
+   run directory has no table).
 """
 
 from __future__ import annotations
@@ -52,8 +53,6 @@ import os
 import torch
 
 __all__ = [
-    "AUTO_CAP_EPOCH_ROUNDS",
-    "AUTO_CAP_PRIOR",
     "MEASURED_W_TABLES",
     "RUN_DIR_W_TABLE",
     "VerifyCaps",
@@ -223,24 +222,16 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
         {"step": 1024, "caps": {"24": [8]}}
     ),
 }
-# Automatic caps of an unmeasured target: epoch rounds, and the caps they
-# start from (each batch size's widest arm not above it).
-AUTO_CAP_EPOCH_ROUNDS = 32
-AUTO_CAP_PRIOR = "16:8"
 
 
 @dataclasses.dataclass(frozen=True)
 class VerifyCaps:
-    """A drafter's verify caps: fixed ``cap`` (``"BS:WIDTH,..."``, empty for
-    none), automatic caps' ``auto_epoch_rounds`` (0: off) and their starting
-    ``auto_prior`` (empty: no cap), a verify width table ``w_table`` (None:
-    none), and where they came from."""
+    """A drafter's verify width table ``w_table`` (None: no cap) and where it
+    came from (``env``, ``accept_stats``, ``run_dir``, ``measured`` or
+    ``none``)."""
 
-    cap: str
-    auto_epoch_rounds: int
-    auto_prior: str
+    w_table: WTable | None
     source: str
-    w_table: WTable | None = None
 
 
 def target_key(hf_text_config) -> tuple[str, int, int]:
@@ -268,39 +259,30 @@ def resolve_verify_caps(
     arch: str,
     run_dir: str = "",
 ) -> VerifyCaps:
-    """The verify caps of ``target`` (:func:`target_key`) at verify
+    """The verify width table of ``target`` (:func:`target_key`) at verify
     ``window`` on ``arch`` with cost data in ``run_dir``: the environment's,
-    else the run directory's table, else the measured table, else automatic
-    caps from :data:`AUTO_CAP_PRIOR` (none for an unknown, empty, target).
+    else none while ``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` calibrates,
+    else the run directory's, else the shipped one, else none.
 
     Raises:
         ValueError: A table (the environment's or the run directory's) is
             not one (:func:`parse_w_table`).
+        OSError: The environment's table file does not read.
     """
     # Imported here: env imports server_args, which imports the config that
     # imports this module.
     from tokenspeed.runtime.utils.env import envs
 
-    cap_env = envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP
-    auto_env = envs.TOKENSPEED_EAGLE_HARNESS_AUTO_CAP
     table_env = envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE
-    if cap_env.is_set() or auto_env.is_set() or table_env.is_set():
-        cap = cap_env.get() if cap_env.is_set() else ""
-        auto = auto_env.get() if auto_env.is_set() else 0
-        table = parse_w_table(table_env.get()) if table_env.is_set() else None
-        # Automatic caps start from the prior unless caps are set too
-        # (VERIFY_CAP="" with AUTO_CAP: automatic caps from no cap).
-        fixed = cap_env.is_set() or table is not None
-        prior = AUTO_CAP_PRIOR if auto > 0 and not fixed else ""
-        return VerifyCaps(cap or "", auto, prior, "env", table)
+    if table_env.is_set():
+        return VerifyCaps(parse_w_table(table_env.get()), "env")
+    if envs.TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS.get():
+        return VerifyCaps(None, "accept_stats")
     if run_dir:
         path = os.path.join(run_dir, RUN_DIR_W_TABLE)
         if os.path.isfile(path):
-            return VerifyCaps("", 0, "", "run_dir", parse_w_table(path))
-    if len(target) != 3:
-        # A drafter built without its target (tests, tools): no caps.
-        return VerifyCaps("", 0, "", "none")
+            return VerifyCaps(parse_w_table(path), "run_dir")
     measured = MEASURED_W_TABLES.get((*target, window, arch))
     if measured is not None:
-        return VerifyCaps("", 0, "", "measured", measured)
-    return VerifyCaps("", AUTO_CAP_EPOCH_ROUNDS, AUTO_CAP_PRIOR, "auto")
+        return VerifyCaps(measured, "measured")
+    return VerifyCaps(None, "none")
