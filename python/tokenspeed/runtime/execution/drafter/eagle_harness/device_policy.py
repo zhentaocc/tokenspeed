@@ -254,8 +254,8 @@ def _publish_verify_num_kernel(
 # The online policy's fp64 state (``DevicePolicy(online=True)``): the
 # calibration's actual and predicted accepted length EMAs (minus the root),
 # the last tree round's predicted accepted length and cost id and whether its
-# verify is pending, then per cost id the accepted length and round time
-# EMAs and their sample count.
+# verify is pending, then per cost id the accepted length EMA and its sample
+# count.
 (
     _ON_ACTUAL,
     _ON_PREDICTED,
@@ -264,11 +264,11 @@ def _publish_verify_num_kernel(
     _ON_PENDING,
     _ON_HEAD,
 ) = range(6)
-_ON_PER_COST = 3
-# The host's round sample (``round_host``, pinned fp64): the last round's
-# milliseconds, whether it is a sample (a tree round followed by one at the
-# same batch size, no prefill) and its EMA weight.
-_ROUND_MS, _ROUND_VALID, _ROUND_ALPHA, _ROUND_HOST = range(4)
+_ON_PER_COST = 2
+# The host's booking of the last round (``round_host``, pinned fp64): whether
+# its verify is a sample (a tree round followed by one at the same batch size,
+# no prefill) and its EMA weight.
+_ROUND_VALID, _ROUND_ALPHA, _ROUND_HOST = range(3)
 # The calibration's EMA weight and range (actual over predicted accepted
 # length past the root).
 _KAPPA_ALPHA = 0.05
@@ -307,7 +307,8 @@ def _online_begin_kernel(
     state_ptr,
     online_ptr,
     round_host_ptr,
-    rate_host_ptr,
+    ms_host_ptr,
+    al_host_ptr,
     accepts_ptr,
     cv1_ptr,
     cd_ptr,
@@ -329,18 +330,18 @@ def _online_begin_kernel(
     ON_PENDING: tl.constexpr,
     ON_HEAD: tl.constexpr,
     ON_PER_COST: tl.constexpr,
-    ROUND_MS: tl.constexpr,
     ROUND_VALID: tl.constexpr,
     ROUND_ALPHA: tl.constexpr,
     TREE_DEPTH: tl.constexpr,
     DEPTH_PAD: tl.constexpr,
 ):
     """After ``begin_round``: book the last tree round (its verified mean
-    accepted length ``accepts[:bs]`` against its prediction, and the host's
-    round time when ``round_host`` holds a sample) into the calibration and
-    its cost id's rate, mirrored to ``rate_host``; then rewrite this round's
-    thresholds with the rate ``R`` (accepted tokens per request per ms) and
-    the calibration ``kappa``:
+    accepted length ``accepts[:bs]`` against its prediction, when
+    ``round_host`` marks it a sample) into the calibration and its cost id's
+    accepted length EMA, mirrored to ``al_host``; then rewrite this round's
+    thresholds with the rate ``R`` (that EMA over the host's EMA of the cost
+    id's drafting round milliseconds, ``ms_host``: accepted tokens per request
+    per ms) and the calibration ``kappa``:
 
     * depth: ``round_f64`` makes the decide kernel's gain
       ``kappa * (deltas[narrow] - deltas[0]) / (decision_steps * Cd)``
@@ -362,7 +363,6 @@ def _online_begin_kernel(
     pred = tl.load(online_ptr + ON_PRED)
     cost = tl.load(online_ptr + ON_PRED_COST).to(tl.int32)
     alpha = tl.load(round_host_ptr + ROUND_ALPHA, volatile=True)
-    ms = tl.load(round_host_ptr + ROUND_MS, volatile=True)
     # The calibration: EMAs of the accepted length past the root.
     old_actual = tl.load(online_ptr + ON_ACTUAL)
     old_pred = tl.load(online_ptr + ON_PREDICTED)
@@ -377,31 +377,30 @@ def _online_begin_kernel(
     tl.store(online_ptr + ON_PREDICTED, new_pred, mask=update)
     calib_actual = tl.where(update, new_actual, old_actual)
     calib_pred = tl.where(update, new_pred, old_pred)
-    # The booked round's cost id's rate.
+    # The booked round's cost id's accepted length.
     head = online_ptr + ON_HEAD + cost * ON_PER_COST
     old_al = tl.load(head)
-    old_ms = tl.load(head + 1)
-    samples = tl.load(head + 2)
-    none = samples < 0.5
-    new_al = tl.where(none, actual, old_al + alpha * (actual - old_al))
-    new_ms = tl.where(none, ms, old_ms + alpha * (ms - old_ms))
+    samples = tl.load(head + 1)
+    new_al = tl.where(samples < 0.5, actual, old_al + alpha * (actual - old_al))
     tl.store(head, new_al, mask=update)
-    tl.store(head + 1, new_ms, mask=update)
-    tl.store(head + 2, samples + 1.0, mask=update)
+    tl.store(head + 1, samples + 1.0, mask=update)
     # Write-through: the store reaches host memory, not only the device's caches.
-    tl.store(rate_host_ptr + cost, new_al / new_ms, mask=update, cache_modifier=".wt")
+    tl.store(al_host_ptr + cost, new_al, mask=update, cache_modifier=".wt")
     tl.store(online_ptr + ON_PENDING, 0.0)
 
     # This round's thresholds, from its cost id's rate (0 before its first
-    # sample: the round drafts and verifies as far as it can).
+    # accepted length and round time: the round drafts and verifies as far as
+    # it can).
     cost_id = tl.load(state_ptr + COST_ID)
     interval = tl.load(state_ptr + INTERVAL)
     row = online_ptr + ON_HEAD + cost_id * ON_PER_COST
     booked = update & (cost_id == cost)
     row_al = tl.where(booked, new_al, tl.load(row))
-    row_ms = tl.where(booked, new_ms, tl.load(row + 1))
-    row_samples = tl.where(booked, samples + 1.0, tl.load(row + 2))
-    rate = tl.where(row_samples > 0.5, row_al / tl.maximum(row_ms, 1e-9), 0.0)
+    row_samples = tl.where(booked, samples + 1.0, tl.load(row + 1))
+    row_ms = tl.load(ms_host_ptr + cost_id, volatile=True)
+    rate = tl.where(
+        (row_samples > 0.5) & (row_ms > 0.0), row_al / tl.maximum(row_ms, 1e-9), 0.0
+    )
     kappa = tl.where(
         calib_pred > 0.02,
         tl.minimum(tl.maximum(calib_actual / calib_pred, kappa_min), kappa_max),
@@ -1065,30 +1064,41 @@ class DevicePolicy:
         )
         # Each live request's accepted length in the last verify (draft).
         self.accepts = torch.zeros((self.max_bs,), dtype=torch.float32, device=device)
-        # The host's sample of the round the next begin_round books
+        # The host's booking of the round the next begin_round books
         # (``set_round_sample``), read by the device.
         self.round_host = torch.zeros(
             (_ROUND_HOST,), dtype=torch.float64, pin_memory=True
         )
         self._round_host_view = self.round_host.numpy()
-        # Each cost id's rate (accepted tokens per request per ms; 0: none
-        # yet), written by the device after each booked round.
-        self.rate_host = torch.zeros(
+        # Each cost id's EMA of the drafting round milliseconds (0: none
+        # yet), the host's (``set_round_ms``), read by the device.
+        self.ms_host = torch.zeros(
             (self.num_costs,), dtype=torch.float64, pin_memory=True
         )
-        self._rate_host_view = self.rate_host.numpy()
+        self._ms_host_view = self.ms_host.numpy()
+        # Each cost id's accepted length EMA (0: none yet), written by the
+        # device after each booked round.
+        self.al_host = torch.zeros(
+            (self.num_costs,), dtype=torch.float64, pin_memory=True
+        )
+        self._al_host_view = self.al_host.numpy()
 
-    def set_round_sample(self, ms: float, valid: bool, alpha: float) -> None:
-        """On the host before the round's ``begin_round`` is enqueued: the
-        previous round's time from its start to this one's, whether it is a
-        sample (the previous round drafted a tree, and this round's batch is
-        that one's, decode-only), and its EMA weight. The device reads it
-        when the round begins; the host writes the next only after waiting
-        for this round's ``verify_num``, which follows."""
+    def set_round_sample(self, valid: bool, alpha: float) -> None:
+        """On the host before the round's ``begin_round`` is enqueued: whether
+        the previous round's verify is a sample (the previous round drafted a
+        tree, and this round's batch is that one's, decode-only), and its EMA
+        weight. The device reads it when the round begins; the host writes
+        the next only after waiting for this round's ``verify_num``, which
+        follows."""
         view = self._round_host_view
-        view[_ROUND_MS] = ms
         view[_ROUND_ALPHA] = alpha
         view[_ROUND_VALID] = 1.0 if valid else 0.0
+
+    def set_round_ms(self, cost_id: int, ms: float) -> None:
+        """The host's EMA of the cost id's drafting round milliseconds (GPU
+        time from a round's start to the next's), read by the rounds that
+        begin after it."""
+        self._ms_host_view[cost_id] = ms
 
     def cancel_pending(self) -> None:
         """A W=0 round follows the last tree round: its verify is booked by
@@ -1096,9 +1106,12 @@ class DevicePolicy:
         self._online[_ON_PENDING].fill_(0.0)
 
     def rate(self, cost_id: int) -> float:
-        """The cost id's last published rate (0.0: none yet), from the
-        pinned mirror without a synchronization."""
-        return float(self._rate_host_view[cost_id])
+        """The cost id's rate (accepted tokens per request per ms; 0.0: none
+        yet): its last published accepted length EMA, from the pinned mirror
+        without a synchronization, over the host's round time EMA."""
+        al = float(self._al_host_view[cost_id])
+        ms = float(self._ms_host_view[cost_id])
+        return al / ms if al > 0.0 and ms > 0.0 else 0.0
 
     def _online_begin(self) -> None:
         t = self._tables
@@ -1106,7 +1119,8 @@ class DevicePolicy:
             self._state,
             self._online,
             self.round_host,
-            self.rate_host,
+            self.ms_host,
+            self.al_host,
             self.accepts,
             self._cv1_ms,
             self._cd_ms,
@@ -1128,7 +1142,6 @@ class DevicePolicy:
             ON_PENDING=_ON_PENDING,
             ON_HEAD=_ON_HEAD,
             ON_PER_COST=_ON_PER_COST,
-            ROUND_MS=_ROUND_MS,
             ROUND_VALID=_ROUND_VALID,
             ROUND_ALPHA=_ROUND_ALPHA,
             TREE_DEPTH=self.tree_depth,
