@@ -3709,6 +3709,8 @@ class ModelExecutor:
             self.runtime_states.write_remote_spec_candidate_ids(
                 req_pool_idx, candidate_ids
             )
+        if self.drafter is not None:
+            self.drafter.land_remote_spec_candidates(req_pool_idx)
 
     @property
     def draft_field_writer(self):

@@ -541,6 +541,11 @@ class BaseDrafter:
         del admission_id
         unpack_slot_rows(self.slot_state_rows(slot), src, stream)
 
+    def land_remote_spec_candidates(self, slot: int) -> None:
+        """A remote prefill (PD decode) wrote this slot's next-step candidates;
+        no local round drafted them."""
+        del slot
+
     @abstractmethod
     def run(
         self,
