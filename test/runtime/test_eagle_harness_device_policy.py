@@ -65,7 +65,6 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
     WTable,
     parse_w_table,
 )
-from tokenspeed.runtime.utils.env import envs
 
 register_cuda_ci(
     est_time=30,
@@ -178,7 +177,6 @@ def _policy(
     exec_mode: int = 0,
     config: str = "/nonexistent",
     table: ChainWidthTable = (),
-    verify_cap: str | None = None,
     w_table: WTable | None = None,
 ) -> DevicePolicy:
     return DevicePolicy(
@@ -193,7 +191,6 @@ def _policy(
         file_group=None,
         chain_width_table=table,
         device=_DEVICE,
-        verify_cap=verify_cap,
         w_table=w_table,
     )
 
@@ -594,11 +591,9 @@ def test_triton_policy_kernels_do_not_recompile_across_rounds(tmp_path) -> None:
     not current_platform().is_amd,
     reason="the verify cap bounds the verify floor in the Triton policy build (AMD)",
 )
-@pytest.mark.parametrize("source", ["env", "table"])
-def test_verify_cap_bounds_the_verify_floor(tmp_path, source: str) -> None:
-    """A batch size's verify cap (VERIFY_CAP, or a width table's, whose
-    widest entry per batch size folds into the cap) bounds its rounds'
-    verify floor, so a capped round sizes its work deltas for the width it
+def test_verify_cap_bounds_the_verify_floor(tmp_path) -> None:
+    """A batch size's verify cap (its width table row's widest entry) bounds
+    its rounds' verify floor, so a capped round sizes its work deltas for the width it
     verifies; an uncapped batch size keeps its floor. The CUDA build keeps
     its floor (its verify widths stay the full window)."""
     s = _HIGH
@@ -606,16 +601,14 @@ def test_verify_cap_bounds_the_verify_floor(tmp_path, source: str) -> None:
         str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
     )
     table = parse_w_table('{"step": 1024, "caps": {"2": [4]}}')
-    with envs.TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP.override("2:4"):
-        policy = _policy(
-            load_cost_data(str(tmp_path / "cost")),
-            topk=s.topk,
-            depth=s.depth,
-            verify=s.verify,
-            verify_cap=None if source == "env" else "",
-            w_table=None if source == "env" else table,
-        )
-    assert policy.base_verify_cap[:5] == [s.verify, s.verify, 4, 4, 4]
+    policy = _policy(
+        load_cost_data(str(tmp_path / "cost")),
+        topk=s.topk,
+        depth=s.depth,
+        verify=s.verify,
+        w_table=table,
+    )
+    assert policy.verify_cap[:5] == [s.verify, s.verify, 4, 4, 4]
     # A table constant per batch size needs no per-interval entries.
     assert policy.w_table_intervals == 0
     device = _DeviceDrafter(policy, 8)
@@ -659,10 +652,9 @@ def test_w_table_caps_per_context_interval(tmp_path) -> None:
         topk=s.topk,
         depth=s.depth,
         verify=s.verify,
-        verify_cap="",
         w_table=table,
     )
-    assert policy.base_verify_cap[:5] == [s.verify, s.verify, 8, 8, 8]
+    assert policy.verify_cap[:5] == [s.verify, s.verify, 8, 8, 8]
     assert policy.w_table_intervals == 3
     entries = policy._w_table.tolist()
     assert entries[1] == [s.verify] * 3
