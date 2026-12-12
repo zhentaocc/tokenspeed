@@ -479,6 +479,12 @@ def main(argv: list[str] | None = None) -> None:
         "default the server's (trees: every batch up to --max-bs, as "
         "serving them; chains: 80), larger batches measure eager rounds",
     )
+    parser.add_argument(
+        "--disable-replay-ssm",
+        action="store_true",
+        help="stage every verify position's recurrent state instead of "
+        "replaying the accepted tokens, as serving with --disable-replay-ssm",
+    )
     parser.add_argument("--context-step", type=int, default=64)
     parser.add_argument("--context-stop", type=int, default=8192)
     parser.add_argument(
@@ -528,7 +534,7 @@ def main(argv: list[str] | None = None) -> None:
             "--speculative-compute-intensity", args.compute_intensity,
             "--log-level", "warning", "--mamba-ssm-dtype", args.mamba_ssm_dtype,
             "--gpu-memory-utilization", str(args.gpu_memory_utilization),
-        ] + (
+        ] + (["--disable-replay-ssm"] if args.disable_replay_ssm else []) + (
             []
             if args.max_cudagraph_capture_size is None
             else ["--max-cudagraph-capture-size", str(args.max_cudagraph_capture_size)]
