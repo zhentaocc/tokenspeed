@@ -251,6 +251,177 @@ def _publish_verify_num_kernel(
     )
 
 
+# The online policy's fp64 state (``DevicePolicy(online=True)``): the
+# calibration's actual and predicted accepted length EMAs (minus the root),
+# the last tree round's predicted accepted length and cost id and whether its
+# verify is pending, then per cost id the accepted length and round time
+# EMAs and their sample count.
+(
+    _ON_ACTUAL,
+    _ON_PREDICTED,
+    _ON_PRED,
+    _ON_PRED_COST,
+    _ON_PENDING,
+    _ON_HEAD,
+) = range(6)
+_ON_PER_COST = 3
+# The host's round sample (``round_host``, pinned fp64): the last round's
+# milliseconds, whether it is a sample (a tree round followed by one at the
+# same batch size, no prefill) and its EMA weight.
+_ROUND_MS, _ROUND_VALID, _ROUND_ALPHA, _ROUND_HOST = range(4)
+# The calibration's EMA weight and range (actual over predicted accepted
+# length past the root).
+_KAPPA_ALPHA = 0.05
+_KAPPA_MIN, _KAPPA_MAX = 0.3, 1.5
+# Draft steps a compared decision (odd depths) commits to when it goes on.
+_ONLINE_DECISION_STEPS = 2
+
+
+@triton.jit
+def _online_stash_kernel(
+    state_ptr,
+    ranked_ptr,
+    online_ptr,
+    BATCH_SIZE: tl.constexpr,
+    VERIFY_NUM: tl.constexpr,
+    COST_ID: tl.constexpr,
+    ON_PRED: tl.constexpr,
+    ON_PRED_COST: tl.constexpr,
+    ON_PENDING: tl.constexpr,
+):
+    """After a tree round's ``select_verify``: its predicted accepted length
+    (the ranked prefix sum at its ``verify_num``, root included) and cost id,
+    pending until the next round's start books its verify."""
+    bs = tl.load(state_ptr + BATCH_SIZE)
+    if bs > 0:
+        verify_num = tl.maximum(tl.load(state_ptr + VERIFY_NUM), 1)
+        pred = tl.load(ranked_ptr + verify_num - 1).to(tl.float64)
+        tl.store(online_ptr + ON_PRED, pred)
+        cost_id = tl.load(state_ptr + COST_ID).to(tl.float64)
+        tl.store(online_ptr + ON_PRED_COST, cost_id)
+        tl.store(online_ptr + ON_PENDING, 1.0)
+
+
+@triton.jit
+def _online_begin_kernel(
+    state_ptr,
+    online_ptr,
+    round_host_ptr,
+    rate_host_ptr,
+    accepts_ptr,
+    cv1_ptr,
+    cd_ptr,
+    round_f64_ptr,
+    verify_f64_ptr,
+    num_intervals,
+    kappa_alpha,
+    kappa_min,
+    kappa_max,
+    decision_steps,
+    BATCH_SIZE: tl.constexpr,
+    COST_ID: tl.constexpr,
+    INTERVAL: tl.constexpr,
+    RANKED_COUNT: tl.constexpr,
+    ON_ACTUAL: tl.constexpr,
+    ON_PREDICTED: tl.constexpr,
+    ON_PRED: tl.constexpr,
+    ON_PRED_COST: tl.constexpr,
+    ON_PENDING: tl.constexpr,
+    ON_HEAD: tl.constexpr,
+    ON_PER_COST: tl.constexpr,
+    ROUND_MS: tl.constexpr,
+    ROUND_VALID: tl.constexpr,
+    ROUND_ALPHA: tl.constexpr,
+    TREE_DEPTH: tl.constexpr,
+    DEPTH_PAD: tl.constexpr,
+):
+    """After ``begin_round``: book the last tree round (its verified mean
+    accepted length ``accepts[:bs]`` against its prediction, and the host's
+    round time when ``round_host`` holds a sample) into the calibration and
+    its cost id's rate, mirrored to ``rate_host``; then rewrite this round's
+    thresholds with the rate ``R`` (accepted tokens per request per ms) and
+    the calibration ``kappa``:
+
+    * depth: ``round_f64`` makes the decide kernel's gain
+      ``kappa * (deltas[narrow] - deltas[0]) / (decision_steps * Cd)``
+      (async ratio 1) and every depth's threshold ``R``;
+    * verify: the round's ``verify_f64`` row ``R * Cv1 / kappa``, against
+      which ``select_verify`` compares ranked score gains per verify cost
+      ratio (``Cv / Cv1``), on this round's own scores (ranked count 0).
+    """
+    bs = tl.load(state_ptr + BATCH_SIZE)
+    live = bs > 0
+    pending = tl.load(online_ptr + ON_PENDING) > 0.5
+    valid = tl.load(round_host_ptr + ROUND_VALID, volatile=True) > 0.5
+    update = pending & valid & live
+    lengths = tl.zeros([1024], dtype=tl.float64)
+    for start in range(0, bs, 1024):
+        i = start + tl.arange(0, 1024)
+        lengths += tl.load(accepts_ptr + i, mask=i < bs, other=0.0).to(tl.float64)
+    actual = tl.sum(lengths) / tl.maximum(bs, 1).to(tl.float64)
+    pred = tl.load(online_ptr + ON_PRED)
+    cost = tl.load(online_ptr + ON_PRED_COST).to(tl.int32)
+    alpha = tl.load(round_host_ptr + ROUND_ALPHA, volatile=True)
+    ms = tl.load(round_host_ptr + ROUND_MS, volatile=True)
+    # The calibration: EMAs of the accepted length past the root.
+    old_actual = tl.load(online_ptr + ON_ACTUAL)
+    old_pred = tl.load(online_ptr + ON_PREDICTED)
+    first = old_pred <= 0.0
+    new_actual = tl.where(
+        first, actual - 1.0, old_actual + kappa_alpha * (actual - 1.0 - old_actual)
+    )
+    new_pred = tl.where(
+        first, pred - 1.0, old_pred + kappa_alpha * (pred - 1.0 - old_pred)
+    )
+    tl.store(online_ptr + ON_ACTUAL, new_actual, mask=update)
+    tl.store(online_ptr + ON_PREDICTED, new_pred, mask=update)
+    calib_actual = tl.where(update, new_actual, old_actual)
+    calib_pred = tl.where(update, new_pred, old_pred)
+    # The booked round's cost id's rate.
+    head = online_ptr + ON_HEAD + cost * ON_PER_COST
+    old_al = tl.load(head)
+    old_ms = tl.load(head + 1)
+    samples = tl.load(head + 2)
+    none = samples < 0.5
+    new_al = tl.where(none, actual, old_al + alpha * (actual - old_al))
+    new_ms = tl.where(none, ms, old_ms + alpha * (ms - old_ms))
+    tl.store(head, new_al, mask=update)
+    tl.store(head + 1, new_ms, mask=update)
+    tl.store(head + 2, samples + 1.0, mask=update)
+    # Write-through: the store reaches host memory, not only the device's caches.
+    tl.store(rate_host_ptr + cost, new_al / new_ms, mask=update, cache_modifier=".wt")
+    tl.store(online_ptr + ON_PENDING, 0.0)
+
+    # This round's thresholds, from its cost id's rate (0 before its first
+    # sample: the round drafts and verifies as far as it can).
+    cost_id = tl.load(state_ptr + COST_ID)
+    interval = tl.load(state_ptr + INTERVAL)
+    row = online_ptr + ON_HEAD + cost_id * ON_PER_COST
+    booked = update & (cost_id == cost)
+    row_al = tl.where(booked, new_al, tl.load(row))
+    row_ms = tl.where(booked, new_ms, tl.load(row + 1))
+    row_samples = tl.where(booked, samples + 1.0, tl.load(row + 2))
+    rate = tl.where(row_samples > 0.5, row_al / tl.maximum(row_ms, 1e-9), 0.0)
+    kappa = tl.where(
+        calib_pred > 0.02,
+        tl.minimum(tl.maximum(calib_actual / calib_pred, kappa_min), kappa_max),
+        1.0,
+    )
+    cell = cost_id.to(tl.int64) * num_intervals + interval
+    cd = tl.load(cd_ptr + cell)
+    cv1 = tl.load(cv1_ptr + cell)
+    tl.store(round_f64_ptr, decision_steps * cd, mask=live)
+    tl.store(round_f64_ptr + 1, kappa, mask=live)
+    d = tl.arange(0, DEPTH_PAD)
+    thresholds = tl.zeros([DEPTH_PAD], dtype=tl.float64) + rate
+    tl.store(round_f64_ptr + 2 + d, thresholds, mask=live & (d < TREE_DEPTH))
+    verify_row = verify_f64_ptr + ((bs - 1).to(tl.int64) * num_intervals + interval) * 2
+    threshold = rate * cv1 / kappa
+    tl.store(verify_row, threshold, mask=live)
+    tl.store(verify_row + 1, threshold, mask=live)
+    tl.store(state_ptr + RANKED_COUNT, 0, mask=live)
+
+
 _INT32_MAX = 2**31 - 1
 
 
@@ -659,6 +830,27 @@ def _build_tables(
     return _Tables(**{name: t.to(policy.device) for name, t in tables.items()})
 
 
+def _online_tables(
+    cost_data: dict[int, BatchCost], cost_batch_sizes: list[int], device: torch.device
+) -> tuple[list[int], torch.Tensor, torch.Tensor]:
+    """The online policy's cost tables: each live batch size's cost id (index
+    0..max_bs, ``_build_tables``' ids) and per (cost id, interval) the
+    target's one-row verify and the draft's widest step, in milliseconds
+    (float64 ``[costs, intervals]``; padded intervals repeat the last)."""
+    ids = {bs: i for i, bs in enumerate(dict.fromkeys(cost_batch_sizes[1:]))}
+    num_intervals = max(len(cost_data[bs].intervals) for bs in ids)
+    cv1 = torch.zeros((len(ids), num_intervals), dtype=torch.float64)
+    cd = torch.zeros((len(ids), num_intervals), dtype=torch.float64)
+    for bs, cost_id in ids.items():
+        intervals = cost_data[bs].intervals
+        for interval in range(num_intervals):
+            target, draft = intervals[min(interval, len(intervals) - 1)]
+            cv1[cost_id, interval] = target.value[0] / 1000.0
+            cd[cost_id, interval] = draft.value[-1] / 1000.0
+    cost_ids = [0] + [ids[bs] for bs in cost_batch_sizes[1:]]
+    return cost_ids, cv1.to(device), cd.to(device)
+
+
 def write_round_slots(
     slots: torch.Tensor,
     node_top_k: int,
@@ -732,8 +924,15 @@ class DevicePolicy:
         chain_width_table: ChainWidthTable,
         device: torch.device,
         w_table: WTable | None = None,
+        online: bool = False,
     ) -> None:
         self.chain = compute_intensity == "chain_intensity"
+        if online and (self.chain or w_table is not None or exec_mode != 0):
+            raise ValueError(
+                "the online EAGLE-Harness policy decides greedy tree rounds in exec "
+                "mode 0, without a verify width table"
+            )
+        self.online = online
         self.node_top_k = node_top_k
         self.tree_depth = tree_depth
         self.verify_num_limit = verify_num
@@ -837,6 +1036,8 @@ class DevicePolicy:
         )
         self.verify_host = torch.zeros((1,), dtype=torch.int64, pin_memory=True)
         self._verify_host_view = self.verify_host.numpy()
+        if online:
+            self._init_online(cost_data)
 
         self.past_verify_num = self._state[_PAST_VERIFY_NUM : _PAST_VERIFY_NUM + 1]
         self.widths = self._slots[_WIDTH_ROW]
@@ -849,6 +1050,103 @@ class DevicePolicy:
         # The last tree round's ranked score prefix sums and flat flag (acceptance curves).
         self.ranked = self._ranked
         self.flat = self._state[_FLAT : _FLAT + 1]
+
+    def _init_online(self, cost_data: dict[int, BatchCost]) -> None:
+        """The online policy's tables and state (``_online_begin_kernel``)."""
+        device = self.device
+        self.cost_ids, self._cv1_ms, self._cd_ms = _online_tables(
+            cost_data, self.cost_batch_size, device
+        )
+        self.num_costs = self._cv1_ms.shape[0]
+        self._online = torch.zeros(
+            (_ON_HEAD + _ON_PER_COST * self.num_costs,),
+            dtype=torch.float64,
+            device=device,
+        )
+        # Each live request's accepted length in the last verify (draft).
+        self.accepts = torch.zeros((self.max_bs,), dtype=torch.float32, device=device)
+        # The host's sample of the round the next begin_round books
+        # (``set_round_sample``), read by the device.
+        self.round_host = torch.zeros(
+            (_ROUND_HOST,), dtype=torch.float64, pin_memory=True
+        )
+        self._round_host_view = self.round_host.numpy()
+        # Each cost id's rate (accepted tokens per request per ms; 0: none
+        # yet), written by the device after each booked round.
+        self.rate_host = torch.zeros(
+            (self.num_costs,), dtype=torch.float64, pin_memory=True
+        )
+        self._rate_host_view = self.rate_host.numpy()
+
+    def set_round_sample(self, ms: float, valid: bool, alpha: float) -> None:
+        """On the host before the round's ``begin_round`` is enqueued: the
+        previous round's time from its start to this one's, whether it is a
+        sample (the previous round drafted a tree, and this round's batch is
+        that one's, decode-only), and its EMA weight. The device reads it
+        when the round begins; the host writes the next only after waiting
+        for this round's ``verify_num``, which follows."""
+        view = self._round_host_view
+        view[_ROUND_MS] = ms
+        view[_ROUND_ALPHA] = alpha
+        view[_ROUND_VALID] = 1.0 if valid else 0.0
+
+    def cancel_pending(self) -> None:
+        """A W=0 round follows the last tree round: its verify is booked by
+        no round (the next round's accepted lengths are the W=0 round's)."""
+        self._online[_ON_PENDING].fill_(0.0)
+
+    def rate(self, cost_id: int) -> float:
+        """The cost id's last published rate (0.0: none yet), from the
+        pinned mirror without a synchronization."""
+        return float(self._rate_host_view[cost_id])
+
+    def _online_begin(self) -> None:
+        t = self._tables
+        _online_begin_kernel[(1,)](
+            self._state,
+            self._online,
+            self.round_host,
+            self.rate_host,
+            self.accepts,
+            self._cv1_ms,
+            self._cd_ms,
+            self._round_f64,
+            t.verify_f64,
+            t.verify_f64.shape[1],
+            _KAPPA_ALPHA,
+            _KAPPA_MIN,
+            _KAPPA_MAX,
+            float(_ONLINE_DECISION_STEPS),
+            BATCH_SIZE=_BATCH_SIZE,
+            COST_ID=_COST_ID,
+            INTERVAL=_INTERVAL,
+            RANKED_COUNT=_RANKED_COUNT,
+            ON_ACTUAL=_ON_ACTUAL,
+            ON_PREDICTED=_ON_PREDICTED,
+            ON_PRED=_ON_PRED,
+            ON_PRED_COST=_ON_PRED_COST,
+            ON_PENDING=_ON_PENDING,
+            ON_HEAD=_ON_HEAD,
+            ON_PER_COST=_ON_PER_COST,
+            ROUND_MS=_ROUND_MS,
+            ROUND_VALID=_ROUND_VALID,
+            ROUND_ALPHA=_ROUND_ALPHA,
+            TREE_DEPTH=self.tree_depth,
+            DEPTH_PAD=triton.next_power_of_2(self.tree_depth),
+        )
+
+    def _online_stash(self) -> None:
+        _online_stash_kernel[(1,)](
+            self._state,
+            self._ranked,
+            self._online,
+            BATCH_SIZE=_BATCH_SIZE,
+            VERIFY_NUM=_VERIFY_NUM,
+            COST_ID=_COST_ID,
+            ON_PRED=_ON_PRED,
+            ON_PRED_COST=_ON_PRED_COST,
+            ON_PENDING=_ON_PENDING,
+        )
 
     def next_round(self, batch_size: int, cap_batch_size: int | None = None) -> None:
         """On the host before each round (its ``begin_round``) of
@@ -913,6 +1211,8 @@ class DevicePolicy:
             self.verify_num_limit,
             _MIN_VERIFY_COUNT,
         )
+        if self.online:
+            self._online_begin()
 
     def deltas_depth(self, depth: int) -> bool:
         """Whether depth ``depth``'s slot can ask for work deltas: a tree's
@@ -964,7 +1264,7 @@ class DevicePolicy:
                 depth,
                 self.node_top_k,
                 self.exec_mode,
-                _ASYNC_LAYER_RATIO,
+                1.0 if self.online else _ASYNC_LAYER_RATIO,
                 self.verify_num_limit,
                 _MIN_VERIFY_COUNT,
             )
@@ -1008,6 +1308,8 @@ class DevicePolicy:
         )
         if self.publishes_verify_num:
             self._publish_verify_num()
+        if self.online:
+            self._online_stash()
 
     def _publish_verify_num(self) -> None:
         _publish_verify_num_kernel[(1,)](
@@ -1035,6 +1337,18 @@ class DevicePolicy:
         self._publish_verify_num()
         torch.cuda.current_stream().synchronize()
         self._verify_host_view[0] = 0
+
+    def warm_up_online(self) -> None:
+        """Compile and load the online policy's kernels (Triton JIT kernels,
+        which ``begin_round`` and ``select_verify`` launch inside graph
+        captures) on the current stream with no round live
+        (``write_full_round``: they write no decision, and drop no booking but
+        a pending one)."""
+        if not self.online:
+            return
+        self._online_begin()
+        self._online_stash()
+        torch.cuda.current_stream().synchronize()
 
     def verify_ready(self) -> int | None:
         """The current tree round's ``verify_num``, from the pinned mirror
