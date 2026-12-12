@@ -873,6 +873,57 @@ def test_w0_rounds_verify_the_root_alone_and_drafting_resumes(
 
 
 @needs_host_chain
+@pytest.mark.parametrize("graphs", [False, True])
+@pytest.mark.parametrize("w0_ms, switches", [(0.1, True), (50.0, False)])
+@torch.inference_mode()
+def test_online_rounds_probe_w0_and_keep_the_faster_kind(
+    tmp_path, graphs, w0_ms, switches
+) -> None:
+    """With the online policy (W=0 from two requests, no table) rounds of
+    two requests draft first, booking their measured rate on the device;
+    after the first probe's W=0 rounds they stay W=0 when those took less
+    time per token than the drafting rounds' rate, and draft again when they
+    took longer."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    with envs.TOKENSPEED_EAGLE_HARNESS_POLICY.override(
+        "online"
+    ), envs.TOKENSPEED_EAGLE_HARNESS_ONLINE_W0_FROM.override(2):
+        rounds = _rounds(str(tmp_path), late=None, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    policy = drafter.policy
+    assert policy.online and drafter._w0_from == 2 and drafter._online is not None
+    if graphs:
+        rounds.capture((MAX_BS,))
+    now = [0.0]
+    drafter._online._clock = lambda: now[0]
+    cost_id = policy.cost_ids[2]
+    rng = random.Random(3)
+    slots = rng.sample(range(POOL), 2)
+    skips = []
+    for _ in range(24):
+        rounds.draft(2, rng, slots)
+        rounds.finish_round(2)
+        drafter.complete_round()
+        skip = drafter._skip_inputs
+        skips.append(skip)
+        if not skip:
+            assert 1 <= drafter._wait_verify_num() <= NODES
+        drafter.prepare_decode_graph_token_layout(
+            rounds.decode_ctx(2), actual_bs=2, padded_bs=2
+        )
+        # Drafting rounds take 10 ms (accepting ~16 tokens a request), W=0 ones ``w0_ms``.
+        now[0] += (w0_ms if skip else 10.0) / 1000.0
+    torch.cuda.synchronize()
+    assert policy.rate(cost_id) > 0.0
+    # 16 drafting rounds, then the first probe's 4 W=0 rounds.
+    assert skips[:20] == [False] * 16 + [True] * 4
+    assert skips[20:] == [switches] * 4
+    assert drafter._online._buckets[cost_id].w0 == switches
+
+
+@needs_host_chain
 @torch.inference_mode()
 def test_a_w0_prefill_round_keeps_the_decode_batchs_drafted_trees(
     tmp_path,
