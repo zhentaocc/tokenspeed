@@ -872,6 +872,19 @@ def test_w0_rounds_verify_the_root_alone_and_drafting_resumes(
     assert torch.equal(drafter.policy._hist, reference.drafter.policy._hist)
 
 
+@dataclass
+class _At:
+    """A GPU mark at a fake time (ms), passed at once."""
+
+    ms: float
+
+    def done(self) -> bool:
+        return True
+
+    def ms_to(self, later: _At) -> float:
+        return later.ms - self.ms
+
+
 @needs_host_chain
 @pytest.mark.parametrize("graphs", [False, True])
 @pytest.mark.parametrize("w0_ms, switches", [(0.1, True), (50.0, False)])
@@ -897,7 +910,7 @@ def test_online_rounds_probe_w0_and_keep_the_faster_kind(
     if graphs:
         rounds.capture((MAX_BS,))
     now = [0.0]
-    drafter._online._clock = lambda: now[0]
+    drafter._online._mark = lambda: _At(now[0])
     cost_id = policy.cost_ids[2]
     rng = random.Random(3)
     slots = rng.sample(range(POOL), 2)
@@ -914,7 +927,7 @@ def test_online_rounds_probe_w0_and_keep_the_faster_kind(
             rounds.decode_ctx(2), actual_bs=2, padded_bs=2
         )
         # Drafting rounds take 10 ms (accepting ~16 tokens a request), W=0 ones ``w0_ms``.
-        now[0] += (w0_ms if skip else 10.0) / 1000.0
+        now[0] += w0_ms if skip else 10.0
     torch.cuda.synchronize()
     assert policy.rate(cost_id) > 0.0
     # 16 drafting rounds, then the first probe's 4 W=0 rounds.
