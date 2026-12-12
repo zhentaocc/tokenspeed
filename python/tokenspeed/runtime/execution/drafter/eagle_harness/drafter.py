@@ -94,6 +94,9 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
     MeasurePolicy,
     verify_graph_widths,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.online_policy import (
+    OnlineRounds,
+)
 from tokenspeed.runtime.execution.drafter.eagle_harness.round_stats import (
     RoundStats,
 )
@@ -285,6 +288,8 @@ class EagleHarness(Eagle4):
         # where the verify width table's entry for the context is W=0.
         self._w0_from = 0
         self._w0_table: WTable | None = None
+        # The online policy's round timing and W=0 decisions (None: offline).
+        self._online: OnlineRounds | None = None
         # The next forward's inputs are a W=0 round's root-only trees.
         self._skip_inputs = False
         # The graph the forward replays drafted K/V only: its round is W=0.
@@ -525,6 +530,7 @@ class EagleHarness(Eagle4):
             file_group,
         )
         cost_data = first_rank_value(lambda: load_cost_data(cost_dir), file_group)
+        online = self._online_policy()
         if harness.compute_intensity == "chain_intensity":
             check_chain_cost_domain(
                 sorted(cost_data),
@@ -533,9 +539,18 @@ class EagleHarness(Eagle4):
                 cost_dir,
             )
         key = (harness.target, verify_num, gpu_arch(self.device), harness.data_path)
-        caps = first_rank_value(lambda: resolve_verify_caps(*key), file_group)
+        if online:
+            # Its rounds size their verify by the measured rate: no table.
+            caps = VerifyCaps(None, "online")
+        else:
+            caps = first_rank_value(lambda: resolve_verify_caps(*key), file_group)
         self._verify_caps = caps
-        if caps.w_table is not None:
+        if online:
+            logger.info(
+                "EAGLE-Harness online policy: depth, verify width and W=0 rounds "
+                "by the measured accepted tokens per ms"
+            )
+        elif caps.w_table is not None:
             logger.info(
                 "EAGLE-Harness verify width table (%s): step %d: %s",
                 caps.source,
@@ -574,7 +589,36 @@ class EagleHarness(Eagle4):
             device=self.device,
             file_group=file_group,
             w_table=caps.w_table,
+            online=online,
         )
+
+    def _online_policy(self) -> bool:
+        """Whether rounds take the online policy
+        (``TOKENSPEED_EAGLE_HARNESS_POLICY``): greedy tree rounds the host
+        launches, in exec mode 0, on one attention DP rank (else the offline
+        policy, with a warning)."""
+        mode = envs.TOKENSPEED_EAGLE_HARNESS_POLICY.get()
+        if mode not in ("offline", "online"):
+            raise ValueError(
+                f"TOKENSPEED_EAGLE_HARNESS_POLICY={mode!r}: offline or online"
+            )
+        if mode == "offline":
+            return False
+        harness = self.harness
+        if (
+            harness.compute_intensity == "chain_intensity"
+            or harness.exec_mode != 0
+            or harness.sampled_trees
+            or eagle_harness_device_chain_available()
+            or self.draft_model_runner.mapping.attn.dp_size > 1
+        ):
+            logger.warning(
+                "EAGLE-Harness online policy needs greedy tree rounds the host "
+                "launches (exec mode 0, no device chain, one attention DP rank); "
+                "running the offline policy"
+            )
+            return False
+        return True
 
     def _make_w0_from(self) -> int:
         """The live batch size from which rounds may be W=0 (0: none): the
@@ -589,6 +633,20 @@ class EagleHarness(Eagle4):
         caps = self._verify_caps
         table = caps.w_table if caps is not None else None
         self._w0_table = None
+        self._online = None
+        online = isinstance(self.policy, DevicePolicy) and self.policy.online
+        if online:
+            w0_from = max(envs.TOKENSPEED_EAGLE_HARNESS_ONLINE_W0_FROM.get(), 0)
+            if w0_from > 0 and self._verify_full_only():
+                logger.warning(
+                    "EAGLE-Harness online W=0 rounds need narrower verify graphs; "
+                    "running without them"
+                )
+                w0_from = 0
+            self._online = OnlineRounds(self.policy, w0_from)
+            if w0_from > 0:
+                logger.info("EAGLE-Harness online W=0 rounds from %d requests", w0_from)
+            return w0_from
         w0_from = table.w0_from if table is not None else 0
         if w0_from <= 0:
             return 0
@@ -706,6 +764,9 @@ class EagleHarness(Eagle4):
         self.tree_spec.draft_parent_buf[:bs].copy_(self.tree_spec.chain_parent)
 
         frontier = self._accepted_frontier(bs, draft_input)
+        if self._online is not None:
+            # The online policy books the verified tree's accepted lengths.
+            self.policy.accepts[:bs].copy_(draft_input.accept_lengths)
         if self._accept_stats is not None:
             path = self._sampling_backend.accepted_path(bs, self.spec_num_tokens)
             self._accept_stats.path[:bs].copy_(path)
@@ -893,6 +954,8 @@ class EagleHarness(Eagle4):
                 # The joined requests' mean, the rest at the decode batch's.
                 ctx_len = (bs * ctx_len + (joined - bs) * self._decode_ctx) // joined
             skip = kv_only or self._skip_round(joined, ctx_len)
+            if self._online is not None:
+                self._online.opened(bs, num_extends == 0, skip)
             if self._accept_stats is not None:
                 self._accept_stats.accepted(
                     bs, num_extends, self.policy.ranked, self.policy.flat
@@ -908,6 +971,8 @@ class EagleHarness(Eagle4):
                 line = self._round_stats.record(bs, width, num_extends > 0)
                 if line is not None:
                     logger.info(line)
+                    if self._online is not None:
+                        logger.info(f"EAGLE-Harness online: {self._online.summary()}")
                     if self._accept_stats is not None:
                         with allow_host_sync("acceptance curve log line"):
                             summary = self._accept_stats.summary()
@@ -928,6 +993,8 @@ class EagleHarness(Eagle4):
         context the requests generated is on the device alone), and the mean
         matches the table's context axis (the cost grows with the batch's
         K/V; one long request does not make a short batch draft)."""
+        if self._online is not None:
+            return self._online.w0(bs)
         table = self._w0_table
         return 0 < self._w0_from <= bs and table is not None and table.w0(bs, ctx_len)
 
@@ -1363,6 +1430,9 @@ class EagleHarness(Eagle4):
         with torch.cuda.stream(stream), self.attn_backend.override_num_extends(0):
             # Warm up on a full round, without the decisions whose state the rounds own.
             self.policy.write_full_round()
+            if isinstance(self.policy, DevicePolicy):
+                # Its depth 1 graph begins the round with the online kernels.
+                self.policy.warm_up_online()
             self._start_lanes(graph_bs)
             for depth in range(1, depths + 1):
                 self._draft_depth(graph_bs, lanes, depth, decide=False, chain=False)

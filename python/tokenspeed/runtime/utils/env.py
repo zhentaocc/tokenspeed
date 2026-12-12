@@ -352,6 +352,13 @@ class Envs:
     # EAGLE-Harness acceptance curves per verify width, logged with the round stats (0: off).
     # On, the drafter runs no verify width table unless TOKENSPEED_EAGLE_HARNESS_W_TABLE is set.
     TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS = EnvInt(0)
+    # EAGLE-Harness tree round policy: "offline" (the cost data's thresholds and
+    # the verify width table) or "online" (depth, verify width and W=0 rounds
+    # decided against the accepted tokens per millisecond measured while serving;
+    # no verify width table).
+    TOKENSPEED_EAGLE_HARNESS_POLICY = EnvStr("offline")
+    # Online policy: the live batch size from which rounds may be W=0 (0: never).
+    TOKENSPEED_EAGLE_HARNESS_ONLINE_W0_FROM = EnvInt(16)
     TOKENSPEED_PROFILER_DIR = EnvStr("/tmp")
     # torch.cuda sync-debug mode, always armed once serving starts (after
     # capture and tuning, which synchronize legitimately): "warn" reports
