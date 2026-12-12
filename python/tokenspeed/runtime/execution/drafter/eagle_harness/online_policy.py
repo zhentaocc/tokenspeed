@@ -39,7 +39,9 @@ current rate ``R = EMA(accepted) / EMA(round ms)``. On the device
   ranked prediction at its verify width;
 * ``R`` per cost data batch size, from the round times the host measures.
 
-This module's :class:`OnlineRounds` (host) times the rounds and decides W=0
+This module's :class:`OnlineRounds` (host) times the rounds on the GPU (an
+event at each round's start, read once the next one completed, without a
+synchronization) and decides W=0
 rounds (no draft, the root verified alone): a W=0 round's rate is
 ``1 / EMA(W=0 round ms)`` per request (one token each), against the drafting
 rounds' ``R``; the batch size's rounds go W=0 when that is higher (by a
@@ -48,9 +50,12 @@ hysteresis margin), and probe the other kind a few rounds every so often.
 
 from __future__ import annotations
 
-import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Protocol
+
+import torch
 
 from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (
     DevicePolicy,
@@ -70,6 +75,34 @@ _FIRST_W0_PROBE = 16
 _PROBE_ROUNDS = 4
 # A sample this many times its kind's EMA is an idle gap, not a round.
 _OUTLIER = 4.0
+# Round starts whose GPU time is not read yet, at most (older ones are dropped).
+_MAX_PENDING = 32
+
+
+class _Mark(Protocol):
+    """A point on the GPU stream: a round's start."""
+
+    def done(self) -> bool:
+        """Whether the GPU passed it (no synchronization)."""
+
+    def ms_to(self, later: _Mark) -> float:
+        """GPU milliseconds from it to ``later`` (both done)."""
+
+
+class _GpuMark:
+    """A timing event recorded on the current stream."""
+
+    __slots__ = ("event",)
+
+    def __init__(self) -> None:
+        self.event = torch.cuda.Event(enable_timing=True)
+        self.event.record()
+
+    def done(self) -> bool:
+        return self.event.query()
+
+    def ms_to(self, later: _GpuMark) -> float:
+        return self.event.elapsed_time(later.event)
 
 
 @dataclass
@@ -81,8 +114,8 @@ class _Bucket:
     # Probe rounds left (of the other kind) and rounds since the last probe.
     probe_left: int = 0
     since: int = 0
-    # EMA of the W=0 round milliseconds (0: none), and of the drafting
-    # rounds' (the outlier filter's; the device holds the rate's).
+    # EMAs of the W=0 and of the drafting round milliseconds (0: none; the
+    # device reads the drafting one for the rate).
     w0_ms: float = 0.0
     draft_ms: float = 0.0
     # The drafting rounds' rate when last read (accepted tokens per request per ms).
@@ -94,37 +127,46 @@ class _Opened:
     bs: int
     w0: bool
     probe: bool
-    time: float
+    decode_only: bool
+    mark: _Mark
 
 
 class OnlineRounds:
-    """The host side of the online policy: times each round from its open to
-    the next (the verify forward and the draft, with every overhead the cost
-    data misses), hands the device the drafting rounds' samples
-    (``DevicePolicy.set_round_sample``) and decides W=0 rounds per cost data
+    """The host side of the online policy: times each round on the GPU from
+    its start to the next round's (the draft and the verify forward, with
+    every overhead the cost data misses, and no host run-ahead), hands the
+    device the drafting rounds' time EMA (``DevicePolicy.set_round_ms``) and
+    whether each verify is an accepted length sample
+    (``DevicePolicy.set_round_sample``), and decides W=0 rounds per cost data
     batch size (``w0``).
 
-    A sample is a round followed by a decode-only round of the same batch
-    size; a W=0 round's needs a W=0 round both sides (the first verifies a
-    tree, the last's verify graph drafts). ``w0`` changes only in
-    ``opened``: the verify graph of the forward before a round
-    (``prepare_decode_graph_token_layout``) and the round agree.
+    A time sample is a round followed by a decode-only round of the same
+    batch size; a W=0 round's needs a W=0 round both sides (the first
+    verifies a tree, the last's verify graph drafts). The samples are read
+    once the GPU passed the next round's start (a round or two late).
+    ``w0`` changes only in ``opened``: the verify graph of the forward
+    before a round (``prepare_decode_graph_token_layout``) and the round
+    agree.
     """
 
     def __init__(
         self,
         policy: DevicePolicy,
         w0_from: int,
-        clock: Callable[[], float] = time.perf_counter,
+        mark: Callable[[], _Mark] = _GpuMark,
     ) -> None:
         self.policy = policy
         self.w0_from = w0_from
-        self._clock = clock
+        self._mark = mark
         self._buckets = [_Bucket() for _ in range(policy.num_costs)]
         self._last: _Opened | None = None
+        self._pending: deque[_Opened] = deque()
+
+    def _cost_id(self, bs: int) -> int:
+        return self.policy.cost_ids[min(bs, self.policy.max_bs)]
 
     def _bucket(self, bs: int) -> _Bucket:
-        return self._buckets[self.policy.cost_ids[min(bs, self.policy.max_bs)]]
+        return self._buckets[self._cost_id(bs)]
 
     def w0(self, bs: int) -> bool:
         """Whether the next round of ``bs`` live requests is W=0."""
@@ -136,31 +178,48 @@ class OnlineRounds:
     def opened(self, bs: int, decode_only: bool, w0: bool) -> None:
         """A round of ``bs`` requests opens (W=0 when ``w0``), after its
         forward (decode-only when ``decode_only``) and before its depth 1:
-        books the last round's time, then updates the batch size's W=0
-        decision."""
-        now = self._clock()
+        marks its start, books the round times the GPU finished, then
+        updates the batch size's W=0 decision."""
         last, policy = self._last, self.policy
         bucket = self._bucket(bs)
-        ms = (now - last.time) * 1000.0 if last is not None else 0.0
-        sample = last is not None and last.bs == bs and decode_only and ms > 0.0
-        alpha = _PROBE_ALPHA if last is not None and last.probe else _ALPHA
-        if sample and last.w0 and w0:
-            bucket.w0_ms = self._ema(bucket.w0_ms, ms, alpha)
         if w0:
             # No round books the last tree's verify: the next accepted lengths are W=0's.
             policy.cancel_pending()
         else:
-            draft = sample and not last.w0
-            if draft and bucket.draft_ms > 0.0 and ms > _OUTLIER * bucket.draft_ms:
-                draft = False
-            if draft:
-                bucket.draft_ms = self._ema(bucket.draft_ms, ms, alpha)
-            policy.set_round_sample(ms, draft, alpha)
+            policy.set_round_sample(
+                last is not None and last.bs == bs and decode_only,
+                _PROBE_ALPHA if last is not None and last.probe else _ALPHA,
+            )
         probe = bucket.probe_left > 0
-        self._last = _Opened(bs, w0, probe, now)
+        self._last = _Opened(bs, w0, probe, decode_only, self._mark())
+        self._pending.append(self._last)
+        self._book()
         if probe:
             bucket.probe_left -= 1
         self._decide(bucket, bs)
+
+    def _book(self) -> None:
+        """Books each round whose next round's start the GPU passed."""
+        pending = self._pending
+        while len(pending) >= 2 and pending[1].mark.done():
+            round_, after = pending.popleft(), pending[0]
+            if round_.bs != after.bs or not after.decode_only:
+                continue
+            ms = round_.mark.ms_to(after.mark)
+            if ms <= 0.0:
+                continue
+            bucket = self._bucket(round_.bs)
+            alpha = _PROBE_ALPHA if round_.probe else _ALPHA
+            if round_.w0:
+                if after.w0:
+                    bucket.w0_ms = self._ema(bucket.w0_ms, ms, alpha)
+                continue
+            draft_ms = self._ema(bucket.draft_ms, ms, alpha)
+            if draft_ms != bucket.draft_ms:
+                bucket.draft_ms = draft_ms
+                self.policy.set_round_ms(self._cost_id(round_.bs), draft_ms)
+        while len(pending) > _MAX_PENDING:
+            pending.popleft()
 
     @staticmethod
     def _ema(old: float, sample: float, alpha: float) -> float:
@@ -171,9 +230,7 @@ class OnlineRounds:
         return old + alpha * (sample - old)
 
     def _decide(self, bucket: _Bucket, bs: int) -> None:
-        bucket.rate = self.policy.rate(
-            self.policy.cost_ids[min(bs, self.policy.max_bs)]
-        )
+        bucket.rate = self.policy.rate(self._cost_id(bs))
         if bucket.w0_ms > 0.0 and bucket.rate > 0.0:
             gain = 1.0 / bucket.w0_ms / bucket.rate
             if (not bucket.w0 and gain > 1.0 + _HYSTERESIS) or (

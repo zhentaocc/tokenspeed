@@ -21,7 +21,7 @@
 
 """EAGLE-Harness online policy: the device thresholds from the measured rate
 and calibration (AMD's host-launched rounds), and the host's round timing
-and W=0 decisions on a fake clock."""
+and W=0 decisions on fake GPU marks."""
 
 from __future__ import annotations
 
@@ -195,11 +195,12 @@ def test_online_books_the_rate_and_calibration(online) -> None:
     rounds = _Rounds(online, 4)
     rounds.run(2)
     pred = online._online[device_policy._ON_PRED].item()
-    # The verify accepted 3 tokens per request in 10 ms.
-    online.accepts[:2].fill_(3.0)
-    online.set_round_sample(10.0, True, 0.1)
-    rounds.run(2)
+    # The verify accepted 3 tokens per request, the rounds take 10 ms.
     cost_id = online.cost_ids[2]
+    online.accepts[:2].fill_(3.0)
+    online.set_round_sample(True, 0.1)
+    online.set_round_ms(cost_id, 10.0)
+    rounds.run(2)
     rate = 3.0 / 10.0
     assert online.rate(cost_id) == pytest.approx(rate)
     kappa = min(max(2.0 / (pred - 1.0), 0.3), 1.5)
@@ -213,12 +214,12 @@ def test_online_books_the_rate_and_calibration(online) -> None:
     assert online._state[device_policy._RANKED_COUNT].item() > 0
     # No sample: nothing booked, the pending round dropped.
     online.accepts[:2].fill_(9.0)
-    online.set_round_sample(1.0, False, 0.1)
+    online.set_round_sample(False, 0.1)
     rounds.run(2)
     assert online.rate(cost_id) == pytest.approx(rate)
     # A W=0 round cancels the pending booking.
     online.cancel_pending()
-    online.set_round_sample(1.0, True, 0.1)
+    online.set_round_sample(True, 0.1)
     rounds.run(2)
     assert online.rate(cost_id) == pytest.approx(rate)
 
@@ -228,10 +229,27 @@ def test_online_higher_rate_drafts_and_verifies_less(online) -> None:
     rounds.run(2)
     online.accepts[:2].fill_(3.0)
     # A high rate: one more pair of steps (0.8 tokens) or 4 more nodes pay too little.
-    online.set_round_sample(0.05, True, 1.0)
+    online.set_round_sample(True, 1.0)
+    online.set_round_ms(online.cost_ids[2], 0.05)
     low_depth, low_verify = rounds.run(2)
     assert low_depth < _DEPTH - 1
     assert low_verify < _VERIFY
+
+
+def test_online_rounds_time_the_rounds_on_the_gpu(online) -> None:
+    """The default marks are GPU events: a round's time is the GPU's from its
+    start to the next's (a sleeping kernel here), read without a
+    synchronization once the GPU passed the next start."""
+    rounds = OnlineRounds(online, 0)
+    for _ in range(3):
+        rounds.opened(2, True, False)
+        torch.cuda._sleep(20_000_000)
+    torch.cuda.synchronize()
+    rounds.opened(2, True, False)
+    cost_id = online.cost_ids[2]
+    ms = rounds._buckets[cost_id].draft_ms
+    assert ms > 0.0
+    assert online.ms_host[cost_id].item() == ms
 
 
 class _FakePolicy:
@@ -244,25 +262,47 @@ class _FakePolicy:
         self.cost_ids = [0] + [0 if b < 16 else 1 for b in range(1, 65)]
         self.cost_batch_size = [0] + [8 if b < 16 else 32 for b in range(1, 65)]
         self.rates = [0.0, 0.0]
-        self.samples: list[tuple[float, bool, float]] = []
+        self.samples: list[tuple[bool, float]] = []
+        self.ms = [0.0, 0.0]
         self.cancelled = 0
 
     def rate(self, cost_id: int) -> float:
         return self.rates[cost_id]
 
-    def set_round_sample(self, ms: float, valid: bool, alpha: float) -> None:
-        self.samples.append((ms, valid, alpha))
+    def set_round_sample(self, valid: bool, alpha: float) -> None:
+        self.samples.append((valid, alpha))
+
+    def set_round_ms(self, cost_id: int, ms: float) -> None:
+        self.ms[cost_id] = ms
 
     def cancel_pending(self) -> None:
         self.cancelled += 1
 
 
+class _Mark:
+    def __init__(self, ms: float) -> None:
+        self.ms = ms
+        self.passed = True
+
+    def done(self) -> bool:
+        return self.passed
+
+    def ms_to(self, later: _Mark) -> float:
+        return later.ms - self.ms
+
+
 class _Clock:
+    """GPU marks at a fake time (ms) the test advances, passed at once."""
+
     def __init__(self) -> None:
         self.now = 0.0
+        self.passed = True
+        self.marks: list[_Mark] = []
 
-    def __call__(self) -> float:
-        return self.now
+    def __call__(self) -> _Mark:
+        self.marks.append(_Mark(self.now))
+        self.marks[-1].passed = self.passed
+        return self.marks[-1]
 
 
 def _serve(rounds: OnlineRounds, clock: _Clock, bs: int, n: int, *, draft_ms, w0_ms):
@@ -272,7 +312,7 @@ def _serve(rounds: OnlineRounds, clock: _Clock, bs: int, n: int, *, draft_ms, w0
         w0 = rounds.w0(bs)
         rounds.opened(bs, True, w0)
         kinds.append(w0)
-        clock.now += (w0_ms if w0 else draft_ms) / 1000.0
+        clock.now += w0_ms if w0 else draft_ms
     return kinds
 
 
@@ -283,9 +323,9 @@ def test_w0_probe_switches_when_it_is_faster() -> None:
     policy.rates[1] = 0.3
     kinds = _serve(rounds, clock, 32, 16, draft_ms=10.0, w0_ms=2.0)
     assert not any(kinds)
-    # Drafting samples are valid from the second round.
-    assert [valid for _, valid, _ in policy.samples] == [False] + [True] * 15
-    assert policy.samples[1][0] == pytest.approx(10.0)
+    # Accepted length samples from the second round; its time is the first's.
+    assert [valid for valid, _ in policy.samples] == [False] + [True] * 15
+    assert policy.ms[1] == pytest.approx(10.0)
     # The first W=0 probe (4 rounds) measures it, then the rounds stay W=0.
     kinds = _serve(rounds, clock, 32, 8, draft_ms=10.0, w0_ms=2.0)
     assert all(kinds)
@@ -317,19 +357,40 @@ def test_w0_needs_the_batch_size_and_decode_samples() -> None:
     policy.samples.clear()
     # A prefill forward or a batch size change is no sample.
     for bs, decode_only in ((8, False), (9, True), (9, True)):
-        clock.now += 0.01
+        clock.now += 10.0
         rounds.opened(bs, decode_only, False)
-    assert [valid for _, valid, _ in policy.samples] == [False, False, True]
+    assert [valid for valid, _ in policy.samples] == [False, False, True]
 
 
 def test_round_time_outliers_are_dropped() -> None:
     policy, clock = _FakePolicy(), _Clock()
     rounds = OnlineRounds(policy, 16, clock)
     _serve(rounds, clock, 32, 4, draft_ms=10.0, w0_ms=2.0)
-    clock.now += 1.0  # an idle second
+    clock.now += 1000.0  # an idle second
     rounds.opened(32, True, False)
-    assert policy.samples[-1][1] is False
     assert rounds._buckets[1].draft_ms == pytest.approx(10.0)
+    assert policy.ms[1] == pytest.approx(10.0)
+
+
+def test_round_times_wait_for_the_gpu() -> None:
+    """A round's time is booked once the GPU passed the next round's start."""
+    policy, clock = _FakePolicy(), _Clock()
+    rounds = OnlineRounds(policy, 16, clock)
+    _serve(rounds, clock, 32, 2, draft_ms=10.0, w0_ms=2.0)
+    assert policy.ms[1] == pytest.approx(10.0)
+    clock.passed = False
+    rounds.opened(32, True, False)
+    clock.now += 30.0
+    rounds.opened(32, True, False)
+    # The GPU has not passed the third start: the second round waits.
+    assert len(rounds._pending) == 3
+    for mark in clock.marks:
+        mark.passed = True
+    clock.passed = True
+    clock.now += 10.0
+    rounds.opened(32, True, False)
+    # Then the second (10 ms), third (30 ms) and fourth (10 ms) book in order.
+    assert policy.ms[1] == pytest.approx(12.0 + 0.1 * (10.0 - 12.0))
 
 
 def test_online_module_constants() -> None:
