@@ -35,8 +35,6 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (  # noqa: E402
-    AUTO_CAP_EPOCH_ROUNDS,
-    AUTO_CAP_PRIOR,
     MEASURED_W_TABLES,
     RUN_DIR_W_TABLE,
     VerifyCaps,
@@ -49,11 +47,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (  # 
 )
 
 QWEN = ("qwen3_5_text", 5120, 64)
-_ENV = (
-    "TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP",
-    "TOKENSPEED_EAGLE_HARNESS_AUTO_CAP",
-    "TOKENSPEED_EAGLE_HARNESS_W_TABLE",
-)
+_ENV = ("TOKENSPEED_EAGLE_HARNESS_W_TABLE",)
 _TABLE = '{"step": 1024, "caps": {"16": [8, 16], "4": [16, 4]}}'
 
 
@@ -130,15 +124,13 @@ def test_measured_target_runs_its_table() -> None:
     table = MEASURED_W_TABLES[(*QWEN, 16, "gfx950")]
     assert [table.cap(bs, 0, 16) for bs in (1, 16, 23, 24, 256)] == [16, 16, 16, 8, 8]
     assert table.cap(24, 64 * 1024, 16) == 8
-    assert resolve_verify_caps(QWEN, 16, "gfx950") == VerifyCaps(
-        "", 0, "", "measured", table
-    )
+    assert resolve_verify_caps(QWEN, 16, "gfx950") == VerifyCaps(table, "measured")
 
 
 def test_run_dir_table_overrides_the_measured(tmp_path) -> None:
     assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path)).source == "measured"
     (tmp_path / RUN_DIR_W_TABLE).write_text(_TABLE)
-    want = VerifyCaps("", 0, "", "run_dir", parse_w_table(_TABLE))
+    want = VerifyCaps(parse_w_table(_TABLE), "run_dir")
     assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path)) == want
     # Any target, measured or not.
     assert resolve_verify_caps(("llama", 1, 1), 16, "", str(tmp_path)) == want
@@ -155,34 +147,12 @@ def test_run_dir_table_overrides_the_measured(tmp_path) -> None:
         (QWEN, 16, "gfx942"),  # another GPU
     ],
 )
-def test_unmeasured_target_runs_auto_caps_from_the_prior(target, window, arch) -> None:
-    assert resolve_verify_caps(target, window, arch) == VerifyCaps(
-        "", AUTO_CAP_EPOCH_ROUNDS, AUTO_CAP_PRIOR, "auto"
-    )
+def test_unmeasured_target_runs_no_cap(target, window, arch) -> None:
+    assert resolve_verify_caps(target, window, arch) == VerifyCaps(None, "none")
 
 
-def test_unknown_target_runs_no_caps() -> None:
-    assert resolve_verify_caps((), 16, "gfx950") == VerifyCaps("", 0, "", "none")
-
-
-def test_environment_overrides_the_default(monkeypatch) -> None:
-    monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP", "16:4")
-    assert resolve_verify_caps(QWEN, 16, "gfx950") == VerifyCaps("16:4", 0, "", "env")
-    monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_AUTO_CAP", "64")
-    assert resolve_verify_caps(("llama", 1, 1), 16, "") == VerifyCaps(
-        "16:4", 64, "", "env"
-    )
-    # Automatic caps alone start from the prior; with caps set, from them.
-    monkeypatch.delenv("TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP")
-    assert resolve_verify_caps(QWEN, 16, "gfx950") == VerifyCaps(
-        "", 64, AUTO_CAP_PRIOR, "env"
-    )
-    monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP", "")
-    assert resolve_verify_caps(QWEN, 16, "gfx950") == VerifyCaps("", 64, "", "env")
-    # Automatic caps off, no cap: the measured caps do not apply either.
-    monkeypatch.delenv("TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP")
-    monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_AUTO_CAP", "0")
-    assert resolve_verify_caps(QWEN, 16, "gfx950") == VerifyCaps("", 0, "", "env")
+def test_unknown_target_runs_no_cap() -> None:
+    assert resolve_verify_caps((), 16, "gfx950") == VerifyCaps(None, "none")
 
 
 def test_environment_table(monkeypatch, tmp_path) -> None:
@@ -191,23 +161,18 @@ def test_environment_table(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE", _TABLE)
     # The environment's table beats the run directory's and the measured one.
     assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path)) == VerifyCaps(
-        "", 0, "", "env", table
+        table, "env"
     )
-    # With caps, both apply; automatic caps start from no prior then.
-    monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP", "64:4")
-    monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_AUTO_CAP", "16")
-    assert resolve_verify_caps(QWEN, 16, "gfx950") == VerifyCaps(
-        "64:4", 16, "", "env", table
-    )
-    monkeypatch.delenv("TOKENSPEED_EAGLE_HARNESS_VERIFY_CAP")
-    assert resolve_verify_caps(QWEN, 16, "gfx950") == VerifyCaps(
-        "", 16, "", "env", table
-    )
-    # W_TABLE="" (calibration): no table, no cap, and no default either.
-    monkeypatch.delenv("TOKENSPEED_EAGLE_HARNESS_AUTO_CAP")
+    # A table file's path.
+    path = tmp_path / "other.json"
+    path.write_text(_TABLE)
+    monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE", str(path))
+    assert resolve_verify_caps(("llama", 1, 1), 16, "") == VerifyCaps(table, "env")
+    # W_TABLE="" (calibration): no table, not even the run directory's or the
+    # measured one.
     monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE", "")
     assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path)) == VerifyCaps(
-        "", 0, "", "env"
+        None, "env"
     )
     monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE", "{bad")
     with pytest.raises(ValueError):
