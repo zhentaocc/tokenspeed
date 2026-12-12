@@ -65,3 +65,16 @@ def test_skips_unclean_rounds():
     # A flat round counts, but not in the curve.
     stats.accepted(3, 0, ranked, torch.ones(1, dtype=torch.int32))
     assert stats.summary() == "bs4 w4 0r flat 1"
+
+
+def test_w0_rounds_book_time_at_width_1_and_no_curve():
+    stats = _stats()
+    flat = torch.zeros(1, dtype=torch.int32)
+    stats.open_round(2, extends=False)
+    # A W=0 round's tree (the root alone) is verified on the one-row graph.
+    stats.verify_width(1)
+    stats.path[:2] = torch.tensor([[0] + [-1] * 7, [8] + [-1] * 7], dtype=torch.int32)
+    stats.accepted(2, 0, torch.ones(8), flat)
+    stats.open_round(2, extends=False)
+    text = stats.summary()
+    assert text.startswith("bs2 w1 1r ") and text.endswith("ms")
