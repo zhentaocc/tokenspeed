@@ -681,6 +681,15 @@ def test_w_table_caps_per_context_interval(tmp_path) -> None:
     assert publish(2, 9, 12) == 8  # past the cost data: its last interval
     assert publish(1, 0, 12) == 12  # an uncapped batch size
     assert publish(4, 0, 6) == 6  # never wider than the round's own
+    # A prefill-only round of one request joining a batch: the joined
+    # batch's entry; its history books the capped width in its own row.
+    policy.next_round(1, 2)
+    assert publish(1, 0, 12) == 4
+    assert int(policy._hist[0, -1]) == 4
+    policy.next_round(1, 1000)  # past the policy's batches: its largest
+    assert int(policy._cap_batch_size.item()) == policy.max_bs
+    policy.next_round(1)
+    assert publish(1, 0, 12) == 12
 
 
 @pytest.mark.parametrize("sampled", [False, True])

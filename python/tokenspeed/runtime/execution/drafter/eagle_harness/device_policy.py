@@ -207,6 +207,7 @@ def _publish_verify_num_kernel(
     device_rounds_ptr,
     verify_host_ptr,
     cap_ptr,
+    cap_batch_size_ptr,
     w_table_ptr,
     w_table_intervals,
     hist_ptr,
@@ -216,22 +217,25 @@ def _publish_verify_num_kernel(
     INTERVAL: tl.constexpr,
     VERIFY_TAG_SHIFT: tl.constexpr,
 ):
-    """Caps the round's ``verify_num`` at its batch size's ``cap`` and, with
-    a verify width table (``w_table_intervals`` > 0 columns per batch size),
-    at its (batch size, context interval) entry (the batch's verify history
+    """Caps the round's ``verify_num`` at its cap batch size's ``cap``
+    (``cap_batch_size``, 0: the round's own batch size) and, with a verify
+    width table (``w_table_intervals`` > 0 columns per batch size), at its
+    (cap batch size, context interval) entry (the batch's verify history
     books the capped width, which sizes its next draft budgets), then stores
     it tagged with its ``begin_round`` count into the pinned host word the
     host polls."""
     bs = tl.load(state_ptr + BATCH_SIZE)
     verify_num = tl.load(state_ptr + VERIFY_NUM)
     if bs > 0:
-        cap = tl.load(cap_ptr + bs)
+        cap_bs = tl.load(cap_batch_size_ptr)
+        cap_bs = tl.where(cap_bs > 0, cap_bs, bs)
+        cap = tl.load(cap_ptr + cap_bs)
         if w_table_intervals > 0:
             interval = tl.maximum(tl.load(state_ptr + INTERVAL), 0)
             column = tl.minimum(interval, w_table_intervals - 1)
             cap = tl.minimum(
                 cap,
-                tl.load(w_table_ptr + bs.to(tl.int64) * w_table_intervals + column),
+                tl.load(w_table_ptr + cap_bs.to(tl.int64) * w_table_intervals + column),
             )
         if verify_num > cap:
             verify_num = cap
@@ -793,6 +797,10 @@ class DevicePolicy:
         self._state = torch.tensor(state, dtype=torch.int32, device=device)
         self._hist = hist.to(device=device, dtype=torch.int32)
         self._verify_cap = torch.tensor(verify_cap, dtype=torch.int32, device=device)
+        # The batch size whose caps the round's verify takes (0: its own;
+        # ``next_round``), and its value as last written (on the host).
+        self._cap_batch_size = torch.zeros((1,), dtype=torch.int32, device=device)
+        self._cap_batch_size_host = 0
         self._w_table = torch.tensor(
             w_caps or [[verify_num]], dtype=torch.int32, device=device
         )
@@ -842,16 +850,25 @@ class DevicePolicy:
         self.ranked = self._ranked
         self.flat = self._state[_FLAT : _FLAT + 1]
 
-    def next_round(self, batch_size: int) -> None:
+    def next_round(self, batch_size: int, cap_batch_size: int | None = None) -> None:
         """On the host before each round (its ``begin_round``) of
         ``batch_size`` requests (0: none): counts it, and in exec mode 1 reads
         the benchmark's batch size at its first round past one request, which
-        a batch cut may read. A load is enqueued on the current stream, the
-        rounds' stream.
+        a batch cut may read. Its verify takes the caps of ``cap_batch_size``
+        requests (None: its own): a prefill-only round's requests join a
+        decode batch, whose next verify reads their trees. A load or cap
+        batch size write (on change) is enqueued on the current stream,
+        which every later round's publish follows.
 
         Raises:
             FileNotFoundError: Exec mode 1's benchmark config is missing then.
         """
+        cap_bs = 0
+        if cap_batch_size is not None and cap_batch_size != batch_size:
+            cap_bs = min(cap_batch_size, self.max_bs)
+        if cap_bs != self._cap_batch_size_host:
+            self._cap_batch_size.fill_(cap_bs)
+            self._cap_batch_size_host = cap_bs
         if self._benchmark_pending and batch_size > 1:
             benchmark_batch_size = first_rank_value(
                 self._benchmark_batch_size, self.file_group
@@ -998,6 +1015,7 @@ class DevicePolicy:
             self._device_rounds,
             self.verify_host,
             self._verify_cap,
+            self._cap_batch_size,
             self._w_table,
             self.w_table_intervals,
             self._hist,
