@@ -223,9 +223,15 @@ class EagleHarness(Eagle4):
         # What _round["live_rows"] and ["sampled"] hold (written on change).
         self._live_rows = 0
         self._live_sampled = False
-        # The request pool rows of the last round opened, whose verify_num
-        # the policy publishes (the rows' trees of earlier rounds keep theirs).
+        # The request pool rows whose trees the next verify reads: the last
+        # decode round's, joined by the prefill-only rounds since (whose
+        # requests join that batch).
         self._round_slots: frozenset[int] = frozenset()
+        # The widest verify_num of the rounds since that decode round but the
+        # last (0: none), which the last round's mirror no longer holds.
+        self._carried_verify_num = 0
+        # Whether a tree round ran yet, which published a verify_num.
+        self._round_published = False
         # Recorded behind each depth the host launches (index 0: before depth 1).
         self._depth_done: list[torch.cuda.Event] = []
         # Runs a depth's decision beside its forward, which reads none of its outputs.
@@ -712,7 +718,7 @@ class EagleHarness(Eagle4):
         flag (on change)."""
         if graph_bs is not None:
             self._check_round_graphs(bs, graph_bs)
-        self._round_slots = frozenset(self.input_buffers.req_pool_indices_host[:bs])
+        self._join_round_slots(bs, num_extends)
         measurement = self.measurement
         if measurement is not None:
             if num_extends > 0:
@@ -721,6 +727,7 @@ class EagleHarness(Eagle4):
                 measurement.record_verify(bs)
         else:
             self.policy.next_round(bs)
+            self._round_published = True
             if self._round_stats is not None:
                 width = chain_table_width(self.harness.chain_width_table, bs)
                 line = self._round_stats.record(bs, width, num_extends > 0)
@@ -733,6 +740,29 @@ class EagleHarness(Eagle4):
         if self._round_sampled != self._live_sampled:
             state["sampled"].fill_(self._round_sampled)
             self._live_sampled = self._round_sampled
+
+    def _join_round_slots(self, bs: int, num_extends: int) -> None:
+        """Before the round opens (its policy round not counted yet): the
+        request rows the next verify reads. A decode (or mixed) round drafts
+        every request's tree, so its rows replace them. A prefill-only round's
+        requests join the decode batch, whose trees an earlier round drafted:
+        its rows add to them, and that round's ``verify_num``, which this
+        round's publish overwrites, is read first (the next forward's verify
+        would wait for it anyway) and carried."""
+        slots = frozenset(self.input_buffers.req_pool_indices_host[:bs])
+        if num_extends < bs:
+            self._round_slots = slots
+            self._carried_verify_num = 0
+            return
+        self._round_slots |= slots
+        if (
+            self.measurement is None
+            and self._round_published
+            and len(self.decode_graph_query_capacities(1)) > 1
+        ):
+            self._carried_verify_num = max(
+                self._carried_verify_num, self._wait_verify_num()
+            )
 
     def _check_round_graphs(self, bs: int, graph_bs: int) -> None:
         """Refuse a round of ``bs`` requests on padded batch ``graph_bs`` that
@@ -845,17 +875,18 @@ class EagleHarness(Eagle4):
         request's ``verify_num`` nodes, which the round's finalize (run by
         ``complete_round``, before this) mirrors to the host. The state
         backends learn the rows per request, which their commit reads. The
-        mirror holds the last round's alone: a batch with a request that
-        round did not draft for (another request's prefill ran it, or a
-        retraction restore or remote prefill put its tree back since)
-        verifies its older trees at the full window."""
+        mirror holds the last round's alone: a batch a prefill-only round
+        joined verifies at the wider of its and the decode round's before it
+        (``_join_round_slots``), and a batch with a request none of those
+        rounds drafted for (or whose tree a retraction restore or remote
+        prefill put back since) verifies the full window."""
         capacities = self.decode_graph_query_capacities(padded_bs)
         if len(capacities) == 1:
             return capacities[0]
         if self._round_slots.issuperset(
             self.input_buffers.req_pool_indices_host[:actual_bs]
         ):
-            verify_num = self._wait_verify_num()
+            verify_num = max(self._carried_verify_num, self._wait_verify_num())
             rows = next(c for c in capacities if c >= padded_bs * verify_num)
             if self._round_stats is not None:
                 self._round_stats.record_verify(verify_num, rows // padded_bs)

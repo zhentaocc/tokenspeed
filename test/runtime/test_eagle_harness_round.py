@@ -37,7 +37,7 @@ import os
 import random
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pytest  # noqa: E402
@@ -875,6 +875,45 @@ def test_landed_remote_candidates_verify_the_full_window(tmp_path) -> None:
         rounds.decode_ctx(1), actual_bs=1, padded_bs=1
     )
     assert width == NODES
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_a_batch_a_prefill_joined_verifies_at_both_rounds_widths(tmp_path) -> None:
+    """A prefill-only round's request joins the decode batch whose trees the
+    round before drafted, and its publish overwrites that round's
+    ``verify_num``: the joined batch verifies at the wider of the two rounds'
+    widths (not the full window, nor the prefill round's alone)."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    rng = random.Random(3)
+    verify_nums = []
+    for slot, num_extends in ((0, 0), (1, 1)):
+        rounds.draft(1, rng, slots=[slot])
+        ctx = replace(rounds.decode_ctx(1), num_extends=num_extends)
+        drafter.prepare_round_sampling([SamplingParams(temperature=0.0)])
+        drafter.finish_round(ctx, rounds.graph_bs(1))
+        drafter.complete_round()
+        verify_nums.append(int(drafter.policy.verify_num.item()))
+    capacities = drafter.decode_graph_query_capacities(2)
+    assert len(capacities) > 1
+    rounds.buffers.req_pool_indices_host = (0, 1)
+    rows = drafter.prepare_decode_graph_token_layout(
+        rounds.decode_ctx(2), actual_bs=2, padded_bs=2
+    )
+    assert rows == next(c for c in capacities if c >= 2 * max(verify_nums))
+    # A decode round drafts every request's tree: the prefill's slot drops.
+    rounds.draft(1, rng, slots=[0])
+    rounds.finish_round(1)
+    drafter.complete_round()
+    rounds.buffers.req_pool_indices_host = (0, 1)
+    rows = drafter.prepare_decode_graph_token_layout(
+        rounds.decode_ctx(2), actual_bs=2, padded_bs=2
+    )
+    assert rows == capacities[-1]
 
 
 def test_verify_cap_parses_per_batch_size() -> None:
