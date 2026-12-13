@@ -165,12 +165,17 @@ def test_online_tables_follow_the_cost_ids(tmp_path) -> None:
     _write_cost_dir(str(tmp_path), (1, 4))
     cost = load_cost_data(str(tmp_path / "cost"))
     nearest = [0] + [min(cost, key=lambda m: (abs(m - b), -m)) for b in range(1, 9)]
-    ids, cv1, cd = device_policy._online_tables(cost, nearest, torch.device("cpu"))
+    tables = device_policy._online_tables(cost, nearest, _VERIFY, torch.device("cpu"))
     # Batch sizes 1, 2 read bs_1; 3 and up bs_4 (the larger on a tie).
-    assert ids[1:] == [0, 0, 1, 1, 1, 1, 1, 1]
+    assert tables.cost_ids[1:] == [0, 0, 1, 1, 1, 1, 1, 1]
     target, draft = cost[4].intervals[1]
-    assert cv1[1, 1].item() == pytest.approx(target.value[0] / 1000)
-    assert cd[1, 1].item() == pytest.approx(draft.value[-1] / 1000)
+    assert tables.cv1[1, 1].item() == pytest.approx(target.value[0] / 1000)
+    assert tables.cd[1, 1].item() == pytest.approx(draft.value[-1] / 1000)
+    # Each verify width costs the narrowest measured width (1, 4, 8, 16) holding it.
+    measured = [0, 1, 1, 1, 2, 2, 2, 2] + [3] * 8
+    assert tables.cv[1, 1].tolist() == pytest.approx(
+        [target.value[k] / 1000 for k in measured]
+    )
 
 
 def test_online_rounds_draft_everything_before_a_rate(online) -> None:
@@ -189,6 +194,33 @@ def test_online_rounds_draft_everything_before_a_rate(online) -> None:
     assert online._online[device_policy._ON_PENDING].item() == 1.0
     pred = online._online[device_policy._ON_PRED].item()
     assert pred == pytest.approx(online.ranked[_VERIFY - 1].item())
+    # Its cost data prediction, under its round id (0).
+    assert online.predicted(0) == (
+        last_depth,
+        pytest.approx(online._cd_ms[cost_id, 0].item()),
+        pytest.approx(online._cv_ms[cost_id, 0, _VERIFY - 1].item()),
+    )
+    assert online.predicted(1) is None
+
+
+def test_online_cost_prediction_follows_the_round_id(online) -> None:
+    rounds = _Rounds(online, 4)
+    online.set_round_id(device_policy._COST_ROWS + 5)
+    last_depth, verify_num = rounds.run(2)
+    cost_id = online.cost_ids[2]
+    assert online.predicted(5) is None
+    assert online.predicted(device_policy._COST_ROWS + 5) == (
+        last_depth,
+        pytest.approx(online._cd_ms[cost_id, 0].item()),
+        pytest.approx(online._cv_ms[cost_id, 0, verify_num - 1].item()),
+    )
+    # The next tree round (a W=0 round between takes no id) keeps the row of
+    # the last; an id no round ran has none.
+    online.set_round_id(device_policy._COST_ROWS + 6)
+    rounds.run(2)
+    assert online.predicted(device_policy._COST_ROWS + 5) is not None
+    assert online.predicted(device_policy._COST_ROWS + 6) is not None
+    assert online.predicted(device_policy._COST_ROWS + 7) is None
 
 
 def test_online_books_the_rate_and_calibration(online) -> None:
@@ -210,6 +242,15 @@ def test_online_books_the_rate_and_calibration(online) -> None:
     cv1 = online._cv1_ms[cost_id, 0].item()
     row = online._tables.verify_f64[1, 0].tolist()
     assert row == pytest.approx([rate * cv1 / kappa] * 2)
+    # The cost scales multiply the draft step and the verify milliseconds.
+    online.set_cost_scale(cost_id, 2.0, 3.0)
+    online.set_round_sample(False, 0.1)
+    rounds.run(2)
+    f64 = online._round_f64.cpu()
+    assert f64[0].item() == pytest.approx(2 * 2.0 * online._cd_ms[cost_id, 0].item())
+    row = online._tables.verify_f64[1, 0].tolist()
+    assert row == pytest.approx([rate * cv1 * 3.0 / kappa] * 2)
+    online.set_cost_scale(cost_id, 1.0, 1.0)
     # The thresholds size the round on its own scores.
     assert online._state[device_policy._RANKED_COUNT].item() > 0
     # No sample: nothing booked, the pending round dropped.
@@ -265,6 +306,10 @@ class _FakePolicy:
         self.samples: list[tuple[bool, float]] = []
         self.ms = [0.0, 0.0]
         self.cancelled = 0
+        self.round_ids: list[int] = []
+        # Cost data predictions by round id: (last depth, step ms, verify ms).
+        self.predictions: dict[int, tuple[int, float, float]] = {}
+        self.scales = [(1.0, 1.0), (1.0, 1.0)]
 
     def rate(self, cost_id: int) -> float:
         return self.rates[cost_id]
@@ -277,6 +322,15 @@ class _FakePolicy:
 
     def cancel_pending(self) -> None:
         self.cancelled += 1
+
+    def set_round_id(self, round_id: int) -> None:
+        self.round_ids.append(round_id)
+
+    def predicted(self, round_id: int) -> tuple[int, float, float] | None:
+        return self.predictions.get(round_id)
+
+    def set_cost_scale(self, cost_id: int, draft: float, verify: float) -> None:
+        self.scales[cost_id] = (draft, verify)
 
 
 class _Mark:
@@ -346,6 +400,118 @@ def test_w0_probe_keeps_drafting_when_slower() -> None:
     assert 0 < kinds.count(True) <= 2 * 4
     assert not rounds._buckets[1].w0
     assert rounds._buckets[1].w0_ms == pytest.approx(5.0)
+    # It lost by far (0.3 / 0.2 - 1 > _DOMINANT): the period doubles, and
+    # after the second such probe the probes back off to the longest.
+    assert rounds._buckets[1].period == 2 * online_policy._PROBE_PERIOD
+    kinds = _serve(rounds, clock, 32, 200, draft_ms=10.0, w0_ms=5.0)
+    assert 0 < kinds.count(True) <= 4
+    assert rounds._buckets[1].period == online_policy._MAX_PROBE_PERIOD
+    kinds = _serve(rounds, clock, 32, 1000, draft_ms=10.0, w0_ms=5.0)
+    assert not any(kinds)
+
+
+def test_w0_probes_back_off_while_they_lose() -> None:
+    policy, clock = _FakePolicy(), _Clock()
+    rounds = OnlineRounds(policy, 16, clock)
+    # W=0: 1 / 3.6 ms = 0.278/ms, 7% below drafting's 0.3/ms: no switch,
+    # and not by far: each losing probe doubles the period.
+    policy.rates[1] = 0.3
+    bucket = rounds._buckets[1]
+    periods = []
+    for _ in range(4):
+        _serve(rounds, clock, 32, bucket.period + 8, draft_ms=10.0, w0_ms=3.6)
+        periods.append(bucket.period)
+    assert not bucket.w0
+    assert periods == [128, 256, 512, 1024]
+    # W=0 gets faster: the next probe switches, and the period restarts.
+    for _ in range(1024):
+        _serve(rounds, clock, 32, 1, draft_ms=10.0, w0_ms=2.0)
+        if bucket.w0:
+            break
+    assert bucket.w0
+    assert bucket.switches == 1
+    assert bucket.period == online_policy._PROBE_PERIOD
+
+
+def _fit_rounds(rounds, policy, clock, samples):
+    """Drafting rounds of 32 requests taking ``ms`` with the cost data
+    prediction (depth, step ms, verify ms) of each sample."""
+    for depth, step_ms, verify_ms, ms in samples:
+        policy.predictions[rounds._round_id] = (depth, step_ms, verify_ms)
+        rounds.opened(32, True, False)
+        clock.now += ms
+    rounds.opened(32, True, False)
+
+
+def _cost_samples(n: int):
+    """Rounds of 3 to 11 depths and verify widths 4 to 16 (8 to 20 ms of cost
+    data) whose time is 6 ms + 3 x the draft steps' + 1.5 x the verify's."""
+    out = []
+    for i in range(n):
+        depth = 3 + (i * 7) % 9
+        verify_ms = (8.0, 12.0, 20.0)[(i * 5) % 3]
+        out.append((depth, 0.4, verify_ms, 6.0 + 3.0 * depth * 0.4 + 1.5 * verify_ms))
+    return out
+
+
+def test_cost_fit_scales_draft_steps_and_verify_apart() -> None:
+    policy, clock = _FakePolicy(), _Clock()
+    rounds = OnlineRounds(policy, 0, clock, cost="fit")
+    _fit_rounds(rounds, policy, clock, _cost_samples(400))
+    draft, verify = policy.scales[1]
+    # The ridge pulls the slopes a little toward the ratio (~2.1).
+    assert draft == pytest.approx(3.0, rel=0.1)
+    assert verify == pytest.approx(1.5, rel=0.05)
+    assert policy.ms[1] > 0.0
+
+
+def test_cost_fit_takes_the_ratio_for_correlated_costs() -> None:
+    policy, clock = _FakePolicy(), _Clock()
+    rounds = OnlineRounds(policy, 0, clock, cost="fit")
+    # Deeper trees verify wider: verify ms = 5 x the draft steps' ms.
+    samples = [
+        (d, 0.4, 2.0 * d, 6.0 + 3.0 * 0.4 * d + 1.5 * 2.0 * d)
+        for d in (3 + (i * 7) % 9 for i in range(400))
+    ]
+    _fit_rounds(rounds, policy, clock, samples)
+    draft, verify = policy.scales[1]
+    assert draft == verify == pytest.approx(rounds._buckets[1].fit.ratio())
+
+
+def test_cost_scales_wait_for_samples() -> None:
+    policy, clock = _FakePolicy(), _Clock()
+    rounds = OnlineRounds(policy, 0, clock, cost="ratio")
+    samples = _cost_samples(online_policy._COST_WARM)
+    _fit_rounds(rounds, policy, clock, samples[:-1])
+    assert policy.scales[1] == (1.0, 1.0)
+    _fit_rounds(rounds, policy, clock, samples[-1:])
+    assert policy.scales[1] != (1.0, 1.0)
+
+
+def test_cost_ratio_scales_both_alike() -> None:
+    policy, clock = _FakePolicy(), _Clock()
+    rounds = OnlineRounds(policy, 0, clock, cost="ratio")
+    samples = _cost_samples(400)
+    _fit_rounds(rounds, policy, clock, samples)
+    draft, verify = policy.scales[1]
+    measured = sum(ms for *_, ms in samples)
+    predicted = sum(d * s + v for d, s, v, _ in samples)
+    assert draft == verify == pytest.approx(measured / predicted, rel=0.05)
+
+
+def test_cost_scale_off_and_without_predictions() -> None:
+    policy, clock = _FakePolicy(), _Clock()
+    rounds = OnlineRounds(policy, 0, clock, cost="off")
+    _fit_rounds(rounds, policy, clock, _cost_samples(100))
+    assert policy.scales[1] == (1.0, 1.0)
+    # No prediction booked (the stash did not run): no scale either.
+    policy, clock = _FakePolicy(), _Clock()
+    rounds = OnlineRounds(policy, 0, clock, cost="fit")
+    _serve(rounds, clock, 32, 100, draft_ms=10.0, w0_ms=2.0)
+    assert policy.scales[1] == (1.0, 1.0)
+    assert policy.round_ids == list(range(100))
+    with pytest.raises(ValueError, match="cost"):
+        OnlineRounds(policy, 0, clock, cost="bogus")
 
 
 def test_w0_needs_the_batch_size_and_decode_samples() -> None:
@@ -397,3 +563,6 @@ def test_online_module_constants() -> None:
     # The probes are shorter than the period between them.
     assert online_policy._PROBE_ROUNDS < online_policy._FIRST_W0_PROBE
     assert online_policy._PROBE_ROUNDS < online_policy._PROBE_PERIOD
+    assert online_policy._PROBE_PERIOD <= online_policy._MAX_PROBE_PERIOD
+    # The rounds whose prediction is not booked yet keep their rows.
+    assert online_policy._MAX_PENDING < device_policy._COST_ROWS
