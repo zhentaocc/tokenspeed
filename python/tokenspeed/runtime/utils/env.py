@@ -357,6 +357,11 @@ class Envs:
     TOKENSPEED_EAGLE_HARNESS_POLICY = EnvStr("offline")
     # Online policy: the live batch size from which rounds may be W=0 (0: never).
     TOKENSPEED_EAGLE_HARNESS_ONLINE_W0_FROM = EnvInt(16)
+    # Online policy: how the cost data's draft step and verify milliseconds
+    # become the measured ones (the rate's unit): "fit" (slopes of the round
+    # times on their cost data prediction), "ratio" (measured over predicted
+    # round time, both) or "off".
+    TOKENSPEED_EAGLE_HARNESS_ONLINE_COST = EnvStr("fit")
     TOKENSPEED_PROFILER_DIR = EnvStr("/tmp")
     # torch.cuda sync-debug mode, always armed once serving starts (after
     # capture and tuning, which synchronize legitimately): "warn" reports
