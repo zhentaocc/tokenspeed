@@ -177,6 +177,21 @@ if platform.is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
         supports_gluon_mm_a16w16_decode_weight_gfx950 as _supports_decode_weight,
     )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm_np2 import (
+        gluon_mm_a16w16_np2_gfx950_mm as _mm_a16w16_np2_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm_np2 import (
+        supports_gluon_mm_a16w16_np2_gfx950 as _supports_mm_a16w16_np2,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm_streamk8w import (
+        gluon_mm_a16w16_streamk8w_gfx950_mm as _mm_a16w16_streamk8w_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm_streamk8w import (
+        gluon_mm_a16w16_streamk8w_num_counters_gfx950 as _mm_a16w16_streamk8w_counters,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm_streamk8w import (
+        supports_gluon_mm_a16w16_streamk8w_gfx950 as _supports_mm_a16w16_streamk8w,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.pipelined import (
         compile_gluon_mm_a16w16_pipelined_gfx950 as _compile_mm_a16w16_pipelined,
     )
@@ -188,15 +203,6 @@ if platform.is_amd:
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.pipelined import (
         supports_gluon_mm_a16w16_pipelined_weight_gfx950 as _supports_pipelined_weight,
-    )
-    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm_streamk8w import (
-        gluon_mm_a16w16_streamk8w_gfx950_mm as _mm_a16w16_streamk8w_impl,
-    )
-    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm_streamk8w import (
-        gluon_mm_a16w16_streamk8w_num_counters_gfx950 as _mm_a16w16_streamk8w_counters,
-    )
-    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm_streamk8w import (
-        supports_gluon_mm_a16w16_streamk8w_gfx950 as _supports_mm_a16w16_streamk8w,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.skinny import (
         compile_gluon_mm_a16w16_skinny_gfx950 as _compile_mm_a16w16_skinny,
@@ -588,6 +594,43 @@ if platform.is_amd:
             device=A.device,
         )
         output = _mm_a16w16_streamk8w_impl(A, B, out=out, counters=counters)
+        if alpha is not None:
+            output.mul_(alpha.to(device=output.device, dtype=output.dtype))
+        return output
+
+    @register_kernel(
+        "gemm",
+        "mm",
+        name="gluon_mm_a16w16_np2_gfx950",
+        solution="gluon",
+        capability=_GFX950_CAPABILITY,
+        signatures=_DENSE16_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits={
+            "mnk_problem_filter": frozenset({_supports_mm_a16w16_np2}),
+            # The kernel takes K and N as the row strides.
+            "a_contiguous": frozenset({True}),
+            "b_contiguous": frozenset({True}),
+            "out_contiguous": frozenset({True}),
+            "b_layout": frozenset({"NK"}),
+            "out_dtype": frozenset({torch.bfloat16}),
+        },
+    )
+    def gluon_mm_a16w16_np2_gfx950(
+        A: torch.Tensor,
+        B: torch.Tensor,
+        A_scales: torch.Tensor | None,
+        B_scales: torch.Tensor | None,
+        out_dtype: torch.dtype,
+        *,
+        alpha: torch.Tensor | None,
+        block_size: list[int] | None,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Opt-in (TOKENSPEED_GLUON_NP2=1) GEMM with 80- or 144-wide weight
+        tiles for the measured shapes where it beats tuned hipBLASLt."""
+        _validate_dense16_mm_arguments(A_scales, B_scales, block_size)
+        output = _mm_a16w16_np2_impl(A, B, out=out)
         if alpha is not None:
             output.mul_(alpha.to(device=output.device, dtype=output.dtype))
         return output

@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Correctness of the research 3-stage, Stream-K and persistent Gluon GEMMs (gfx950)."""
+"""Correctness of the research 3-stage, Stream-K, persistent and np2 Gluon GEMMs (gfx950)."""
 
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ if not is_cdna4():
         allow_module_level=True,
     )
 
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16 import mm_np2  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm_3stage import (  # noqa: E402
     config_fits as gl3_config_fits,
 )
@@ -355,3 +356,140 @@ def test_persistent_row_count_does_not_recompile() -> None:
     with assert_no_triton_compile(gluon_mm_a16w16_persistent_gfx950):
         for m in (16, 33, 100, 128, 200):
             run(m)
+
+
+@pytest.mark.parametrize(
+    "mnk,cfg",
+    [
+        # (BM, BN0, BN1, BK, WM, WN, NS, XCDS, SPLIT_K, PREFETCH)
+        pytest.param((256, 1152, 1024), (256, 128, 16, 64, 4, 1, 3), id="144"),
+        pytest.param((100, 1104, 1024), (128, 128, 16, 64, 4, 1, 4), id="144-ragged"),
+        pytest.param((200, 1008, 2048), (256, 128, 16, 64, 8, 1, 3), id="144-8w"),
+        pytest.param((130, 1008, 1024), (128, 128, 32, 64, 2, 2, 2), id="160-2x2"),
+        pytest.param((40, 608, 1024), (64, 64, 16, 128, 4, 1, 3), id="80"),
+        pytest.param((20, 640, 2048), (32, 64, 32, 128, 2, 2, 3), id="96-bm32"),
+        pytest.param((300, 1024, 1024), (128, 128, 0, 64, 4, 1, 3), id="pow2"),
+        pytest.param(
+            (100, 1104, 2048), (64, 64, 16, 128, 4, 1, 2, 8, 2), id="80-splitk2"
+        ),
+        pytest.param(
+            (64, 640, 2048), (64, 128, 32, 64, 4, 1, 3, 8, 4), id="160-splitk4"
+        ),
+        pytest.param(
+            (256, 1152, 1024),
+            (256, 128, 16, 64, 4, 1, 3, 8, 1, 1),
+            id="144-lds-prefetch",
+        ),
+        pytest.param(
+            (100, 1104, 1024),
+            (128, 128, 32, 32, 4, 1, 4, 1, 1, 1),
+            id="160-bk32-prefetch-noremap",
+        ),
+    ],
+)
+def test_np2_matches_reference(mnk, cfg) -> None:
+    torch.manual_seed(0)
+    m, n, k = mnk
+    cfg = mm_np2.Np2Config(*cfg)
+    assert mm_np2.config_fits(cfg, m, n, k)
+    a, w, ref = _inputs(m, n, k)
+    c = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    # Run twice: split-K must zero its FP32 partials on every launch.
+    for _ in range(2):
+        c.fill_(float("nan"))
+        mm_np2.launch_gluon_mm_a16w16_np2_gfx950(a, w, c, cfg)
+        torch.testing.assert_close(c, ref, atol=_ATOL, rtol=_RTOL)
+
+
+def test_np2_row_count_does_not_recompile() -> None:
+    """M is a runtime argument: no recompile across M."""
+    torch.manual_seed(0)
+    n, k = 1104, 1024
+    cfg = mm_np2.Np2Config(128, 128, 16, 64, 4, 1, 3)
+    w = torch.randn((n, k), device="cuda", dtype=torch.bfloat16)
+
+    def run(m: int) -> None:
+        a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+        mm_np2.launch_gluon_mm_a16w16_np2_gfx950(a, w, None, cfg)
+
+    run(64)
+    with assert_no_triton_compile(mm_np2.gluon_mm_a16w16_np2_gfx950):
+        for m in (16, 33, 100, 128, 200):
+            run(m)
+
+
+def test_np2_config_fits_rejects() -> None:
+    cfg = mm_np2.Np2Config(128, 128, 16, 64, 4, 1, 3)
+    assert mm_np2.config_fits(cfg, 256, 16480, 5120)
+    assert not mm_np2.config_fits(cfg, 256, 16488, 5120)  # N not 16-aligned
+    assert not mm_np2.config_fits(cfg, 256, 16480, 5104)  # K not BK-aligned
+    assert not mm_np2.config_fits(cfg._replace(block_n1=48), 256, 16480, 5120)
+    assert not mm_np2.config_fits(cfg._replace(num_stages=6), 256, 16480, 5120)
+    assert not mm_np2.config_fits(
+        cfg._replace(prefetch=1, num_stages=2), 256, 16480, 5120
+    )
+
+
+def test_np2_rejects_strided_operands() -> None:
+    cfg = mm_np2.Np2Config(64, 64, 16, 128, 4, 1, 3)
+    a = torch.randn((32, 2048), device="cuda", dtype=torch.bfloat16)
+    w = torch.randn((640, 1024), device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="contiguous"):
+        mm_np2.launch_gluon_mm_a16w16_np2_gfx950(a[:, :1024], w, None, cfg)
+    out = torch.empty((640, 32), device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="contiguous"):
+        mm_np2.launch_gluon_mm_a16w16_np2_gfx950(
+            a[:, :1024].contiguous(), w, out.t(), cfg
+        )
+
+
+@pytest.mark.parametrize("m,width", [(16, None), (64, 80), (240, 144)])
+def test_np2_registered_mm(monkeypatch, m: int, width: int | None) -> None:
+    """Through gemm.mm(): np2 takes its measured rows only when enabled."""
+    from tokenspeed_kernel.ops.gemm import mm
+    from tokenspeed_kernel.registry import KernelRegistry
+
+    torch.manual_seed(0)
+    n, k = 16480, 5120
+    a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+    w = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.02
+    ref = a.float() @ w.float().t()
+    launched = []
+    launch = mm_np2.launch_gluon_mm_a16w16_np2_gfx950
+
+    def spy(*args, **kwargs):
+        launched.append(args[3].block_n)
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(mm_np2, "launch_gluon_mm_a16w16_np2_gfx950", spy)
+    for enabled in (False, True):
+        monkeypatch.setattr(mm_np2, "_ENABLED", enabled)
+        # Selections are cached per problem; the filter reads _ENABLED.
+        KernelRegistry.get().clear_cache()
+        launched.clear()
+        out = mm(a, w)
+        torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=2e-2)
+        assert launched == ([width] if enabled and width else [])
+        # A row-strided activation stays off np2.
+        wide = torch.randn((m, 2 * k), device="cuda", dtype=torch.bfloat16)
+        launched.clear()
+        mm(wide[:, :k], w)
+        assert launched == []
+    KernelRegistry.get().clear_cache()
+
+
+def test_np2_routing_table() -> None:
+    sel = mm_np2.select_gluon_mm_a16w16_np2_gfx950
+    gdn_in = (16480, 5120)
+    assert sel(16, *gdn_in) is None
+    assert sel(17, *gdn_in).block_n == 80
+    assert sel(64, *gdn_in).block_n == 80
+    assert sel(65, *gdn_in) is None
+    assert sel(224, *gdn_in) is None
+    assert sel(240, *gdn_in).block_n == 144
+    assert sel(257, *gdn_in) is None
+    assert sel(64, 34816, 5120) is None
+    for (n, k), rows in mm_np2._CONFIGS.items():
+        for lo, hi, cfg in rows:
+            assert mm_np2.config_fits(cfg, lo, n, k)
+            assert mm_np2.config_fits(cfg, hi, n, k)

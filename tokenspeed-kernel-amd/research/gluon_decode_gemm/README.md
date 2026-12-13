@@ -26,6 +26,7 @@ cache) under HIP-graph replay.
 | `bench_flydsl.py` | FlyDSL `gemm_a16w16_gfx950` config sweep next to default hipBLASLt (needs a FlyDSL source checkout). |
 | `stress_gemm.py` | Repeat-launch correctness stress. It catches split-K and Stream-K counter races. |
 | `bench_sk8w.py` | Sweep or fixed configs of the 8-wave hybrid Stream-K kernel (`mm_streamk8w.py`) next to hipBLASLt (`--tuned-file CSV` for the tuned rows). |
+| `bench_np2.py` | Sweep (`--sweep`) or fixed configs of the np2-tile kernel (`mm_np2.py`) next to tuned hipBLASLt and the 8-wave Stream-K kernel (`--sk8w`). |
 | `bench_dp_tail.py` | Prototype of "full rounds of 256 tiles + split-K tail" built from two launches of the 3-stage kernel. |
 | `gl3_best_cfgs.json`, `sk_best_cfgs.json`, `pers_best_cfgs.json` | Best config per (shape, M), in `--cfgs` format. |
 
@@ -434,6 +435,25 @@ per piece is 8-15 µs on top of the K work. That is why the skinny shapes
 (o, down, M <= 128) stay 20-50% behind hipBLASLt's narrower tiles.
 `select_gluon_mm_a16w16_streamk8w_gfx950` holds that one measured range; the
 gemm registry routes it only with `TOKENSPEED_GLUON_STREAMK8W=1`.
+
+## np2 tiles (mm_np2.py)
+
+`mm_np2.py` builds 80-, 144- and 160-wide weight tiles from two power-of-two
+sub-tiles (64 + 16, 128 + 16, 128 + 32). Each sub-tile has its own
+direct-to-LDS ring (K-only padding) and accumulator, and both share one A
+fragment. MFMA is 16x16x32, warps are [4, 1] or [8, 1] along M, and split-K is
+optional. `bench_np2.py --sweep` times it against tuned hipBLASLt and the
+8-wave Stream-K kernel. Three-run medians beat tuned hipBLASLt only on gdn_in:
+
+| rows | config | np2 µs | tuned µs |
+|---|---|---|---|
+| 64 | 64x80 [4,1] BK128 NS3 | 35.1 | 35.5-35.9 |
+| 240 | 128x144 [4,1] BK64 NS4 | 60.9 | 78.2 (tuned-file gap) |
+| 256 | 128x144 [4,1] BK64 NS4 | 61.4 | 62.9 |
+
+gate_up at 256 rows (256x144 [8,1]) stays about 3% behind. With
+`TOKENSPEED_GLUON_NP2=1` the gemm registry routes gdn_in rows 17-64 and 225-256
+to `select_gluon_mm_a16w16_np2_gfx950`.
 
 ## Next step
 
