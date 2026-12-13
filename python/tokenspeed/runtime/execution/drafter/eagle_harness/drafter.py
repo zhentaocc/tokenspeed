@@ -643,7 +643,11 @@ class EagleHarness(Eagle4):
                     "running without them"
                 )
                 w0_from = 0
-            self._online = OnlineRounds(self.policy, w0_from)
+            self._online = OnlineRounds(
+                self.policy,
+                w0_from,
+                cost=envs.TOKENSPEED_EAGLE_HARNESS_ONLINE_COST.get(),
+            )
             if w0_from > 0:
                 logger.info("EAGLE-Harness online W=0 rounds from %d requests", w0_from)
             return w0_from
