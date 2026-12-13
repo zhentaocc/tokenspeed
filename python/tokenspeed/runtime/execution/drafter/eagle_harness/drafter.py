@@ -530,7 +530,8 @@ class EagleHarness(Eagle4):
             file_group,
         )
         cost_data = first_rank_value(lambda: load_cost_data(cost_dir), file_group)
-        online = self._online_policy()
+        mode = self._policy_mode()
+        online, hybrid = mode != "offline", mode == "hybrid"
         if harness.compute_intensity == "chain_intensity":
             check_chain_cost_domain(
                 sorted(cost_data),
@@ -539,16 +540,29 @@ class EagleHarness(Eagle4):
                 cost_dir,
             )
         key = (harness.target, verify_num, gpu_arch(self.device), harness.data_path)
-        if online:
+        if online and not hybrid:
             # Its rounds size their verify by the measured rate: no table.
             caps = VerifyCaps(None, "online")
         else:
             caps = first_rank_value(lambda: resolve_verify_caps(*key), file_group)
         self._verify_caps = caps
-        if online:
+        if online and not hybrid:
             logger.info(
                 "EAGLE-Harness online policy: depth, verify width and W=0 rounds "
                 "by the measured accepted tokens per ms"
+            )
+        elif hybrid:
+            table = caps.w_table
+            logger.info(
+                "EAGLE-Harness hybrid policy: W=0 rounds by the measured accepted "
+                "tokens per ms, drafting rounds as offline; verify width table "
+                "(%s, W=0 entries cap as the row below): %s",
+                caps.source,
+                (
+                    f"step {table.step}: {table.summary()}"
+                    if table is not None
+                    else "none"
+                ),
             )
         elif caps.w_table is not None:
             logger.info(
@@ -590,20 +604,22 @@ class EagleHarness(Eagle4):
             file_group=file_group,
             w_table=caps.w_table,
             online=online,
+            hybrid=hybrid,
         )
 
-    def _online_policy(self) -> bool:
-        """Whether rounds take the online policy
-        (``TOKENSPEED_EAGLE_HARNESS_POLICY``): greedy tree rounds the host
-        launches, in exec mode 0, on one attention DP rank (else the offline
-        policy, with a warning)."""
+    def _policy_mode(self) -> str:
+        """The rounds' policy (``TOKENSPEED_EAGLE_HARNESS_POLICY``):
+        "offline", or "online" or "hybrid" (the online one's W=0 rounds,
+        drafting rounds as offline) where the host launches greedy tree
+        rounds in exec mode 0 on one attention DP rank (else "offline", with
+        a warning)."""
         mode = envs.TOKENSPEED_EAGLE_HARNESS_POLICY.get()
-        if mode not in ("offline", "online"):
+        if mode not in ("offline", "online", "hybrid"):
             raise ValueError(
-                f"TOKENSPEED_EAGLE_HARNESS_POLICY={mode!r}: offline or online"
+                f"TOKENSPEED_EAGLE_HARNESS_POLICY={mode!r}: offline, online or hybrid"
             )
         if mode == "offline":
-            return False
+            return mode
         harness = self.harness
         if (
             harness.compute_intensity == "chain_intensity"
@@ -613,12 +629,13 @@ class EagleHarness(Eagle4):
             or self.draft_model_runner.mapping.attn.dp_size > 1
         ):
             logger.warning(
-                "EAGLE-Harness online policy needs greedy tree rounds the host "
+                "EAGLE-Harness %s policy needs greedy tree rounds the host "
                 "launches (exec mode 0, no device chain, one attention DP rank); "
-                "running the offline policy"
+                "running the offline policy",
+                mode,
             )
-            return False
-        return True
+            return "offline"
+        return mode
 
     def _make_w0_from(self) -> int:
         """The live batch size from which rounds may be W=0 (0: none): the
@@ -646,7 +663,12 @@ class EagleHarness(Eagle4):
             self._online = OnlineRounds(
                 self.policy,
                 w0_from,
-                cost=envs.TOKENSPEED_EAGLE_HARNESS_ONLINE_COST.get(),
+                # The hybrid policy's thresholds are the cost data's own.
+                cost=(
+                    "off"
+                    if self.policy.hybrid
+                    else envs.TOKENSPEED_EAGLE_HARNESS_ONLINE_COST.get()
+                ),
             )
             if w0_from > 0:
                 logger.info("EAGLE-Harness online W=0 rounds from %d requests", w0_from)

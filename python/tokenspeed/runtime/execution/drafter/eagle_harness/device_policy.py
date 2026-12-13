@@ -370,6 +370,7 @@ def _online_begin_kernel(
     ROUND_ID: tl.constexpr,
     TREE_DEPTH: tl.constexpr,
     DEPTH_PAD: tl.constexpr,
+    THRESHOLDS: tl.constexpr,
 ):
     """After ``begin_round``: book the last tree round (its verified mean
     accepted length ``accepts[:bs]`` against its prediction, when
@@ -389,7 +390,8 @@ def _online_begin_kernel(
     ``Sd`` and ``Sv`` (the host's ``scale_host`` row of the cost id) scale
     the cost data's draft step and verify milliseconds to the ones the rounds
     measure, the unit of ``R``. The round's id (``round_host``) is kept for
-    its stash.
+    its stash. Without ``THRESHOLDS`` (the hybrid policy) it only books: the
+    round keeps the offline thresholds ``begin_round`` copied.
     """
     bs = tl.load(state_ptr + BATCH_SIZE)
     live = bs > 0
@@ -431,39 +433,42 @@ def _online_begin_kernel(
     round_id = tl.load(round_host_ptr + ROUND_ID, volatile=True)
     tl.store(online_ptr + ON_ROUND_ID, round_id, mask=live)
 
-    # This round's thresholds, from its cost id's rate (0 before its first
-    # accepted length and round time: the round drafts and verifies as far as
-    # it can).
-    cost_id = tl.load(state_ptr + COST_ID)
-    interval = tl.load(state_ptr + INTERVAL)
-    row = online_ptr + ON_HEAD + cost_id * ON_PER_COST
-    booked = update & (cost_id == cost)
-    row_al = tl.where(booked, new_al, tl.load(row))
-    row_samples = tl.where(booked, samples + 1.0, tl.load(row + 1))
-    row_ms = tl.load(ms_host_ptr + cost_id, volatile=True)
-    rate = tl.where(
-        (row_samples > 0.5) & (row_ms > 0.0), row_al / tl.maximum(row_ms, 1e-9), 0.0
-    )
-    kappa = tl.where(
-        calib_pred > 0.02,
-        tl.minimum(tl.maximum(calib_actual / calib_pred, kappa_min), kappa_max),
-        1.0,
-    )
-    cell = cost_id.to(tl.int64) * num_intervals + interval
-    draft_scale = tl.load(scale_host_ptr + cost_id * 2, volatile=True)
-    verify_scale = tl.load(scale_host_ptr + cost_id * 2 + 1, volatile=True)
-    cd = tl.load(cd_ptr + cell) * draft_scale
-    cv1 = tl.load(cv1_ptr + cell) * verify_scale
-    tl.store(round_f64_ptr, decision_steps * cd, mask=live)
-    tl.store(round_f64_ptr + 1, kappa, mask=live)
-    d = tl.arange(0, DEPTH_PAD)
-    thresholds = tl.zeros([DEPTH_PAD], dtype=tl.float64) + rate
-    tl.store(round_f64_ptr + 2 + d, thresholds, mask=live & (d < TREE_DEPTH))
-    verify_row = verify_f64_ptr + ((bs - 1).to(tl.int64) * num_intervals + interval) * 2
-    threshold = rate * cv1 / kappa
-    tl.store(verify_row, threshold, mask=live)
-    tl.store(verify_row + 1, threshold, mask=live)
-    tl.store(state_ptr + RANKED_COUNT, 0, mask=live)
+    if THRESHOLDS:
+        # This round's thresholds, from its cost id's rate (0 before its first
+        # accepted length and round time: the round drafts and verifies as far as
+        # it can).
+        cost_id = tl.load(state_ptr + COST_ID)
+        interval = tl.load(state_ptr + INTERVAL)
+        row = online_ptr + ON_HEAD + cost_id * ON_PER_COST
+        booked = update & (cost_id == cost)
+        row_al = tl.where(booked, new_al, tl.load(row))
+        row_samples = tl.where(booked, samples + 1.0, tl.load(row + 1))
+        row_ms = tl.load(ms_host_ptr + cost_id, volatile=True)
+        rate = tl.where(
+            (row_samples > 0.5) & (row_ms > 0.0), row_al / tl.maximum(row_ms, 1e-9), 0.0
+        )
+        kappa = tl.where(
+            calib_pred > 0.02,
+            tl.minimum(tl.maximum(calib_actual / calib_pred, kappa_min), kappa_max),
+            1.0,
+        )
+        cell = cost_id.to(tl.int64) * num_intervals + interval
+        draft_scale = tl.load(scale_host_ptr + cost_id * 2, volatile=True)
+        verify_scale = tl.load(scale_host_ptr + cost_id * 2 + 1, volatile=True)
+        cd = tl.load(cd_ptr + cell) * draft_scale
+        cv1 = tl.load(cv1_ptr + cell) * verify_scale
+        tl.store(round_f64_ptr, decision_steps * cd, mask=live)
+        tl.store(round_f64_ptr + 1, kappa, mask=live)
+        d = tl.arange(0, DEPTH_PAD)
+        thresholds = tl.zeros([DEPTH_PAD], dtype=tl.float64) + rate
+        tl.store(round_f64_ptr + 2 + d, thresholds, mask=live & (d < TREE_DEPTH))
+        verify_row = (
+            verify_f64_ptr + ((bs - 1).to(tl.int64) * num_intervals + interval) * 2
+        )
+        threshold = rate * cv1 / kappa
+        tl.store(verify_row, threshold, mask=live)
+        tl.store(verify_row + 1, threshold, mask=live)
+        tl.store(state_ptr + RANKED_COUNT, 0, mask=live)
 
 
 _INT32_MAX = 2**31 - 1
@@ -996,14 +1001,23 @@ class DevicePolicy:
         device: torch.device,
         w_table: WTable | None = None,
         online: bool = False,
+        hybrid: bool = False,
     ) -> None:
         self.chain = compute_intensity == "chain_intensity"
-        if online and (self.chain or w_table is not None or exec_mode != 0):
+        if online and (
+            self.chain or (w_table is not None and not hybrid) or exec_mode != 0
+        ):
             raise ValueError(
                 "the online EAGLE-Harness policy decides greedy tree rounds in exec "
-                "mode 0, without a verify width table"
+                "mode 0, without a verify width table (but the hybrid policy's)"
             )
+        if hybrid and not online:
+            raise ValueError("the hybrid EAGLE-Harness policy is an online one")
+        # Online: the measured rate decides the rounds (``_online_begin``);
+        # hybrid: it books the rate (the host's W=0 decisions), and the cost
+        # data and verify width table decide the drafting rounds as offline.
         self.online = online
+        self.hybrid = hybrid
         self.node_top_k = node_top_k
         self.tree_depth = tree_depth
         self.verify_num_limit = verify_num
@@ -1258,6 +1272,7 @@ class DevicePolicy:
             ROUND_ID=_ROUND_ID,
             TREE_DEPTH=self.tree_depth,
             DEPTH_PAD=triton.next_power_of_2(self.tree_depth),
+            THRESHOLDS=not self.hybrid,
         )
 
     def _online_stash(self) -> None:
@@ -1403,7 +1418,7 @@ class DevicePolicy:
                 depth,
                 self.node_top_k,
                 self.exec_mode,
-                1.0 if self.online else _ASYNC_LAYER_RATIO,
+                1.0 if self.online and not self.hybrid else _ASYNC_LAYER_RATIO,
                 self.verify_num_limit,
                 _MIN_VERIFY_COUNT,
             )

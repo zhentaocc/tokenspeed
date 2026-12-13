@@ -49,13 +49,21 @@ synchronization), and
   draft steps' and its verify's milliseconds, ``DevicePolicy.predicted``),
   and the device scales the cost data's draft step and verify milliseconds
   by the fitted slopes (``cost="fit"``), or both by the measured over the
-  predicted round time (``cost="ratio"``);
+  predicted round time (``cost="ratio"``), or not at all (``cost="off"``,
+  the default: on MI355X the measured rounds are 1.0-1.3x the cost data's,
+  and scaling the marginal costs by it over-penalizes them);
 * decides W=0 rounds (no draft, the root verified alone): a W=0 round's rate
   is ``1 / EMA(W=0 round ms)`` per request (one token each), against the
   drafting rounds' ``R``; the batch size's rounds go W=0 when that is higher
   by a margin (back: lower), and probe the other kind a few rounds every so
   often, less often (exponentially) while the probes lose, rarely once one
   kind clearly wins.
+
+The hybrid policy (``TOKENSPEED_EAGLE_HARNESS_POLICY=hybrid``,
+``DevicePolicy(online=True, hybrid=True)``) takes only the W=0 decisions:
+its drafting rounds keep the offline thresholds and verify width table
+(a W=0 entry caps as its nearest lower row), and the device books the
+accepted lengths for ``R`` without rewriting them.
 """
 
 from __future__ import annotations
@@ -279,7 +287,7 @@ class OnlineRounds:
         policy: DevicePolicy,
         w0_from: int,
         mark: Callable[[], _Mark] = _GpuMark,
-        cost: str = "fit",
+        cost: str = "off",
     ) -> None:
         if cost not in _COST_MODES:
             raise ValueError(f"online cost scale {cost!r}: one of {_COST_MODES}")
