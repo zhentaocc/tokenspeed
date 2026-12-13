@@ -888,25 +888,34 @@ class _At:
 @needs_host_chain
 @pytest.mark.parametrize("graphs", [False, True])
 @pytest.mark.parametrize("w0_ms, switches", [(0.1, True), (50.0, False)])
+@pytest.mark.parametrize("mode", ["online", "hybrid"])
 @torch.inference_mode()
 def test_online_rounds_probe_w0_and_keep_the_faster_kind(
-    tmp_path, graphs, w0_ms, switches
+    tmp_path, graphs, w0_ms, switches, mode
 ) -> None:
     """With the online policy (W=0 from two requests, no table) rounds of
     two requests draft first, booking their measured rate on the device;
     after the first probe's W=0 rounds they stay W=0 when those took less
     time per token than the drafting rounds' rate, and draft again when they
-    took longer."""
+    took longer. The hybrid policy decides W=0 so too, over a table whose
+    W=0 row (two requests) its drafting rounds cap as the row below."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
     )
+    table = '{"step": 1024, "caps": {"1": [8], "2": [0]}}' if mode == "hybrid" else ""
     with envs.TOKENSPEED_EAGLE_HARNESS_POLICY.override(
-        "online"
-    ), envs.TOKENSPEED_EAGLE_HARNESS_ONLINE_W0_FROM.override(2):
+        mode
+    ), envs.TOKENSPEED_EAGLE_HARNESS_ONLINE_W0_FROM.override(
+        2
+    ), envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        table
+    ):
         rounds = _rounds(str(tmp_path), late=None, forward_cycles=0, shape=_TREE)
     drafter = rounds.drafter
     policy = drafter.policy
     assert policy.online and drafter._w0_from == 2 and drafter._online is not None
+    assert policy.hybrid == (mode == "hybrid")
+    cap = 8 if mode == "hybrid" else NODES
     if graphs:
         rounds.capture((MAX_BS,))
     now = [0.0]
@@ -922,7 +931,7 @@ def test_online_rounds_probe_w0_and_keep_the_faster_kind(
         skip = drafter._skip_inputs
         skips.append(skip)
         if not skip:
-            assert 1 <= drafter._wait_verify_num() <= NODES
+            assert 1 <= drafter._wait_verify_num() <= cap
         drafter.prepare_decode_graph_token_layout(
             rounds.decode_ctx(2), actual_bs=2, padded_bs=2
         )

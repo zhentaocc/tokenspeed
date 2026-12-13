@@ -345,23 +345,28 @@ class Envs:
     # full-width verifies, as the acceptance calibration runs). Unset: the run
     # directory's w_table_h<verify window>.json (built offline by python -m
     # tokenspeed.runtime.execution.drafter.eagle_harness.offline_w build), else the
-    # target's shipped table (eagle_harness/verify_caps.py), else none.
+    # target's shipped table (eagle_harness/verify_caps.py), else none. The online
+    # policy runs none; the hybrid policy caps with it (a W=0 entry reads as the
+    # nearest lower row's) and decides W=0 rounds as online.
     TOKENSPEED_EAGLE_HARNESS_W_TABLE = EnvStr("")
     # EAGLE-Harness acceptance curves per verify width, logged with the round stats (0: off).
     # On, the drafter runs no verify width table unless TOKENSPEED_EAGLE_HARNESS_W_TABLE is set.
     TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS = EnvInt(0)
     # EAGLE-Harness tree round policy: "offline" (the cost data's thresholds and
-    # the verify width table) or "online" (depth, verify width and W=0 rounds
+    # the verify width table), "online" (depth, verify width and W=0 rounds
     # decided against the accepted tokens per millisecond measured while serving;
-    # no verify width table).
+    # no verify width table) or "hybrid" (W=0 rounds as online, drafting rounds
+    # as offline).
     TOKENSPEED_EAGLE_HARNESS_POLICY = EnvStr("offline")
-    # Online policy: the live batch size from which rounds may be W=0 (0: never).
+    # Online and hybrid policies: the live batch size from which rounds may be
+    # W=0 (0: never).
     TOKENSPEED_EAGLE_HARNESS_ONLINE_W0_FROM = EnvInt(16)
-    # Online policy: how the cost data's draft step and verify milliseconds
-    # become the measured ones (the rate's unit): "fit" (slopes of the round
-    # times on their cost data prediction), "ratio" (measured over predicted
-    # round time, both) or "off".
-    TOKENSPEED_EAGLE_HARNESS_ONLINE_COST = EnvStr("fit")
+    # Online policy (not hybrid: its thresholds are the cost data's): how the
+    # cost data's draft step and verify milliseconds become the measured ones (the
+    # rate's unit): "fit" (slopes of the round times on their cost data
+    # prediction), "ratio" (measured over predicted round time, both) or "off"
+    # (the cost data's).
+    TOKENSPEED_EAGLE_HARNESS_ONLINE_COST = EnvStr("off")
     TOKENSPEED_PROFILER_DIR = EnvStr("/tmp")
     # torch.cuda sync-debug mode, always armed once serving starts (after
     # capture and tuning, which synchronize legitimately): "warn" reports

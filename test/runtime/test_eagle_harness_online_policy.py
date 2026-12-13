@@ -49,6 +49,9 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (  
 from tokenspeed.runtime.execution.drafter.eagle_harness.online_policy import (  # noqa: E402
     OnlineRounds,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (  # noqa: E402
+    WTable,
+)
 
 _TOPK, _DEPTH, _VERIFY = 4, 8, 16
 
@@ -159,6 +162,58 @@ def test_online_rejects_offline_only_rounds(tmp_path) -> None:
             device=torch.device("cpu"),
             online=True,
         )
+
+
+def _policy(tmp_path, device: str, **kwargs) -> DevicePolicy:
+    return DevicePolicy(
+        load_cost_data(str(tmp_path / "cost")),
+        verify_num=_VERIFY,
+        node_top_k=_TOPK,
+        tree_depth=_DEPTH,
+        compute_intensity="high_intensity",
+        is_moe_target=False,
+        exec_mode=0,
+        benchmark_config="/nonexistent",
+        file_group=None,
+        chain_width_table=(),
+        device=torch.device(device),
+        **kwargs,
+    )
+
+
+_W_TABLE = WTable(step=1024, rows=((2, (8,)), (4, (0,))))
+
+
+def test_only_the_hybrid_policy_takes_a_w_table(tmp_path) -> None:
+    _write_cost_dir(str(tmp_path), (1, 2))
+    with pytest.raises(ValueError, match="online"):
+        _policy(tmp_path, "cpu", online=True, w_table=_W_TABLE)
+    with pytest.raises(ValueError, match="hybrid"):
+        _policy(tmp_path, "cpu", hybrid=True, w_table=_W_TABLE)
+
+
+def test_hybrid_rounds_decide_as_offline_and_book_the_rate(tmp_path) -> None:
+    """The hybrid policy books the accepted lengths for the host's W=0
+    decisions; its rounds keep the offline thresholds and verify width
+    table (bs 4's W=0 row caps as bs 2's when it drafts)."""
+    if not _amd_gfx950():
+        pytest.skip("the hybrid policy runs host-launched rounds (AMD gfx950)")
+    _write_cost_dir(str(tmp_path), (1, 2, 4))
+    offline = _policy(tmp_path, "cuda", w_table=_W_TABLE)
+    hybrid = _policy(tmp_path, "cuda", online=True, hybrid=True, w_table=_W_TABLE)
+    off_rounds, hy_rounds = _Rounds(offline, 4), _Rounds(hybrid, 4)
+    cost_id = hybrid.cost_ids[4]
+    for i in range(3):
+        if i:
+            hybrid.accepts[:4].fill_(3.0)
+            hybrid.set_round_sample(True, 0.5)
+            hybrid.set_round_ms(cost_id, 10.0)
+        assert hy_rounds.run(4) == off_rounds.run(4)
+        assert hybrid._round_f64.tolist() == offline._round_f64.tolist()
+        assert torch.equal(hybrid._tables.verify_f64, offline._tables.verify_f64)
+        assert torch.equal(hybrid._state, offline._state)
+    assert int(hybrid.verify_num.item()) <= 8
+    assert hybrid.rate(cost_id) == pytest.approx(3.0 / 10.0)
 
 
 def test_online_tables_follow_the_cost_ids(tmp_path) -> None:
