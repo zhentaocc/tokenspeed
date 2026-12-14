@@ -26,14 +26,16 @@ Every kernel is a single program (grid ``(1,)``) running a scalar state
 machine over:
 
 * ``state``: int32 ``[NUM_STATE]``, the scalars indexed by the ``_TINY`` ..
-  ``_TABLE_WIDTH`` constants each kernel defines;
+  ``_VERIFY_CAP`` constants each kernel defines;
 * ``slots``: contiguous int32 ``[4, tree_depth + 1]``, per depth its
   width (lanes expanded), cumu_start (first pool node of its children),
   work_size (entries the next work deltas merge; 0: none) and go
   (1: the depth drafts);
 * ``go_host``: int64 ``[tree_depth + 1]`` in mapped pinned host memory,
   which the host polls; depth ``d``'s flag is ``(seq << 1) | go``, stored
-  write-through.
+  write-through. ``verify_host`` (int64 ``[1]``, the same kind of memory)
+  likewise mirrors a tree round's verify width as
+  ``(seq << VERIFY_TAG_SHIFT) | verify_num``.
 
 Sizes come from device memory, so one compiled launch serves every round.
 Cost comparisons run in fp64 with one IEEE rounding per operation (launched
@@ -51,10 +53,11 @@ from tokenspeed_kernel._triton import tl, triton
 # Host-side sizes. Each kernel defines the state scalars and table columns it
 # reads as local tl.constexpr values.
 # Scalars of the int32 state tensor.
-NUM_STATE = 21
+NUM_STATE = 22
 # tier_table: the verify floor per cost variant, then the width per tier.
 TIER_TABLE_SIZE = 9
-# Columns of batch_table.
+# Columns of batch_table (the last: a chain's width table width, a tree's
+# verify cap).
 BATCH_COLS = 5
 # fp64 entries of a chain cost row per depth.
 CHAIN_F64 = 5
@@ -64,6 +67,8 @@ MAX_WIDTHS = 32
 MAX_DEPTH = 32
 RANK_MAX_ROWS = 32
 RANK_MAX_COLS = 64
+# verify_host packs (seq << VERIFY_TAG_SHIFT) | verify_num; verify_num <= RANK_MAX_COLS.
+VERIFY_TAG_SHIFT = 8
 
 
 @triton.jit
@@ -120,6 +125,18 @@ def _batch_cut(bench_batch_size, exec_mode, bs):
 
 
 @triton.jit
+def _verify_floor(tier_table_ptr, tiny, tier, verify_cap):
+    """A tree round's verify floor: its cost variant's, bounded by the
+    batch size's verify cap (0: none), so a capped round drafts for the
+    width it verifies."""
+    # The cost variant (and verify floor) of a tiny round.
+    _TINY_VARIANT: tl.constexpr = 4
+
+    floor = tl.load(tier_table_ptr + tl.where(tiny != 0, _TINY_VARIANT, tier))
+    return tl.where(verify_cap > 0, tl.minimum(floor, verify_cap), floor)
+
+
+@triton.jit
 def _commit(
     d,
     width,
@@ -141,6 +158,7 @@ def _commit(
     verify_num_state,
     flat,
     tier_table_ptr,
+    verify_cap,
     verify_num,
     min_verify_count,
     NODE_TOP_K,
@@ -150,9 +168,6 @@ def _commit(
     """Takes depth d's decision (a sampled round stops only at its planned
     depth): stops the round (its counts, the next sampled round's plan) or
     returns depth d + 1's slots."""
-    # The cost variant (and verify floor) of a tiny round.
-    _TINY_VARIANT: tl.constexpr = 4
-
     is_sampled = sampled != 0
     sampled_seen = tl.where(
         is_sampled & cost_stop & (sampled_seen < 0), d, sampled_seen
@@ -165,7 +180,7 @@ def _commit(
         stop_flat = flat
     else:
         # past * 2 in int64: a cut round records a measured width up to 2**31 - 1.
-        floor = tl.load(tier_table_ptr + tl.where(tiny != 0, _TINY_VARIANT, tier))
+        floor = _verify_floor(tier_table_ptr, tiny, tier, verify_cap)
         past = tl.maximum(hist_max, floor).to(tl.int64)
         stop_verify_count = tl.minimum(
             tl.minimum(verify_num, start).to(tl.int64),
@@ -288,6 +303,7 @@ def _policy_begin_round_kernel(
     _FLAT: tl.constexpr = 18
     _VERIFY_NUM: tl.constexpr = 19
     _TABLE_WIDTH: tl.constexpr = 20
+    _VERIFY_CAP: tl.constexpr = 21
     # The cost variant (and verify floor) of a tiny round.
     _TINY_VARIANT: tl.constexpr = 4
     # Cost variants.
@@ -340,8 +356,11 @@ def _policy_begin_round_kernel(
     if CHAIN:
         past_verify_num = tl.where(live, chain_past_verify_num, 0)
         state_hist_max = zero
+        verify_cap = zero
     else:
-        floor = tl.load(tier_table_ptr + tl.where(tiny != 0, _TINY_VARIANT, tier))
+        # A tree's row holds its verify cap where a chain's holds its table width.
+        verify_cap = tl.where(live, table_width, 0)
+        floor = _verify_floor(tier_table_ptr, tiny, tier, verify_cap)
         past_verify_num = tl.where(live, tl.maximum(hist_max, floor), 0)
         state_hist_max = tl.where(live, hist_max, 0)
         # Only chains have width table rounds.
@@ -389,8 +408,8 @@ def _policy_begin_round_kernel(
     ) = _commit(
         zero, width, cost_stop, cur_width, cur_start, tiny, tier, sampled, sampled_plan,
         sampled_seen, sampled_next, past_verify_num, state_hist_max, zero, zero, zero,
-        zero, zero, zero, tier_table_ptr, verify_num, min_verify_count, NODE_TOP_K,
-        TREE_DEPTH, CHAIN,
+        zero, zero, zero, tier_table_ptr, verify_cap, verify_num, min_verify_count,
+        NODE_TOP_K, TREE_DEPTH, CHAIN,
     )  # fmt: skip
     sampled_seen = tl.where(normal, sampled_seen_c, sampled_seen)
     sampled_next = tl.where(normal, sampled_next_c, sampled_next)
@@ -459,6 +478,7 @@ def _policy_begin_round_kernel(
     tl.store(state_ptr + _FLAT, flat.to(tl.int32))
     tl.store(state_ptr + _VERIFY_NUM, verify_num_state.to(tl.int32))
     tl.store(state_ptr + _TABLE_WIDTH, table_width.to(tl.int32))
+    tl.store(state_ptr + _VERIFY_CAP, verify_cap.to(tl.int32))
 
     # Depths 0 and 1 from the round, the others cleared; a table round's every depth
     # (depth 1 always runs, so a stop at depth 0 keeps an unranked depth 1).
@@ -561,6 +581,7 @@ def _policy_decide_kernel(
     _FLAT: tl.constexpr = 18
     _VERIFY_NUM: tl.constexpr = 19
     _TABLE_WIDTH: tl.constexpr = 20
+    _VERIFY_CAP: tl.constexpr = 21
     # Cost variants.
     _VARIANTS: tl.constexpr = 5
     # Entries of a chain cost row per depth.
@@ -593,6 +614,7 @@ def _policy_decide_kernel(
     flat = tl.load(state_ptr + _FLAT)
     verify_num_state = tl.load(state_ptr + _VERIFY_NUM)
     table_width = tl.load(state_ptr + _TABLE_WIDTH)
+    verify_cap = tl.load(state_ptr + _VERIFY_CAP)
     cur_width = tl.load(slots_ptr + d)
     cur_start = tl.load(slots_ptr + depth_slots + d)
     cur_go = tl.load(slots_ptr + 3 * depth_slots + d)
@@ -657,8 +679,8 @@ def _policy_decide_kernel(
     ) = _commit(
         d, width, cost_stop, cur_width, cur_start, tiny, tier, sampled, sampled_plan,
         sampled_seen, sampled_next, past_verify_num, hist_max, last_depth, stop_width,
-        cumu_count, verify_count, verify_num_state, flat, tier_table_ptr, verify_num,
-        min_verify_count, top_k, TREE_DEPTH, CHAIN,
+        cumu_count, verify_count, verify_num_state, flat, tier_table_ptr, verify_cap,
+        verify_num, min_verify_count, top_k, TREE_DEPTH, CHAIN,
     )  # fmt: skip
     decides = running & drafting
     go = decides & go
@@ -762,6 +784,9 @@ def _policy_select_verify_kernel(
     cost_delta_col,
     max_widths,
     exec_mode,
+    seq_ptr,
+    verify_host_ptr,
+    PUBLISH: tl.constexpr,
 ):
     """Publishes a tree round's cumulative ranked scores and sizes its
     verify width (single program; a round of no requests does nothing).
@@ -792,9 +817,12 @@ def _policy_select_verify_kernel(
     receives this round's. Widths are sized from the measured widths and
     cost deltas of the round's interval (``interval_i32`` / ``interval_f64``
     from column ``cost_delta_col``) and the stability thresholds of
-    ``verify_f64``; the width is written to the state, shifted into
-    ``recent`` and the batch size's ``hist`` row, and ``verify_i32`` gives
-    the next tier. All parameters are runtime values.
+    ``verify_f64``; the width, bounded by a tree's verify cap (state
+    ``_VERIFY_CAP``, 0: none), is written to the state and shifted into the
+    batch size's ``hist`` row (``recent`` takes the uncapped width), and
+    ``verify_i32`` gives the next tier. With ``PUBLISH``, the width is also stored to
+    ``verify_host`` tagged with ``seq`` (int64 ``[1]``, not read otherwise).
+    All parameters but ``PUBLISH`` are runtime values.
     """
     # Scalars of the int32 state tensor.
     _TIER: tl.constexpr = 1
@@ -807,6 +835,9 @@ def _policy_select_verify_kernel(
     _VERIFY_COUNT: tl.constexpr = 17
     _FLAT: tl.constexpr = 18
     _VERIFY_NUM: tl.constexpr = 19
+    _VERIFY_CAP: tl.constexpr = 21
+    # Must equal VERIFY_TAG_SHIFT.
+    _VERIFY_TAG_SHIFT: tl.constexpr = 8
     # Column of interval_i32 where the measured widths start.
     _WIDTHS_COL: tl.constexpr = 1
     # The ranked-score scan's blocked layout: 128 threads of 16 items each.
@@ -981,6 +1012,13 @@ def _policy_select_verify_kernel(
             cut | (r != last), planned, tl.where(largest == 0, 1, chosen)
         )
         verify_num = tl.where(unranked, unranked_width, planned_width)
+        # A tree's verify cap (0: none) bounds the width the state, the host
+        # mirror and the batch size's history book, which sizes its next draft
+        # budgets.
+        verify_cap = tl.load(state_ptr + _VERIFY_CAP)
+        verify_num = tl.where(
+            verify_cap > 0, tl.minimum(verify_num, verify_cap), verify_num
+        )
         recent_out = tl.where(
             unranked, _shift_in(recent, r, recent_len, unranked_width), planned_recent
         )
@@ -988,6 +1026,13 @@ def _policy_select_verify_kernel(
         tl.store(state_ptr + _TIER, tier)
         tl.store(state_ptr + _VERIFY_NUM, verify_num)
         tl.store(state_ptr + _RANKED_COUNT, own_count)
+        if PUBLISH:
+            # Write-through, as _publish_go: the store reaches host memory.
+            tl.store(
+                verify_host_ptr,
+                (tl.load(seq_ptr) << _VERIFY_TAG_SHIFT) | verify_num.to(tl.int64),
+                cache_modifier=".wt",
+            )
         tl.store(recent_ptr + r, recent_out, mask=r < recent_len)
         # The history shifted by one, the width last.
         tl.store(

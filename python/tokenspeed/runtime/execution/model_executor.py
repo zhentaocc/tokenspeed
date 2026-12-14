@@ -909,7 +909,10 @@ class ModelExecutor:
 
         self.tree_spec: TreeSpec | None = None
         if config.spec_draft_tree:
-            self._init_tree_spec(max_bs)
+            # The tree state, verify inputs and the drafter's policy persist
+            # across memory saver releases, as the runtime states do.
+            with self.memory_saver_adapter.named_region("runtime_states"):
+                self._init_tree_spec(max_bs)
 
         self.grammar_runtime = create_grammar_runtime(
             grammar_backend=config.grammar_backend,
@@ -1032,13 +1035,13 @@ class ModelExecutor:
             device=torch.device(self.device),
         )
         self.runtime_states.init_draft_trees(config.spec_num_tokens)
-        self.attn_backend.bind_tree_verify(
-            TreeVerifyInputs(
-                self.tree_spec.mask_buf,
-                config.spec_num_tokens,
-                parent=self.tree_spec.parent_buf,
-            )
+        verify_inputs = TreeVerifyInputs(
+            self.tree_spec.mask_buf,
+            config.spec_num_tokens,
+            parent=self.tree_spec.parent_buf,
         )
+        self.attn_backend.bind_tree_verify(verify_inputs)
+        self.tree_spec.verify_inputs = verify_inputs
         self.drafter.bind_tree(self.tree_spec)
 
     def _compact_accepted_tree(
@@ -1105,6 +1108,8 @@ class ModelExecutor:
         self.runtime_states.reset_states(
             slots, torch.zeros_like(slots, dtype=torch.int32)
         )
+        if self.drafter is not None:
+            self.drafter.on_slots_reset(None)
         # Reset execution slots after the last fill so capture dummy forwards
         # never read served slots.
         self.device_module.current_stream(self.device).wait_stream(
@@ -2399,6 +2404,7 @@ class ModelExecutor:
         else:
             with self.drafter.target_forward_context(ctx):
                 logits_output = self._run_target_forward(ctx)
+            logits_output = self.drafter.target_forward_outputs(ctx, logits_output)
 
         if self.config.pp_size > 1 and not self._pp_is_last_stage:
             # Mid-pipeline stage: the model returned the boundary bundle, not
@@ -3040,10 +3046,12 @@ class ModelExecutor:
         num_extends = forward_op.num_extends()
         if num_extends <= 0:
             return
+        slots = forward_op.request_pool_indices[:num_extends]
         rows = self._write_valid_cache_lengths(
-            forward_op.request_pool_indices[:num_extends],
-            forward_op.prefill_lengths[:num_extends],
+            slots, forward_op.prefill_lengths[:num_extends]
         )
+        if self.drafter is not None:
+            self.drafter.on_slots_reset(slots)
         self.attn_backend.reset_request_workspace(rows, stream=self.execution_stream)
 
     def _write_valid_cache_lengths(self, pool_indices, lengths) -> torch.Tensor:
@@ -3117,6 +3125,8 @@ class ModelExecutor:
                 ),
             )
         num_extends = forward_op.num_extends()
+        if num_extends > 0 and self.drafter is not None:
+            self.drafter.on_slots_reset(forward_op.request_pool_indices[:num_extends])
         packed_extend = num_extends > 0 and uses_packed_prefill_metadata(self.device)
         if not packed_extend:
             self._reset_valid_cache_length(forward_op)

@@ -545,7 +545,8 @@ def triton_eagle_harness_policy_begin_round(
     variant (four tiers, then tiny), then the width per tier (unused for a
     chain); ``batch_table`` (int64 ``[max_bs, 5]``) per batch size the cost
     id, chain tier row, interval count, cache step and chain table width
-    (0: the cost rule decides). The round's row of ``cost_f64`` (a tree's
+    (0: the cost rule decides) or tree verify cap, which bounds the verify
+    floor (0: none). The round's row of ``cost_f64`` (a tree's
     interval table, a chain's per-depth stop terms) is copied to
     ``round_f64`` for the decisions. A chain's past verify width is
     ``chain_past_verify_num``; ``verify_num`` and ``min_verify_count`` cap
@@ -728,6 +729,8 @@ def triton_eagle_harness_policy_select_verify(
     verify_f64: torch.Tensor,
     tree_depth: int,
     exec_mode: int,
+    seq: torch.Tensor | None = None,
+    verify_host: torch.Tensor | None = None,
 ) -> None:
     """A tree round's cumulative ranked scores and verify width.
 
@@ -764,8 +767,14 @@ def triton_eagle_harness_policy_select_verify(
     ``verify_f64`` hold per batch size and interval the tier and the
     stable / unstable thresholds; ``interval_i32`` the measured widths and
     ``interval_f64`` the cost deltas after the ``2 + 5 * tree_depth`` stop
-    columns. Grid: ``(1,)``.
+    columns. With ``verify_host`` (int64 ``[1]`` in mapped pinned host
+    memory) the width is also stored there write-through, as
+    ``(seq[0] << 8) | width`` with ``seq`` the int64 ``[1]`` round count of
+    the decisions' go flags. Grid: ``(1,)``.
     """
+    publish = verify_host is not None
+    if publish != (seq is not None):
+        raise ValueError("eagle_harness: verify_host and seq go together")
     if not (
         hist.size(1) <= _policy.MAX_HISTORY and recent.size(0) <= _policy.MAX_HISTORY
     ):
@@ -801,6 +810,9 @@ def triton_eagle_harness_policy_select_verify(
         2 + 5 * tree_depth,
         max_widths,
         exec_mode,
+        seq if publish else state,
+        verify_host if publish else state,
+        PUBLISH=publish,
         **_EXACT,
     )
 
