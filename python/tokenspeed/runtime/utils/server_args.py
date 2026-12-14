@@ -52,6 +52,9 @@ from tokenspeed.runtime.configs.numerics import (
 )
 from tokenspeed.runtime.distributed.mapping import Mapping, _resolve_parallelism_sizes
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
+    default_tree_verify_window,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     validate_server_args as validate_eagle_harness_args,
 )
 from tokenspeed.runtime.metrics.config import resolve_metrics_options
@@ -1651,6 +1654,16 @@ class ServerArgs:
                     f"--speculative-eagle-topk {self.speculative_eagle_topk} needs "
                     "--speculative-algorithm"
                 )
+            if self.speculative_num_draft_tokens is None and self.eagle_harness:
+                # An EAGLE-Harness tree verifies up to the default window (an
+                # explicit --speculative-num-draft-tokens always wins).
+                window, limit = default_tree_verify_window(self)
+                self.speculative_num_draft_tokens = window
+                limited = f", limited: {limit}" if limit else ""
+                logger.info(
+                    f"EAGLE-Harness tree: verify window {window} "
+                    f"(--speculative-num-draft-tokens default{limited})"
+                )
             if self.speculative_num_draft_tokens is None:
                 raise ValueError(
                     "--speculative-eagle-topk > 1 drafts a tree; set its node budget "
@@ -1673,6 +1686,8 @@ class ServerArgs:
             self.gpu_memory_utilization = 0.95
 
         # Set CUDA graph max capture size.
+        capture_size_unset = self.max_cudagraph_capture_size is None
+        small_gpu = gpu_mem is not None and gpu_mem < 25_000
         if self.max_cudagraph_capture_size is None:
             # Based on detailed statistics, when serving TP1/TP2 models on lower-end GPUs with HBM<25G, you can either disable CUDA graph or set max_cudagraph_capture_size to a very small value to reduce graph memory overhead, with almost no impact on performance. TP4/TP8 serving still needs CUDA graph for high performance, and 80 is enough for lower-end GPUs.
             if gpu_mem is not None and gpu_mem < 25_000:
@@ -1691,6 +1706,28 @@ class ServerArgs:
                 self.max_num_seqs = 80
             else:
                 self.max_num_seqs = 160
+
+        # EAGLE-Harness trees serve every batch they admit (up to the tree cap)
+        # in CUDA graphs: above the speculative default of 80, eager rounds
+        # cost more than the larger graph pool (cost data is measured alike).
+        # Never below that default: model workspaces size from it.
+        if (
+            capture_size_unset
+            and not small_gpu
+            and self.eagle_harness
+            and self.speculative_compute_intensity != "chain_intensity"
+        ):
+            from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
+                max_batch_size,
+            )
+
+            self.max_cudagraph_capture_size = max(
+                self.max_cudagraph_capture_size,
+                min(
+                    self.max_num_seqs,
+                    max_batch_size(self.speculative_compute_intensity),
+                ),
+            )
 
         if self.disaggregation_decode_extra_slots is None:
             self.disaggregation_decode_extra_slots = (
@@ -5966,7 +6003,10 @@ class ServerArgs:
         parser.add_argument(
             "--speculative-num-draft-tokens",
             type=int,
-            help="The number of tokens sampled from the draft model in Speculative Decoding.",
+            help="The number of tokens sampled from the draft model in Speculative "
+            "Decoding (a tree's verify window). Defaults to --speculative-num-steps + 1; "
+            "required for draft trees, except EAGLE-Harness trees (32, limited by the "
+            "tree and its cost data).",
             default=ServerArgs.speculative_num_draft_tokens,
         )
         parser.add_argument(
