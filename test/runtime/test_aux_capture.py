@@ -110,20 +110,20 @@ class _DeferredReduceLayer:
 )
 def test_aux_capture_is_the_reduced_layer_input(model_cls):
     layers = [_DeferredReduceLayer() for _ in range(4)]
-    model = SimpleNamespace(
-        layers=layers,
-        layers_to_capture={1, 3},
-        _dflash_capture_idx_map={},
-        norm=None,
-    )
+    # The backbone without its modules: the forward reads only these.
+    model = object.__new__(model_cls)
+    nn.Module.__init__(model)
+    model.layers = layers
+    model.layers_to_capture = [1, 3]
+    model._dflash_capture_idx_map = {}
+    model.norm = None
     x = torch.randn(3, 8)
     ctx = SimpleNamespace(
         target_capture_sink=None,
         forward_mode=SimpleNamespace(is_idle=lambda: False),
     )
 
-    _, aux = model_cls.forward(
-        model,
+    _, aux = model.forward(
         torch.zeros(3, dtype=torch.long),
         None,
         ctx,
@@ -190,18 +190,17 @@ def test_final_tap_gathers_where_the_last_layer_scattered(
     monkeypatch, layer_id, prev_is_moe, is_moe
 ):
     comm, ctx = _last_layer_comm(monkeypatch, layer_id, prev_is_moe, is_moe)
-    model = SimpleNamespace(
-        layers=[_PassThroughLastLayer(comm)],
-        layers_to_capture=[2],
-        _dflash_capture_idx_map={},
-        norm=None,
-        config=SimpleNamespace(hidden_size=8),
-    )
+    # The backbone without its modules: the forward reads only these.
+    model = object.__new__(BaseTransformerModel)
+    nn.Module.__init__(model)
+    model.layers = [_PassThroughLastLayer(comm)]
+    model.layers_to_capture = [2]
+    model._dflash_capture_idx_map = {}
+    model.norm = None
+    model.config = SimpleNamespace(hidden_size=8)
     x = torch.randn(2, 8)
 
-    _, aux = BaseTransformerModel.forward(
-        model, torch.zeros(2, dtype=torch.long), None, ctx, input_embeds=x
-    )
+    _, aux = model.forward(torch.zeros(2, dtype=torch.long), None, ctx, input_embeds=x)
 
     # The last layer's own MLP layout decides, not the previous layer's.
     expected = torch.cat([x, _PEER_ROWS]) if is_moe else x
@@ -514,6 +513,10 @@ def test_capture_is_refused_where_forward_returns_no_taps(model_cls):
 )
 def test_capture_is_accepted_where_forward_returns_taps(model_cls):
     lm = _bare(model_cls)
+    # A backbone of the entry's class with 8 layers: the setter checks the ids.
+    lm.model = object.__new__(model_cls.model_cls)
+    nn.Module.__init__(lm.model)
+    lm.model.layers = nn.ModuleList(nn.Identity() for _ in range(8))
 
     lm.set_eagle3_layers_to_capture([1, 5])
 
@@ -532,6 +535,9 @@ def test_capture_is_accepted_where_forward_returns_taps(model_cls):
 def test_last_layer_is_tapped_at_the_final_norm(model_cls):
     # The base loop taps the last layer's output at the final norm (num_layers + 1).
     lm = _bare(model_cls)
+    # A backbone of the entry's class with 4 layers: the setter checks the ids.
+    lm.model = object.__new__(model_cls.model_cls)
+    nn.Module.__init__(lm.model)
     lm.model.layers = nn.ModuleList(nn.Identity() for _ in range(4))
 
     lm.set_dflash_layers_to_capture([3, 1])
@@ -549,10 +555,16 @@ def test_last_layer_is_tapped_at_the_final_norm(model_cls):
 )
 def test_qwen35_refuses_eagle3_ids_the_loop_never_taps(model_cls):
     lm = _bare(model_cls)
+    # A backbone of the entry's class with 4 layers: the setter checks the ids.
+    lm.model = object.__new__(model_cls.model_cls)
+    nn.Module.__init__(lm.model)
     lm.model.layers = nn.ModuleList(nn.Identity() for _ in range(4))
 
-    with pytest.raises(ValueError, match=r"got \[-1, 3, 5\]"):
+    with pytest.raises(ValueError, match=r"ids \[3, 5\] have no tap"):
         lm.set_eagle3_layers_to_capture([-1, 0, 3, 4, 5])
+
+    lm.set_eagle3_layers_to_capture([-1, 0, 2, 4])
+    assert lm.model.layers_to_capture == [0, 1, 3, 5]
 
 
 if __name__ == "__main__":
