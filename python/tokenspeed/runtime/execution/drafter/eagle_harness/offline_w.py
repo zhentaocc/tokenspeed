@@ -37,6 +37,16 @@ round time: ``AL(W) / t(W, L)``, where
   carries the offset ``cost(R, L_calib) - cost(R, 0)`` of a calibration at
   mean context ``L_calib``.
 
+``W = 0`` is a width too: the round drafts nothing and verifies each
+request's root alone, so ``AL(0) = 1``, and ``t(0, L)`` is a W=0 round's
+host time (logged at width 1 by a calibration with every round W=0) plus the
+root verify's cost difference to ``L``. A context bucket is W=0 (entry 0)
+from the smallest batch size from which W=0 wins that bucket at every
+logged batch size up to ``--max-cudagraph-capture-size`` (an eager batch
+past it keeps its widths: serving's W=0 rounds replay graphs). At large
+batches W=0 wins short contexts only: the root verify's attention grows
+with the context, while acceptance does not.
+
 Calibrate, then build::
 
     # 1. cost data (measure_run), e.g. into RUN
@@ -45,6 +55,11 @@ Calibrate, then build::
     TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=200 \\
         tokenspeed serve ... \\
         --speculative-data-path RUN > acc_c64.log
+    #    and the W=0 round time, every round W=0 (a table of one W=0 row):
+    TOKENSPEED_EAGLE_HARNESS_W_TABLE='{"step": 1024, "caps": {"1": [0]}}' \\
+        TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 \\
+        TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=200 tokenspeed serve ... \\
+        --speculative-data-path RUN > acc_w0_c64.log
     # 3. the table, into RUN/w_table_h<W>.json for verify window W (serving
     #    on RUN at that window then runs it):
     python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \\
@@ -52,6 +67,8 @@ Calibrate, then build::
 
 Every step takes the server's ``--max-cudagraph-capture-size`` (default 80):
 the batches above it run eagerly at the full window.
+
+Without W=0 logs no entry is W=0.
 
 Batch sizes the logs or the cost data miss get no row (a batch reads its
 nearest lower row); rows equal to the one below them, leading uncapped rows
@@ -190,6 +207,11 @@ def build_w_table(
     ``verify_num``), and its row caps nothing. (Under
     ``--disable-cuda-graph-padding`` the batch sizes between capture sizes run
     eagerly too; their rows score as graphed, but serving caps none of them.)
+    A W=0 round (logged at width 1, well measured) accepts the root alone in
+    its logged time plus ``cost(1, L) - cost(1, 0)``; each bucket is W=0 (0)
+    from the smallest batch size from which W=0 wins it in every row up to
+    ``max_graph_bs`` (eager rows past it keep their widths: serving's W=0
+    rounds replay graphs).
 
     Returns:
         The table (uncompacted), and per batch size and bucket each width's
@@ -209,7 +231,9 @@ def build_w_table(
             continue
         logged = accept[bs]
         measured = {w: e for w, e in logged.items() if e["rounds"] >= min_rounds}
-        curves = [w for w, e in logged.items() if e["al"]]
+        # Width 1 is the W=0 rounds' time (no curve: they draft nothing).
+        w0 = measured.pop(1, None)
+        curves = [w for w, e in logged.items() if e["al"] and w > 1]
         if not measured or not curves:
             continue
         al: dict[int, float] = {}
@@ -242,7 +266,7 @@ def build_w_table(
             widths = [verify_num]
         else:
             widths = [w for w in sorted({*base, top_graph}) if 1 < w <= verify_num]
-        row, scores = [], []
+        row, scores, w0_wins = [], [], []
         for k in range(buckets):
             # begin_round's interval of the bucket's middle.
             middle = k * step + step // 2
@@ -266,17 +290,36 @@ def build_w_table(
                     best, best_score = w, a / ms
             if best is None:
                 break
+            v0, v1 = _interp(at, 1), _interp(base, 1)
+            ms0 = w0["ms"] + v0 - v1 if w0 and None not in (v0, v1) else 0.0
+            if ms0 > 0:
+                entry[0] = (1.0, round(ms0, 2), round(1000 * bs / ms0, 1))
+            w0_wins.append(ms0 > 0 and 1.0 / ms0 > best_score)
             row.append(best)
             scores.append(entry)
         if len(row) == buckets:
-            rows.append((bs, tuple(row)))
+            rows.append((bs, tuple(row), w0_wins))
             report[bs] = scores
     if not rows:
         raise ValueError(
             "verify width table: no batch size has cost data and an acceptance "
             f"curve of {min_rounds}+ rounds"
         )
-    return WTable(step=step, rows=tuple(rows)), report
+    # Per bucket, W=0 from the smallest batch size from which it wins there
+    # in every row; an eager row (past max_graph_bs: serving's W=0 rounds
+    # replay graphs) logs no W=0 round and keeps its widths.
+    table_rows = [(bs, list(row)) for bs, row, _ in rows]
+    for k in range(buckets):
+        for i in reversed(range(len(rows))):
+            if max_graph_bs is not None and rows[i][0] > max_graph_bs:
+                continue
+            if not rows[i][2][k]:
+                break
+            table_rows[i][1][k] = 0
+    return (
+        WTable(step=step, rows=tuple((bs, tuple(row)) for bs, row in table_rows)),
+        report,
+    )
 
 
 def compact_w_table(table: WTable, verify_num: int) -> WTable:
@@ -323,7 +366,8 @@ def main(argv: list[str] | None = None) -> None:
         "--accept-log",
         nargs="+",
         required=True,
-        help="server logs with TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1",
+        help="server logs with TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 (no table,"
+        " and every round W=0 for the W=0 time)",
     )
     b.add_argument(
         "--out",
