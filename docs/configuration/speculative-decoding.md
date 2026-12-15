@@ -146,7 +146,13 @@ children and verifies narrowly. Harness rounds, chains included,
 run on the draft-tree path and share its requirements, with these limits:
 
 - Trees: `--speculative-eagle-topk` 2, 4 or 8 with `high_intensity` or
-  `low_intensity`, at most 32 requests per rank.
+  `low_intensity`, at most 256 requests per rank on AMD CDNA GPUs (32 on
+  others). The
+  cost data should cover the served batch sizes (`measure_run --max-bs`):
+  a larger batch uses the largest measured one's costs. Speculative serving
+  runs batches above 80 eagerly unless `--max-cudagraph-capture-size` is
+  raised; measure with the same value (`measure_run
+  --max-cudagraph-capture-size`).
 - Chains: `--speculative-eagle-topk 1` with `chain_intensity`, at most 15
   steps and 16 draft tokens, and at most 512 requests per rank (256 when
   measuring). The
@@ -158,8 +164,9 @@ run on the draft-tree path and share its requirements, with these limits:
   `(steps - 1) * topk` at most 128 and `1 + topk + (steps - 1) * topk^2` at
   most 1024.
 - `--enable-speculative-sampling` samples harness trees and chains (not
-  when measuring) and needs `--sampling-backend flashinfer` or `triton`,
-  which accept them by tree rejection sampling (`triton` on its no-filter
+  when measuring), at most 1024 `--max-num-seqs * --speculative-eagle-topk`
+  rows (128 requests at top-k 8), and needs `--sampling-backend flashinfer`
+  or `triton`, which accept them by tree rejection sampling (`triton` on its no-filter
   and top-k routes; its top-p-only and mixed routes keep the target-sampled
   walk). A node's children are drawn without replacement from the draft's
   `softmax(logits / T)` over its candidates; like the chains' `q`, it is not

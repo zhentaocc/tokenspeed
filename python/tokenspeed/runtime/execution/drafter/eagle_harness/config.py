@@ -319,6 +319,16 @@ def check_chain_measure_shape(num_steps: int, num_draft_tokens: int) -> None:
         )
 
 
+def sampled_max_rows() -> int:
+    """Most rows a sampled round draws children for at one depth (requests *
+    topk), as the platform's ``eagle_harness_sample_children`` declares."""
+    from tokenspeed_kernel.ops.sampling.eagle_harness import (
+        eagle_harness_sampled_max_rows,
+    )
+
+    return eagle_harness_sampled_max_rows()
+
+
 def validate_server_args(server_args: ServerArgs) -> None:
     """Refuse EAGLE-4 settings it cannot serve. Exec mode -1 (static chains
     and trees) only checks speculative sampling; exec modes 0 to 2
@@ -408,6 +418,16 @@ def validate_server_args(server_args: ServerArgs) -> None:
             f"requests per rank{' in exec mode 2' if mode == 2 else ''}; got "
             f"--max-num-seqs {server_args.max_num_seqs}"
         )
+    if server_args.enable_speculative_sampling:
+        # A sampled round draws children for requests * topk rows per depth.
+        sampled_rows = sampled_max_rows()
+        if server_args.max_num_seqs * topk > sampled_rows:
+            raise ValueError(
+                f"EAGLE-Harness samples at most {sampled_rows} drafted rows per "
+                "depth (the draft noise key's row bits): --max-num-seqs * "
+                f"--speculative-eagle-topk must be <= {sampled_rows}, got "
+                f"{server_args.max_num_seqs} * {topk}"
+            )
     if chain and mode != 2:
         _validate_chain_rule_domain(server_args)
     steps = server_args.speculative_num_steps
