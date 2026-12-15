@@ -1184,6 +1184,19 @@ _PREFERRED_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     (6144, 1536): frozenset({1, 4, 16}),
     (6144, 3072): frozenset({1, 4, 16}),
     (6144, 12288): frozenset({1, 4, 16}),
+    # Qwen3.8-27B TP4 (t161opt, MI355X, cold-weight graph replay against the
+    # TunableOp-tuned default).
+    (8704, 5120): frozenset({1, 4}),  # MLP gate-up
+    (5120, 4352): frozenset({1, 4, 16}),  # MLP down
+    (4120, 5120): frozenset({1, 4, 16}),  # GDN in_proj_qkvzba
+    (5120, 1536): frozenset({1, 4, 16}),  # GDN out_proj, attention o_proj
+    (3584, 5120): frozenset({1, 4, 16}),  # attention QKV with the output gate
+    # Qwen3.8-27B TP2.
+    (17408, 5120): frozenset({4}),  # MLP gate-up
+    (5120, 8704): frozenset({1, 4, 16}),  # MLP down (to 13 rows)
+    (8240, 5120): frozenset({1, 4}),  # GDN in_proj_qkvzba
+    (5120, 3072): frozenset({1, 4, 16}),  # GDN out_proj, attention o_proj
+    (7168, 5120): frozenset({1, 4, 16}),  # attention QKV with the output gate
 }
 
 
@@ -1193,6 +1206,7 @@ _PREFERRED_LAST_M: dict[tuple[int, int], int] = {
     # Qwen3.8-Flash-Next TP1 in_proj: 21-34% faster than hipBLASLt at 9-13
     # rows, 2-6% slower at 14-16.
     (16480, 2560): 13,
+    (5120, 8704): 13,
 }
 
 
