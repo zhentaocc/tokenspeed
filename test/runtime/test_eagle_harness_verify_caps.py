@@ -175,18 +175,23 @@ def test_measured_tables_per_tp_size(tmp_path) -> None:
     tp1 = MEASURED_W_TABLES[(*QWEN, 16, "gfx950", 1)]
     tp4 = MEASURED_W_TABLES[(*QWEN, 16, "gfx950", 4)]
     caps = [tp4.cap(bs, 0, 16) for bs in (1, 15, 16, 24, 32, 63, 64, 256)]
-    assert caps == [16, 16, 8, 16, 8, 8, 8, 8]
+    assert caps == [16, 16, 16, 8, 8, 8, 16, 16]
     assert tp4.w0_from == 0
     assert measured_w_table(QWEN, 16, "gfx950", 4) is tp4
+    tp2 = MEASURED_W_TABLES[(*QWEN, 16, "gfx950", 2)]
+    caps = [tp2.cap(bs, 1024, 16) for bs in (1, 15, 16, 64, 128)]
+    assert caps == [16, 16, 8, 8, 8]
+    assert tp2.w0_from == 128 and tp2.w0(128, 1023) and not tp2.w0(64, 0)
+    assert measured_w_table(QWEN, 16, "gfx950", 2) is tp2
     # A TP size without its own table runs TP 1's.
-    assert measured_w_table(QWEN, 16, "gfx950", 2) is tp1
+    assert measured_w_table(QWEN, 16, "gfx950", 8) is tp1
     assert (
         measured_w_table(QWEN, 32, "gfx950", 4)
         is MEASURED_W_TABLES[(*QWEN, 32, "gfx950", 1)]
     )
     assert measured_w_table(QWEN, 8, "gfx950", 4) is None
     assert resolve_verify_caps(QWEN, 16, "gfx950", "", 4) == VerifyCaps(tp4, "measured")
-    assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path), 2) == VerifyCaps(
+    assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path), 8) == VerifyCaps(
         tp1, "measured"
     )
     # The run directory's table still comes first.
