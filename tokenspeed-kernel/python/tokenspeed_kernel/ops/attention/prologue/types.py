@@ -55,7 +55,7 @@ class KVCacheFormat(Enum):
     FP4 = "fp4"
     FP8_PER_TENSOR = "fp8_per_tensor"
     FP8_PER_TOKEN_HEAD = "fp8_per_token_head"
-    # MLA latent rows: E2M1 codes, UE8M0 per 32, BF16 RoPE (kvcache.mla_mxfp4).
+    # MLA latent rows: E2M1 codes, UE8M0 per 32, E4M3 RoPE (kvcache.mla_mxfp4).
     MXFP4 = "mxfp4"
 
 
