@@ -67,8 +67,13 @@ Calibrate, then build::
 
 Without W=0 logs no entry is W=0.
 
-Batch sizes the logs or the cost data miss get no row (a batch reads its
-nearest lower row); rows equal to the one below them, leading uncapped rows
+Batch sizes the build cannot score (no cost data, or no curve of
+``--min-rounds`` rounds) take a fallback table's row: the shipped table of
+the target (``--model-path``) at the run directory's TP size
+(:func:`~.verify_caps.measured_w_table`), or ``--fallback-table``. That
+covers the cost data's batch sizes and the fallback's own rows; without a
+fallback they get no row (a batch reads its nearest lower row, uncapped
+below the first). Rows equal to the one below them, leading uncapped rows
 and trailing equal buckets are dropped (the table reads the same).
 """
 
@@ -80,6 +85,7 @@ import os
 import re
 import sys
 
+from tokenspeed.runtime.execution.drafter.eagle_harness.config import load_run_config
 from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     BatchCost,
     load_cost_data,
@@ -89,7 +95,11 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
     WTable,
+    gpu_arch,
+    measured_w_table,
+    parse_w_table,
     run_dir_w_table,
+    target_key,
 )
 
 __all__ = ["build_w_table", "compact_w_table", "main", "parse_accept_logs"]
@@ -182,6 +192,7 @@ def build_w_table(
     max_context: int = 0,
     min_rounds: int = MIN_ROUNDS,
     max_graph_bs: int | None = None,
+    fallback: WTable | None = None,
 ) -> tuple[WTable, dict[int, list[dict[int, tuple[float, float, float]]]]]:
     """Per batch size with cost data and acceptance curves and per context
     bucket of ``step`` tokens up to the one holding ``max_context`` (0: the
@@ -208,6 +219,12 @@ def build_w_table(
     from the smallest batch size from which W=0 wins it in every row up to
     ``max_graph_bs`` (eager rows past it keep their widths: serving's W=0
     rounds replay graphs).
+
+    The batch sizes of the cost data and of ``fallback``'s rows that score
+    no row (no cost data or no well-measured curve) take ``fallback``'s row
+    there (uncapped where it caps nothing), so a batch size the logs miss
+    serves the fallback's caps, not its nearest lower scored row's (or none
+    below the first). None: they get no row.
 
     Returns:
         The table (uncompacted), and per batch size and bucket each width's
@@ -304,18 +321,23 @@ def build_w_table(
     # Per bucket, W=0 from the smallest batch size from which it wins there
     # in every row; an eager row (past max_graph_bs: serving's W=0 rounds
     # replay graphs) logs no W=0 round and keeps its widths.
-    table_rows = [(bs, list(row)) for bs, row, _ in rows]
+    table_rows = [(bs, tuple(row)) for bs, row, _ in rows]
     for k in range(buckets):
         for i in reversed(range(len(rows))):
             if max_graph_bs is not None and rows[i][0] > max_graph_bs:
                 continue
             if not rows[i][2][k]:
                 break
-            table_rows[i][1][k] = 0
-    return (
-        WTable(step=step, rows=tuple((bs, tuple(row)) for bs, row in table_rows)),
-        report,
-    )
+            table_rows[i] = (table_rows[i][0], _with(table_rows[i][1], k, 0))
+    if fallback is not None:
+        scored = {bs for bs, _ in table_rows}
+        unscored = ({*cost_data} | {bs for bs, _ in fallback.rows}) - scored
+        table_rows += [(bs, fallback.widths(bs) or (verify_num,)) for bs in unscored]
+    return WTable(step=step, rows=tuple(sorted(table_rows))), report
+
+
+def _with(row: tuple[int, ...], k: int, value: int) -> tuple[int, ...]:
+    return row[:k] + (value,) + row[k + 1 :]
 
 
 def compact_w_table(table: WTable, verify_num: int) -> WTable:
@@ -387,6 +409,23 @@ def main(argv: list[str] | None = None) -> None:
     )
     b.add_argument("--min-rounds", type=int, default=MIN_ROUNDS)
     b.add_argument(
+        "--model-path",
+        default="",
+        help="the target model (its config.json): batch sizes the build cannot "
+        "score take its shipped table at the run directory's TP size",
+    )
+    b.add_argument(
+        "--arch",
+        default="",
+        help="the shipped table's GPU architecture (default: this GPU's)",
+    )
+    b.add_argument(
+        "--fallback-table",
+        default="",
+        help="the table batch sizes the build cannot score take instead "
+        "(inline JSON or a file; overrides --model-path)",
+    )
+    b.add_argument(
         "--max-cudagraph-capture-size",
         type=int,
         default=None,
@@ -396,6 +435,7 @@ def main(argv: list[str] | None = None) -> None:
     a = ap.parse_args(argv)
     cost_data = load_cost_data(os.path.join(a.run_dir, "cost"))
     verify_num = a.verify_num or max(max(_verify_ms(c, 0)) for c in cost_data.values())
+    fallback, fallback_from = _fallback_table(a, verify_num)
     table, report = build_w_table(
         cost_data,
         parse_accept_logs(a.accept_log),
@@ -404,9 +444,15 @@ def main(argv: list[str] | None = None) -> None:
         max_context=a.max_context,
         min_rounds=a.min_rounds,
         max_graph_bs=a.max_cudagraph_capture_size,
+        fallback=fallback,
     )
     print(f"verify window {verify_num}; per batch size and context bucket:")
     _report(report, sys.stdout)
+    unscored = sorted({bs for bs, _ in table.rows} - set(report))
+    if fallback is None:
+        print("no fallback table: unscored batch sizes read the nearest lower row")
+    elif unscored:
+        print(f"unscored batch sizes {unscored}: {fallback_from}'s rows")
     data = compact_w_table(table, verify_num).to_json()
     # Served only at this verify window.
     data["window"] = verify_num
@@ -416,6 +462,7 @@ def main(argv: list[str] | None = None) -> None:
         "verify_num": verify_num,
         "min_rounds": a.min_rounds,
         "max_cudagraph_capture_size": a.max_cudagraph_capture_size,
+        "fallback": fallback_from,
     }
     print(json.dumps(data))
     if a.out != "-":
@@ -424,6 +471,35 @@ def main(argv: list[str] | None = None) -> None:
             json.dump(data, f, indent=1)
             f.write("\n")
         print(f"wrote {out}")
+
+
+def _fallback_table(
+    a: argparse.Namespace, verify_num: int
+) -> tuple[WTable | None, str]:
+    """``--fallback-table``'s table, else the shipped one of ``--model-path``'s
+    target at ``--arch`` (this GPU's) and the run directory's TP size, and
+    where it came from (None, "": none)."""
+    if a.fallback_table:
+        return parse_w_table(a.fallback_table), "--fallback-table"
+    if not a.model_path:
+        return None, ""
+    path = a.model_path
+    if os.path.isdir(path):
+        path = os.path.join(path, "config.json")
+    with open(path, encoding="utf-8") as f:
+        config = json.load(f)
+    # A multimodal config holds the language model's in text_config.
+    config = config.get("text_config") or config
+    target = target_key(argparse.Namespace(**config))
+    arch = a.arch or gpu_arch("cuda")
+    run_config = os.path.join(a.run_dir, "config", "measure_config.json")
+    tp_size = 1
+    if os.path.exists(run_config):
+        tp_size = int(load_run_config(run_config).get("tp_size") or 1)
+    table = measured_w_table(target, verify_num, arch, tp_size)
+    if table is None:
+        return None, ""
+    return table, f"shipped {target} window {verify_num} {arch} TP{tp_size}"
 
 
 if __name__ == "__main__":

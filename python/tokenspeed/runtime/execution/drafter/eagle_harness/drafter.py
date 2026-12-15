@@ -542,7 +542,13 @@ class EagleHarness(Eagle4):
                 harness.max_requests,
                 cost_dir,
             )
-        key = (harness.target, verify_num, gpu_arch(self.device), harness.data_path)
+        key = (
+            harness.target,
+            verify_num,
+            gpu_arch(self.device),
+            harness.data_path,
+            mapping.attn.tp_size,
+        )
         caps = first_rank_value(lambda: resolve_verify_caps(*key), file_group)
         # Full-window verifies gain nothing from a table: its caps would only
         # shrink each round's tree. Only an explicit table still applies.

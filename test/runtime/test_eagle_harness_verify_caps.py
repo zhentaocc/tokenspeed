@@ -40,6 +40,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (  # 
     VerifyCaps,
     WTable,
     gpu_arch,
+    measured_w_table,
     parse_w_table,
     resolve_verify_caps,
     run_dir_w_table,
@@ -146,7 +147,7 @@ def test_w_table_caps_per_cost_interval() -> None:
 
 
 def test_measured_target_runs_its_table() -> None:
-    table = MEASURED_W_TABLES[(*QWEN, 16, "gfx950")]
+    table = MEASURED_W_TABLES[(*QWEN, 16, "gfx950", 1)]
     assert [table.cap(bs, 0, 16) for bs in (1, 16, 23, 24, 256)] == [16, 16, 16, 8, 8]
     assert table.cap(24, 64 * 1024, 16) == 8
     # W=0 from 128 requests below 1024 tokens of context.
@@ -158,7 +159,7 @@ def test_measured_target_runs_its_table() -> None:
 
 
 def test_measured_h32_table() -> None:
-    table = MEASURED_W_TABLES[(*QWEN, 32, "gfx950")]
+    table = MEASURED_W_TABLES[(*QWEN, 32, "gfx950", 1)]
     caps = [table.cap(bs, 0, 32) for bs in (1, 4, 5, 15, 16, 256)]
     assert caps == [32, 32, 16, 16, 8, 8]
     assert table.window == 32
@@ -168,6 +169,31 @@ def test_measured_h32_table() -> None:
     assert not table.w0(192, 8192) and not table.w0(191, 0) and not table.w0(128, 0)
     assert table.cap(192, 8192, 32) == 8
     assert resolve_verify_caps(QWEN, 32, "gfx950") == VerifyCaps(table, "measured")
+
+
+def test_measured_tables_per_tp_size(tmp_path) -> None:
+    tp1 = MEASURED_W_TABLES[(*QWEN, 16, "gfx950", 1)]
+    tp4 = MEASURED_W_TABLES[(*QWEN, 16, "gfx950", 4)]
+    caps = [tp4.cap(bs, 0, 16) for bs in (1, 15, 16, 24, 32, 63, 64, 256)]
+    assert caps == [16, 16, 8, 16, 8, 8, 8, 8]
+    assert tp4.w0_from == 0
+    assert measured_w_table(QWEN, 16, "gfx950", 4) is tp4
+    # A TP size without its own table runs TP 1's.
+    assert measured_w_table(QWEN, 16, "gfx950", 2) is tp1
+    assert (
+        measured_w_table(QWEN, 32, "gfx950", 4)
+        is MEASURED_W_TABLES[(*QWEN, 32, "gfx950", 1)]
+    )
+    assert measured_w_table(QWEN, 8, "gfx950", 4) is None
+    assert resolve_verify_caps(QWEN, 16, "gfx950", "", 4) == VerifyCaps(tp4, "measured")
+    assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path), 2) == VerifyCaps(
+        tp1, "measured"
+    )
+    # The run directory's table still comes first.
+    (tmp_path / RUN_DIR_W_TABLE).write_text(_TABLE)
+    assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path), 4).source == (
+        "run_dir"
+    )
 
 
 def test_run_dir_table_overrides_the_measured(tmp_path) -> None:
@@ -212,7 +238,7 @@ def test_wider_window_table_clamps_to_the_server_window(tmp_path) -> None:
     (tmp_path / run_dir_w_table(32)).write_text(h32)
     assert resolve_verify_caps(QWEN, 32, "gfx950", run).w_table == parse_w_table(h32)
     # The shipped window-16 table comes before the run directory's window 32.
-    want = VerifyCaps(MEASURED_W_TABLES[(*QWEN, 16, "gfx950")], "measured")
+    want = VerifyCaps(MEASURED_W_TABLES[(*QWEN, 16, "gfx950", 1)], "measured")
     assert resolve_verify_caps(QWEN, 16, "gfx950", run) == want
     # An unshipped target runs the window-32 table, clamped.
     caps = resolve_verify_caps(("llama", 1, 1), 16, "gfx950", run)

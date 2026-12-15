@@ -40,8 +40,8 @@ A drafter's table, the first that applies:
 3. The run directory's table of the verify window
    (``<speculative-data-path>/w_table_h<W>.json``, :func:`run_dir_w_table`),
    else its window-free one (``w_table.json``, :data:`RUN_DIR_W_TABLE`).
-4. The shipped table of the (target, verify window, GPU)
-   (:data:`MEASURED_W_TABLES`).
+4. The shipped table of the (target, verify window, GPU, TP size), else
+   of the same at TP 1 (:func:`measured_w_table`).
 5. The run directory's table of another window (the nearest wider one,
    else the widest narrower one).
 6. None: every round verifies its full width (the drafter warns that the
@@ -70,6 +70,7 @@ __all__ = [
     "VerifyCaps",
     "WTable",
     "gpu_arch",
+    "measured_w_table",
     "parse_w_table",
     "resolve_verify_caps",
     "run_dir_w_table",
@@ -272,9 +273,10 @@ def run_dir_w_table(window: int) -> str:
     return f"w_table_h{window}.json"
 
 
-# (target model_type, hidden size, layers, verify window, GPU arch) -> verify
-# width table measured (offline_w build).
-MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
+# (target model_type, hidden size, layers, verify window, GPU arch, TP size)
+# -> verify width table measured (offline_w build). A TP size without its own
+# table runs TP 1's (measured_w_table).
+MEASURED_W_TABLES: dict[tuple[str, int, int, int, str, int], WTable] = {
     # Qwen3.8-27B + EAGLE-4 draft (H16), MI355X, built from cost data to 16k
     # tokens and the curves of a chat (60 rounds, c1-c256) and an 8k-prefix
     # (c32, c64) benchmark: width 8 from 24 requests at every context (below,
@@ -284,8 +286,17 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
     # curves makes it W=0 from 96 below 3k, but a build from coding and math
     # curves alone makes it this, which serves those 2-3.5% faster at 128
     # requests (the chat benchmarks within 1.5%); W=0 loses 22-26% at 15k.
-    ("qwen3_5_text", 5120, 64, 16, "gfx950"): WTable.from_json(
+    ("qwen3_5_text", 5120, 64, 16, "gfx950", 1): WTable.from_json(
         {"step": 1024, "caps": {"24": [8], "128": [0, 8]}}
+    ),
+    # The same at TP4 (MI355X x4), built from TP4 cost data (batch 1-64, to
+    # 8k tokens) and TP4 curves of the chat benchmark (c4-c64): width 8 from
+    # 16 requests, 16 from 24 and 8 from 32 at every context (16 scores 3%
+    # more tokens per round time at 24, 8 scores 14-33% more at 32-48). The
+    # build's width 16 at 64 requests (2% more) served the chat benchmark
+    # 2.6% slower at c64 than width 8 and is left out. TP_MEASURED
+    ("qwen3_5_text", 5120, 64, 16, "gfx950", 4): WTable.from_json(
+        {"step": 1024, "caps": {"16": [8], "24": [16], "32": [8]}}
     ),
     # The same with H32, the same benchmarks: width 32 below 5 requests
     # (2-17% more tokens per round time than width 16), 16 from 5 and 8
@@ -294,7 +305,7 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
     # below 12 requests, few rounds each, smoothed to the majority width.
     # W=0 from 192 requests below 8k tokens of context (+42% at none, +8%
     # at 7k; the cost data ends at 8k there); at 96 and 128 it loses (1-31%).
-    ("qwen3_5_text", 5120, 64, 32, "gfx950"): WTable.from_json(
+    ("qwen3_5_text", 5120, 64, 32, "gfx950", 1): WTable.from_json(
         {
             "step": 1024,
             "caps": {"5": [16], "16": [8], "192": [0, 0, 0, 0, 0, 0, 0, 0, 8]},
@@ -321,6 +332,22 @@ def target_key(hf_text_config) -> tuple[str, int, int]:
         int(getattr(hf_text_config, "hidden_size", 0) or 0),
         int(getattr(hf_text_config, "num_hidden_layers", 0) or 0),
     )
+
+
+def measured_w_table(
+    target: tuple[str, int, int] | tuple[()],
+    window: int,
+    arch: str,
+    tp_size: int = 1,
+) -> WTable | None:
+    """The shipped table of ``target`` (:func:`target_key`) at verify
+    ``window`` on ``arch`` at ``tp_size``, else the same at TP 1 (None:
+    none)."""
+    for tp in dict.fromkeys((tp_size, 1)):
+        table = MEASURED_W_TABLES.get((*target, window, arch, tp))
+        if table is not None:
+            return table
+    return None
 
 
 def gpu_arch(device: torch.device | str) -> str:
@@ -371,12 +398,14 @@ def resolve_verify_caps(
     window: int,
     arch: str,
     run_dir: str = "",
+    tp_size: int = 1,
 ) -> VerifyCaps:
     """The verify width table of ``target`` (:func:`target_key`) at verify
-    ``window`` on ``arch`` with cost data in ``run_dir``: the environment's,
-    else none while ``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` calibrates,
-    else the run directory's (that window's, else the window-free one), else
-    the shipped one, else the run directory's of another window, else none.
+    ``window`` on ``arch`` at ``tp_size`` with cost data in ``run_dir``: the
+    environment's, else none while ``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS``
+    calibrates, else the run directory's (that window's, else the
+    window-free one), else the shipped one (:func:`measured_w_table`), else
+    the run directory's of another window, else none.
 
     A table of another verify window runs with its caps limited to the
     narrower window (:func:`_fit_window`); the run directory's tables of
@@ -404,7 +433,7 @@ def resolve_verify_caps(
             if os.path.isfile(path):
                 table = _fit_window(parse_w_table(path), window, path)
                 return VerifyCaps(table, "run_dir")
-    measured = MEASURED_W_TABLES.get((*target, window, arch))
+    measured = measured_w_table(target, window, arch, tp_size)
     if measured is not None:
         return VerifyCaps(measured, "measured")
     if run_dir and os.path.isdir(run_dir):

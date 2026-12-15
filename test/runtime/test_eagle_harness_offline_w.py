@@ -288,6 +288,37 @@ def test_build_needs_a_well_measured_curve() -> None:
     )
 
 
+def test_build_unscored_batch_sizes_take_the_fallback() -> None:
+    flat = {1: 15.0, 4: 15.0, 8: 18.0, 16: 23.0}
+    data = {1: _cost([flat]), 4: _cost([flat]), 16: _cost([flat]), 32: _cost([flat])}
+    accept = {
+        # Too few rounds at 4, none logged at 1 and 32: only 16 scores.
+        4: {16: {"rounds": 5, "ms": 20.0, "requests": 20, "al": _AL}},
+        16: {16: {"rounds": 100, "ms": 30.0, "requests": 1600, "al": _AL}},
+    }
+    alone, report = build_w_table(data, accept, verify_num=16)
+    assert alone.rows == ((16, (8, 8)),) and set(report) == {16}
+    fallback = WTable(step=1024, rows=((2, (4,)), (24, (16,)), (128, (0, 8))))
+    table, report = build_w_table(data, accept, verify_num=16, fallback=fallback)
+    assert set(report) == {16}
+    # The cost data's unscored 1, 4 and 32 and the fallback's 2, 24 and 128
+    # read the fallback (1: uncapped), 16 its scored row.
+    assert table.rows == (
+        (1, (16,)),
+        (2, (4,)),
+        (4, (4,)),
+        (16, (8, 8)),
+        (24, (16,)),
+        (32, (16,)),
+        (128, (0, 8)),
+    )
+    # Without it, 32 and 128 read 16's row; with it, the fallback's.
+    assert alone.cap(32, 0, 16) == 8 and table.cap(32, 0, 16) == 16
+    assert not alone.w0(128, 0) and table.w0(128, 0)
+    compact = compact_w_table(table, 16)
+    assert compact.rows == ((2, (4,)), (16, (8,)), (24, (16,)), (128, (0, 8)))
+
+
 def test_compact_drops_what_reads_the_same() -> None:
     table = WTable(
         step=1024,
@@ -351,3 +382,50 @@ def test_build_cli_writes_the_run_dirs_table(tmp_path, monkeypatch, capsys) -> N
     )
     assert not (run / run_dir_w_table(16)).exists()
     assert '"caps": {"16": [8]}' in capsys.readouterr().out
+
+
+def test_build_cli_falls_back_to_the_shipped_table(tmp_path, monkeypatch, capsys):
+    flat = {1: 15.0, 4: 15.0, 8: 18.0, 16: 23.0}
+    data = {16: _cost([flat]), 32: _cost([flat]), 64: _cost([flat])}
+    monkeypatch.setattr(offline_w, "load_cost_data", lambda path: data)
+    log = tmp_path / "acc_c16.log"
+    log.write_text(
+        "x EAGLE-Harness accept curves: " + _curves(16, 16, 100, 30.0, _AL) + "\n"
+    )
+    run = tmp_path / "run"
+    (run / "config").mkdir(parents=True)
+    (run / "config" / "measure_config.json").write_text(
+        '{"batch_size": 64, "tp_size": 4}'
+    )
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3_5",
+                "text_config": {
+                    "model_type": "qwen3_5_text",
+                    "hidden_size": 5120,
+                    "num_hidden_layers": 64,
+                },
+            }
+        )
+    )
+    argv = ["build", "--run-dir", str(run), "--accept-log", str(log), "--out", "-"]
+    shipped = argv + ["--model-path", str(model), "--arch", "gfx950"]
+    offline_w.main(shipped)
+    out = capsys.readouterr().out
+    data_out = json.loads(out.splitlines()[-1])
+    # The TP4 table's 24 and 32 rows (16 scores width 8 itself; 64 reads the
+    # 32 row's width 8, the same as the row below it).
+    assert data_out["caps"] == {"16": [8], "24": [16], "32": [8]}
+    assert "TP4" in data_out["meta"]["fallback"]
+    assert "unscored batch sizes [24, 32, 64]" in out
+    offline_w.main(argv + ["--fallback-table", '{"step": 1024, "caps": {"64": [4]}}'])
+    data_out = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert data_out["caps"] == {"16": [8], "32": [16], "64": [4]}
+    assert data_out["meta"]["fallback"] == "--fallback-table"
+    # No fallback: only the scored row.
+    offline_w.main(argv)
+    data_out = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert data_out["caps"] == {"16": [8]} and data_out["meta"]["fallback"] == ""
