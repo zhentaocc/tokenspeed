@@ -566,8 +566,6 @@ def test_idle_graph_grammar_adds_an_identity_batch():
 
 
 def test_drafter_future_inputs_keep_original_request_rows():
-    from contextlib import nullcontext
-
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
     from tokenspeed.runtime.execution.types import ForwardLogprobs
     from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
@@ -597,8 +595,6 @@ def test_drafter_future_inputs_keep_original_request_rows():
         device_module=SimpleNamespace(current_stream=lambda: None),
         drafter=SimpleNamespace(
             prepare_target_forward=lambda ctx: None,
-            target_forward_context=lambda ctx: nullcontext(),
-            target_forward_outputs=lambda ctx, logits_output: logits_output,
             rewrite_verify_outputs=lambda ctx, output_tokens, accept_lengths: None,
             run=lambda **kwargs: draft_tokens,
         ),
@@ -616,7 +612,7 @@ def test_drafter_future_inputs_keep_original_request_rows():
             req_pool_indices_buf=torch.tensor([4, 2, 5, 1]),
             input_lengths_buf=torch.tensor([1, 1, 3, 3], dtype=torch.int32),
         ),
-        _run_target_forward=lambda ctx: Output(torch.zeros(7, 64)),
+        _drafter_target_forward=lambda ctx: Output(torch.zeros(7, 64)),
         _decode_candidates=lambda ctx: None,
         _run_sampling=lambda *args: (tokens, lengths),
         _record_draft_final_cache_step=lambda num_extends: None,

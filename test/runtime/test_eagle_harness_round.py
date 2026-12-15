@@ -1255,11 +1255,12 @@ class _GraphBackend:
 
 
 class _Target:
-    """Stands in for the target forward as ``ModelExecutor`` runs it inside
-    the drafter's ``target_forward_context``: each row's logits and hidden
-    state a function of its input token alone, written (padded to the window
-    by ``target_forward_outputs``) to fixed buffers the test reads after a
-    replay. Logs the rows each captured width forwards."""
+    """The target forward as ``ModelExecutor`` runs it: its
+    ``_drafter_target_forward`` and ``_run_target_forward`` over a stand-in
+    model whose rows' logits and hidden states are each a function of the
+    row's input token alone, written (padded to the window) to fixed buffers
+    the test reads after a replay. Logs the rows each captured width
+    forwards."""
 
     def __init__(self, rounds: _Rounds) -> None:
         generator = torch.Generator().manual_seed(0)
@@ -1269,17 +1270,40 @@ class _Target:
         self.logits = torch.zeros((NODES, 128), device="cuda")
         self.hidden = torch.zeros((NODES, HIDDEN), device="cuda")
         self.forwarded: dict[int | None, int] = {}
+        executor = SimpleNamespace(
+            config=SimpleNamespace(pp_size=1, model_is_mrope=False),
+            drafter=rounds.drafter,
+            input_buffers=rounds.buffers,
+            runtime_states=rounds.states,
+            prefill_graph=SimpleNamespace(select_buckets=lambda ctx, mm: None),
+            model_runner=SimpleNamespace(forward=self._model),
+            _active_positions_override=None,
+            _active_multimodal_context=None,
+        )
+        for name in (
+            "_drafter_target_forward",
+            "_run_target_forward",
+            "_model_input_kwargs",
+        ):
+            method = functools.partial(getattr(ModelExecutor, name), executor)
+            setattr(executor, name, method)
+        self.executor = executor
+
+    def _model(
+        self, ctx: ForwardContext, input_ids, positions, **kwargs
+    ) -> LogitsProcessorOutput:
+        rows = ctx.input_num_tokens
+        assert input_ids.shape == positions.shape == (rows,)
+        self.forwarded[self.drafter._graph_query_tokens] = rows
+        ids = input_ids.long()
+        return LogitsProcessorOutput(
+            next_token_logits=torch.sin(self.table[ids]),
+            hidden_states=torch.tanh(self.embed[ids]),
+        )
 
     def __call__(self, *, bs: int, ctx: ForwardContext, sampling_info) -> tuple:
-        with self.drafter.target_forward_context(ctx):
-            rows = ctx.input_num_tokens
-            self.forwarded[self.drafter._graph_query_tokens] = rows
-            ids = self.buffers.input_ids_buf[:rows].long()
-            output = LogitsProcessorOutput(
-                next_token_logits=torch.sin(self.table[ids]),
-                hidden_states=torch.tanh(self.embed[ids]),
-            )
-        output = self.drafter.target_forward_outputs(ctx, output)
+        output = self.executor._drafter_target_forward(ctx)
+        assert ctx.input_num_tokens == NODES
         self.logits.copy_(output.next_token_logits)
         self.hidden.copy_(output.hidden_states)
         tokens = output.next_token_logits.argmax(dim=-1).to(torch.int32)

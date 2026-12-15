@@ -1951,6 +1951,16 @@ class ModelExecutor:
             **model_kwargs,
         )
 
+    def _drafter_target_forward(self, ctx: ForwardContext):
+        """The target forward inside the drafter's ``target_forward_context``
+        (a narrower verify forwards fewer rows), its outputs as the drafter's
+        ``target_forward_outputs`` (padded back to the window)."""
+        if self.drafter is None:
+            return self._run_target_forward(ctx)
+        with self.drafter.target_forward_context(ctx):
+            logits_output = self._run_target_forward(ctx)
+        return self.drafter.target_forward_outputs(ctx, logits_output)
+
     def _model_input_kwargs(
         self, num_tokens: int, bs: int, rows: slice | torch.Tensor
     ) -> dict[str, object]:
@@ -2396,12 +2406,7 @@ class ModelExecutor:
         if self.drafter is not None:
             self.drafter.prepare_target_forward(ctx)
 
-        if self.drafter is None:
-            logits_output = self._run_target_forward(ctx)
-        else:
-            with self.drafter.target_forward_context(ctx):
-                logits_output = self._run_target_forward(ctx)
-            logits_output = self.drafter.target_forward_outputs(ctx, logits_output)
+        logits_output = self._drafter_target_forward(ctx)
 
         if self.config.pp_size > 1 and not self._pp_is_last_stage:
             # Mid-pipeline stage: the model returned the boundary bundle, not
