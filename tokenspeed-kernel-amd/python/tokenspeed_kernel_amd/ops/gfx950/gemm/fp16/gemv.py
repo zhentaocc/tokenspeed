@@ -1191,12 +1191,24 @@ _PREFERRED_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     (4120, 5120): frozenset({1, 4, 16}),  # GDN in_proj_qkvzba
     (5120, 1536): frozenset({1, 4, 16}),  # GDN out_proj, attention o_proj
     (3584, 5120): frozenset({1, 4, 16}),  # attention QKV with the output gate
+    (62080, 5120): frozenset({1, 4}),  # LM head: 1-2% faster at 1-4 rows
+    # Its EAGLE-4 draft layer at TP4.
+    (128, 5120): frozenset({1, 4, 16}),  # low-rank candidate head down_proj
+    (3840, 10240): frozenset({4, 16}),  # draft attention QKV (to 8 rows)
+    (5120, 1280): frozenset({1, 4, 16}),  # draft attention o_proj
+    (5120, 4096): frozenset({1, 4, 16}),  # draft MLP down
+    (8192, 5120): frozenset({1, 4, 16}),  # draft MLP gate-up (to 8 rows)
     # Qwen3.8-27B TP2.
     (17408, 5120): frozenset({4}),  # MLP gate-up
     (5120, 8704): frozenset({1, 4, 16}),  # MLP down (to 13 rows)
     (8240, 5120): frozenset({1, 4}),  # GDN in_proj_qkvzba
     (5120, 3072): frozenset({1, 4, 16}),  # GDN out_proj, attention o_proj
     (7168, 5120): frozenset({1, 4, 16}),  # attention QKV with the output gate
+    (124160, 5120): frozenset({4}),  # LM head: 1-3% faster at 2-4 rows
+    # Its EAGLE-4 draft layer at TP2.
+    (5120, 2560): frozenset({1, 4, 16}),  # draft attention o_proj
+    (5120, 8192): frozenset({1, 4, 16}),  # draft MLP down (to 8 rows)
+    (16384, 5120): frozenset({1, 4, 16}),  # draft MLP gate-up (to 8 rows)
 }
 
 
@@ -1207,6 +1219,10 @@ _PREFERRED_LAST_M: dict[tuple[int, int], int] = {
     # rows, 2-6% slower at 14-16.
     (16480, 2560): 13,
     (5120, 8704): 13,
+    (3840, 10240): 8,
+    (8192, 5120): 8,
+    (5120, 8192): 8,
+    (16384, 5120): 8,
 }
 
 
