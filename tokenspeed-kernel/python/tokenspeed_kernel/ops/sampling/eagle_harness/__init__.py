@@ -78,6 +78,22 @@ def _kernel(op: str) -> SelectedKernel:
     return select_kernel("sampling", op, format_signature())
 
 
+# Row limits of the CUDA build (thirdparty/cuda/csrc), whose wrappers declare
+# no ``max_rows``: eagle_harness_sample_children checks ``rows <= 1024`` (the
+# noise key packs the row into 10 bits, eagle_harness_tree.cu), and
+# eagle_harness_policy_select_verify ranks at most ``kRankMaxRows`` = 32 rows
+# (eagle_harness_policy.cu).
+_CUDA_SAMPLED_MAX_ROWS = 1024
+_CUDA_POLICY_MAX_ROWS = 32
+
+
+def _max_rows(op: str, cuda_max_rows: int) -> int:
+    # The Triton build declares its limit on the implementation; the CUDA
+    # build does not, so its compiled limit applies.
+    max_rows = getattr(_kernel(op).impl, "max_rows", None)
+    return cuda_max_rows if max_rows is None else max_rows()
+
+
 def eagle_harness_device_chain_available() -> bool:
     """Whether the platform has the device-chain ops (device-side graph
     launch): ``eagle_harness_chain_*`` are usable only when this is True."""
@@ -263,7 +279,7 @@ def eagle_harness_sampled_max_rows() -> int:
     ``eagle_harness_sample_children`` draws for in one launch, as its
     implementation declares (``max_rows``): 1024 on both builds, whose
     noise key packs the row into 10 bits."""
-    return _kernel("eagle_harness_sample_children").impl.max_rows()
+    return _max_rows("eagle_harness_sample_children", _CUDA_SAMPLED_MAX_ROWS)
 
 
 def eagle_harness_tree_reject_sample(
@@ -495,7 +511,7 @@ def eagle_harness_policy_max_rows() -> int:
     ranks on this device, as its implementation declares (``max_rows``): 256
     for the Triton build on 64-wide wavefronts (CDNA), 32 on 32-wide ones
     and for the CUDA build."""
-    return _kernel("eagle_harness_policy_select_verify").impl.max_rows()
+    return _max_rows("eagle_harness_policy_select_verify", _CUDA_POLICY_MAX_ROWS)
 
 
 def eagle_harness_chain_load() -> None:
