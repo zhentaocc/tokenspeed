@@ -289,14 +289,22 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str, int], WTable] = {
     ("qwen3_5_text", 5120, 64, 16, "gfx950", 1): WTable.from_json(
         {"step": 1024, "caps": {"24": [8], "128": [0, 8]}}
     ),
-    # The same at TP4 (MI355X x4), built from TP4 cost data (batch 1-64, to
-    # 8k tokens) and TP4 curves of the chat benchmark (c4-c64): width 8 from
-    # 16 requests, 16 from 24 and 8 from 32 at every context (16 scores 3%
-    # more tokens per round time at 24, 8 scores 14-33% more at 32-48). The
-    # build's width 16 at 64 requests (2% more) served the chat benchmark
-    # 2.6% slower at c64 than width 8 and is left out. TP_MEASURED
+    # The same at TP4 (MI355X x4) with its tuned GEMMs, built from TP4 cost
+    # data (batch 1-64, to 8k tokens) and TP4 curves of the chat benchmark
+    # (c4-c64), at every context: width 16 below 24 requests (4-6% more
+    # tokens per round time at 8-12, within 1% at 16), 8 from 24 (within 1%
+    # at 24, 14-21% more at 32-48) and 16 from 64 (2% more).
     ("qwen3_5_text", 5120, 64, 16, "gfx950", 4): WTable.from_json(
-        {"step": 1024, "caps": {"16": [8], "24": [16], "32": [8]}}
+        {"step": 1024, "caps": {"24": [8], "64": [16]}}
+    ),
+    # The same at TP2 (MI355X x2) with its tuned GEMMs, built from TP2 cost
+    # data (batch 1-64, to 8k tokens) and TP2 curves of the chat benchmark
+    # (c4-c64): width 8 from 16 requests at every context (below, width 16
+    # makes 4-18% more tokens per round time; width 8 makes 3% more at 16,
+    # 1-2% at 24 and 14-15% at 32-64). The cost data ends at 64 requests:
+    # the 128 row is TP 1's (W=0 below 1k tokens of context).
+    ("qwen3_5_text", 5120, 64, 16, "gfx950", 2): WTable.from_json(
+        {"step": 1024, "caps": {"16": [8], "128": [0, 8]}}
     ),
     # The same with H32, the same benchmarks: width 32 below 5 requests
     # (2-17% more tokens per round time than width 16), 16 from 5 and 8

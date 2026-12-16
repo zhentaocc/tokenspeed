@@ -416,9 +416,9 @@ def test_build_cli_falls_back_to_the_shipped_table(tmp_path, monkeypatch, capsys
     offline_w.main(shipped)
     out = capsys.readouterr().out
     data_out = json.loads(out.splitlines()[-1])
-    # The TP4 table's 24 and 32 rows (16 scores width 8 itself; 64 reads the
-    # 32 row's width 8, the same as the row below it).
-    assert data_out["caps"] == {"16": [8], "24": [16], "32": [8]}
+    # The TP4 table's 64 row (16 scores width 8 itself; 24 and 32 read its
+    # 24 row's width 8, the same as the row below them).
+    assert data_out["caps"] == {"16": [8], "64": [16]}
     assert "TP4" in data_out["meta"]["fallback"]
     assert "unscored batch sizes [24, 32, 64]" in out
     offline_w.main(argv + ["--fallback-table", '{"step": 1024, "caps": {"64": [4]}}'])
