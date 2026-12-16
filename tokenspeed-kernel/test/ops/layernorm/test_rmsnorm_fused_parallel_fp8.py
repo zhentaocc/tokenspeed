@@ -18,12 +18,14 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The fused q/kv RMSNorm's per-128-group FP8 output of its first row set."""
+"""The fused q/kv RMSNorm's options on its first row set: the per-128-group
+FP8 output and the vocab shard embedding gather."""
 
 from __future__ import annotations
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.embedding import vocab_shard_embedding
 from tokenspeed_kernel.ops.layernorm.triton import rmsnorm_fused_parallel
 from tokenspeed_kernel.ops.quantization.triton import _fp8_token_group_quantize_kernel
 from utils import assert_no_triton_compile
@@ -126,3 +128,113 @@ def test_rejects_widths_off_the_group_grid():
             1e-6,
             group_fp8_out1=(codes, scales),
         )
+
+
+def _shard_lookup(rows: int, index_dtype: torch.dtype):
+    """An EAGLE draft input: a 5120-wide vocab shard (original rows, padding,
+    added rows) and ids inside, between and past its ranges."""
+    torch.manual_seed(rows)
+    org, padding, added = (500, 1000), 24, (2000, 2016)
+    table = torch.randn(
+        org[1] - org[0] + padding + added[1] - added[0] + 8, 5120, device="cuda"
+    )
+    table = table * torch.exp2(torch.randint(-4, 5, (table.shape[0], 1)).cuda())
+    edges = torch.tensor([0, 499, 500, 999, 1000, 1999, 2000, 2015, 2016, 5000])
+    ids = torch.cat([edges, torch.randint(0, 2100, (max(rows - 10, 0),))])[:rows]
+    hidden = torch.randn(rows, 5120, device="cuda").bfloat16()
+    w1 = (torch.rand(5120, device="cuda") + 0.5).bfloat16()
+    w2 = (torch.rand(5120, device="cuda") + 0.5).bfloat16()
+    return (
+        table.bfloat16(),
+        ids.to("cuda", index_dtype),
+        (org, padding, added),
+        (
+            hidden,
+            w1,
+            w2,
+        ),
+    )
+
+
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("rows", [1, 4, 10, 48, 129])
+def test_gathered_rows_match_the_lookup_then_the_norm(rows, index_dtype):
+    """Bit for bit ``vocab_shard_embedding`` then the norm, into the two
+    halves of one output row (the EAGLE input norm's layout); ids outside
+    the shard norm a zero row, and the FP8 output follows the gathered
+    rows."""
+    table, ids, (org, padding, added), (hidden, w1, w2) = _shard_lookup(
+        rows, index_dtype
+    )
+    embeds = vocab_shard_embedding(table, ids, org, padding, added)
+    expected = torch.empty(rows, 2 * 5120, device="cuda", dtype=torch.bfloat16)
+    rmsnorm_fused_parallel(
+        embeds, w1, expected[:, :5120], hidden, w2, expected[:, 5120:], 1e-6
+    )
+    out = torch.full_like(expected, float("nan"))
+    rmsnorm_fused_parallel(
+        table,
+        w1,
+        out[:, :5120],
+        hidden,
+        w2,
+        out[:, 5120:],
+        1e-6,
+        gather1=(ids, org, padding, added),
+    )
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+
+    codes = torch.empty((rows, 5120), device="cuda", dtype=torch.float8_e4m3fn)
+    scales = torch.empty((rows, 40), device="cuda", dtype=torch.float32)
+    rmsnorm_fused_parallel(
+        table,
+        w1,
+        out[:, :5120],
+        hidden,
+        w2,
+        out[:, 5120:],
+        1e-6,
+        group_fp8_out1=(codes, scales),
+        gather1=(ids, org, padding, added),
+    )
+    want_codes, want_scales = quantize_reciprocal(expected[:, :5120].contiguous())
+    assert torch.equal(codes.view(torch.uint8), want_codes.view(torch.uint8))
+    assert torch.equal(scales, want_scales)
+
+
+def test_gathered_rows_replay_in_a_graph_and_reuse_one_binary():
+    table, ids, (org, padding, added), (hidden, w1, w2) = _shard_lookup(64, torch.int64)
+    out = torch.empty(64, 2 * 5120, device="cuda", dtype=torch.bfloat16)
+
+    def run(rows):
+        rmsnorm_fused_parallel(
+            table,
+            w1,
+            out[:rows, :5120],
+            hidden[:rows],
+            w2,
+            out[:rows, 5120:],
+            1e-6,
+            gather1=(ids[:rows], org, padding, added),
+        )
+
+    run(1)
+    with assert_no_triton_compile(_rmsnorm_fused_parallel_kernel):
+        for rows in (3, 17, 64):
+            run(rows)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(8)
+    ids[:8].copy_(torch.arange(990, 998, device="cuda").flip(0))
+    graph.replay()
+    expected = torch.empty_like(out[:8])
+    rmsnorm_fused_parallel(
+        vocab_shard_embedding(table, ids[:8], org, padding, added),
+        w1,
+        expected[:, :5120],
+        hidden[:8],
+        w2,
+        expected[:, 5120:],
+        1e-6,
+    )
+    assert torch.equal(out[:8].view(torch.int16), expected.view(torch.int16))

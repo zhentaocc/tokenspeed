@@ -86,9 +86,15 @@ def _attention(
     return layer
 
 
-def _lane_router():
+class _RowTableLeaf(_StubLeaf):
+    """A leaf whose sliding-window lane decode reads one table row per lane."""
+
+    reads_lane_row_tables = True
+
+
+def _lane_router(leaf_cls=_RowTableLeaf):
     """A single-group draft router with sliding-window EAGLE-4 lanes (K = 2, 3 steps) bound."""
-    leaf = _StubLeaf(4, is_draft=True, spec=2)
+    leaf = leaf_cls(4, is_draft=True, spec=2)
     router = CacheGroupRouter(
         lambda gid, grain: leaf,
         is_draft=True,
@@ -141,6 +147,18 @@ def test_lane_rows_decode_over_their_requests_live_table_rows():
     rows = lanes.cascade_rows(leaf, 2)
     assert rows.row_page_table[:, :2].tolist() == [[9, 0], [9, 0], [5, 6], [5, 6]]
     lanes.active = False
+
+
+def test_lane_rows_skip_table_copies_for_leaves_reading_the_request_row():
+    """A leaf without per-row table reads gets the lane rows' prefix lengths
+    alone; no table row is copied per lane."""
+    router, leaf, lanes = _lane_router(_StubLeaf)
+    _refresh(router)
+    lanes.set_frontier(2, torch.tensor([5, 1], dtype=torch.int32))
+    rows = lanes.cascade_rows(leaf, 2)
+    assert rows.row_page_table is None
+    assert rows.row_prefix_lens.tolist() == [5, 5, 1, 1]
+    assert rows.page_table[:, :2].tolist() == [[5, 6], [9, 0]]
 
 
 def _window_masks(gen, num_rows, window, seen_width):

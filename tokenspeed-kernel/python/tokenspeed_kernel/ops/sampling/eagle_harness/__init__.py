@@ -25,11 +25,13 @@ name) to the kernel registered for the current platform (``cuda.py`` on
 NVIDIA, ``triton.py`` otherwise); every build of an op takes the same
 arguments and writes the same outputs.
 
-Two op groups are optional: the device-chain ops (a graph launching the
+Three op groups are optional: the device-chain ops (a graph launching the
 next depth's graph from the device; check
-``eagle_harness_device_chain_available()``) and the sampled-tree ops
+``eagle_harness_device_chain_available()``), the sampled-tree ops
 (``sample_children``, ``tree_reject_sample``, ``residual_sample``,
-``publish_draft_q``; check ``eagle_harness_sampled_trees_available()``).
+``publish_draft_q``; check ``eagle_harness_sampled_trees_available()``) and
+``draft_depth_step``, a depth update and its work deltas in one launch
+(check ``eagle_harness_draft_depth_step_available()``).
 """
 
 from __future__ import annotations
@@ -52,6 +54,8 @@ __all__ = [
     "eagle_harness_update_node_data",
     "eagle_harness_work_deltas",
     "eagle_harness_draft_depth_update",
+    "eagle_harness_draft_depth_step_available",
+    "eagle_harness_draft_depth_step",
     "eagle_harness_stable_topk_desc",
     "eagle_harness_write_verify_tree",
     "eagle_harness_sample_children",
@@ -175,6 +179,73 @@ def eagle_harness_draft_depth_update(
         cumu_count,
         verify_num,
         num_slots,
+    )
+
+
+@functools.cache
+def eagle_harness_draft_depth_step_available() -> bool:
+    """Whether the platform has ``eagle_harness_draft_depth_step``."""
+    try:
+        _kernel("eagle_harness_draft_depth_step")
+    except NoKernelFoundError:
+        return False
+    return True
+
+
+def eagle_harness_draft_depth_step(
+    child_probs: torch.Tensor,
+    child_tokens: torch.Tensor,
+    expanded: torch.Tensor,
+    child_hidden: torch.Tensor,
+    frontier_tokens: torch.Tensor,
+    frontier_scores: torch.Tensor,
+    frontier_hidden: torch.Tensor,
+    frontier_index: torch.Tensor,
+    pool_tokens: torch.Tensor,
+    pool_scores: torch.Tensor,
+    pool_prev: torch.Tensor,
+    work_scores: torch.Tensor,
+    sort_scores: torch.Tensor,
+    positions: torch.Tensor,
+    slot_starts: torch.Tensor,
+    lane_mask: torch.Tensor,
+    width: torch.Tensor,
+    depth: int,
+    cumu_count: torch.Tensor,
+    verify_num: torch.Tensor,
+    num_slots: int,
+    work_deltas: torch.Tensor | None = None,
+    live_rows: torch.Tensor | None = None,
+    node_count: torch.Tensor | None = None,
+) -> None:
+    """``eagle_harness_draft_depth_update`` and, given ``work_deltas``,
+    ``eagle_harness_work_deltas(work_scores, work_deltas, live_rows,
+    node_count, verify_num)`` after it, in one launch with the same results."""
+    return _kernel("eagle_harness_draft_depth_step")(
+        child_probs,
+        child_tokens,
+        expanded,
+        child_hidden,
+        frontier_tokens,
+        frontier_scores,
+        frontier_hidden,
+        frontier_index,
+        pool_tokens,
+        pool_scores,
+        pool_prev,
+        work_scores,
+        sort_scores,
+        positions,
+        slot_starts,
+        lane_mask,
+        width,
+        depth,
+        cumu_count,
+        verify_num,
+        num_slots,
+        work_deltas,
+        live_rows,
+        node_count,
     )
 
 

@@ -171,6 +171,10 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
         # from the first _prepare_prefix_history; None reads this rank's cache.
         self._prefix_history: PrefixHistoryGather | None = None
 
+    # Whether a sliding-window draft layer's lane decode reads one page-table
+    # row per lane (TreeCascadeRows.row_page_table); the lanes copy them only then.
+    reads_lane_row_tables = False
+
     def tree_support(self) -> TreeSupport:
         name = type(self).__name__
         return TreeSupport(

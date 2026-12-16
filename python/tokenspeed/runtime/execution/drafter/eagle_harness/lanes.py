@@ -48,7 +48,8 @@ class Eagle4TreeLanes(TreeDraftInputs):
       slot ``j`` at bit ``j % 64`` of word ``j // 64``.
     * A sliding-window draft layer (``slides``) sees the window frozen at
       the round's prefix end: each lane row decodes the committed prefix
-      alone, over a copy of its request's table row.
+      alone, over a copy of its request's table row where the leaf reads
+      one (``reads_lane_row_tables``).
     """
 
     def __init__(
@@ -91,6 +92,8 @@ class Eagle4TreeLanes(TreeDraftInputs):
         table = leaf.page_table_buf[:bs]
         row_table = row_prefix_lens = None
         if self.slides:
+            row_prefix_lens = self.frontier_rows[: bs * k]
+        if self.slides and leaf.reads_lane_row_tables:
             pages = leaf.page_table_buf.shape[1]
             row_tables = self._row_tables.get(leaf)
             if row_tables is None or row_tables.shape[1] != pages:
@@ -99,7 +102,6 @@ class Eagle4TreeLanes(TreeDraftInputs):
             row_table = row_tables[: bs * k]
             # The lane attention kernels read dense page-table rows.
             row_table.view(bs, k, -1).copy_(table[:, None].expand(-1, k, -1))
-            row_prefix_lens = self.frontier_rows[: bs * k]
         return TreeCascadeRows(
             page_table=table,
             seq_lens=self.window_seq_lens[:bs],

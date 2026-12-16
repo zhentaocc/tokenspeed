@@ -49,6 +49,8 @@ import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.sampling.eagle_harness import (
     eagle_harness_device_chain_available,
+    eagle_harness_draft_depth_step,
+    eagle_harness_draft_depth_step_available,
     eagle_harness_draft_depth_update,
     eagle_harness_publish_draft_q,
     eagle_harness_sample_children,
@@ -59,6 +61,7 @@ from tokenspeed_kernel.ops.sampling.eagle_harness import (
     eagle_harness_write_verify_tree,
 )
 from tokenspeed_kernel.ops.sampling.triton import logprob_topk
+from tokenspeed_kernel.workspace import capture_session
 from typing_extensions import override
 
 from tokenspeed.runtime.distributed.process_group_manager import (
@@ -1411,19 +1414,29 @@ class EagleHarness(Eagle4):
             self._tree_seed_lane_mask
         )
 
-    def _queue_work_deltas(self, rows: int, depth: int) -> None:
-        """Depth ``depth``'s work deltas over the live rows among ``rows``, at
-        the depths whose slot can ask for them (its work size; 0: none)."""
+    def _work_deltas_slots(
+        self, depth: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | tuple[()]:
+        """Depth ``depth``'s work deltas output, live rows and node count (its
+        work size; 0: none) at the depths whose slot can ask for them; none
+        elsewhere."""
         policy = self.policy
         if not policy.deltas_depth(depth):
-            return
-        eagle_harness_work_deltas(
-            self._pool["work"][:rows],
+            return ()
+        return (
             self._round["work_deltas"][depth % 2],
             self._round["live_rows"],
             policy.work_sizes[depth : depth + 1],
-            policy.past_verify_num,
         )
+
+    def _queue_work_deltas(self, rows: int, depth: int) -> None:
+        """Depth ``depth``'s work deltas over the live rows among ``rows``, at
+        the depths whose slot can ask for them."""
+        slots = self._work_deltas_slots(depth)
+        if slots:
+            eagle_harness_work_deltas(
+                self._pool["work"][:rows], *slots, self.policy.past_verify_num
+            )
 
     @override
     @maybe_inference_mode()
@@ -1451,7 +1464,11 @@ class EagleHarness(Eagle4):
                 torch.cuda.synchronize()
                 # The host launches depth 1 (an ordinary graph); the GPU, the rest.
                 graph = torch.cuda.CUDAGraph(keep_graph=chain is not None and depth > 1)
-                with torch.cuda.graph(graph, pool=pool, stream=stream):
+                # Kernel state kept across a launch's programs lives as long as the graph.
+                with (
+                    capture_session(graph),
+                    torch.cuda.graph(graph, pool=pool, stream=stream),
+                ):
                     self._draft_depth(
                         graph_bs, lanes, depth, decide=True, chain=chain is not None
                     )
@@ -1580,7 +1597,7 @@ class EagleHarness(Eagle4):
             else state["frontier_index"][(depth + 1) % 2][:bs]
         )
         words = tree_lanes.mask_words
-        eagle_harness_draft_depth_update(
+        update = (
             child_p,
             child_tokens,
             expanded,
@@ -1603,7 +1620,12 @@ class EagleHarness(Eagle4):
             policy.past_verify_num,
             tree_lanes.num_slots,
         )
-        self._queue_work_deltas(bs, depth)
+        if eagle_harness_draft_depth_step_available():
+            # The update and its work deltas in one launch.
+            eagle_harness_draft_depth_step(*update, *self._work_deltas_slots(depth))
+        else:
+            eagle_harness_draft_depth_update(*update)
+            self._queue_work_deltas(bs, depth)
         if decide and depth > 1:
             stream.wait_stream(decide_stream)
 

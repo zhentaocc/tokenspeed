@@ -21,7 +21,7 @@
 """Fused operators for normalization layers."""
 
 from collections.abc import Callable
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 import torch.nn as nn
@@ -61,6 +61,9 @@ from tokenspeed.runtime.utils import (
     get_colorful_logger,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import EmbeddingRowGather
 
 _platform = current_platform()
 _is_amd = _platform.is_amd
@@ -693,29 +696,60 @@ class FusedRMSNorm(nn.Module):
         """Return whether the fused implementation supports this input."""
         return input_q_a.device.type != "cpu"
 
+    @property
+    def gathers_q_a(self) -> bool:
+        """Whether ``forward`` can look the Q rows up itself (``gather_q_a``)."""
+        return _is_amd
+
     def forward(
         self,
-        input_q_a: torch.Tensor,
+        input_q_a: torch.Tensor | None,
         input_kv_a: torch.Tensor,
         output_q_a: torch.Tensor | None = None,
         output_kv_a: torch.Tensor | None = None,
         group_fp8_out_q_a: tuple[torch.Tensor, torch.Tensor] | None = None,
+        gather_q_a: "EmbeddingRowGather | None" = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Normalize two tensors in parallel using fused computation.
 
         Args:
-            input_q_a: Q tensor to normalize
+            input_q_a: Q tensor to normalize (``None`` with ``gather_q_a``)
             input_kv_a: KV tensor to normalize
             group_fp8_out_q_a: Optional E4M3 codes and FP32 scales the
                 normalized Q rows are also written to, quantized per 128
                 columns (``GroupFp8Rows``); AMD only.
+            gather_q_a: Optional embedding lookup whose rows are the Q rows,
+                gathered by the same launch into ``output_q_a``
+                (``gathers_q_a``).
 
         Returns:
             Tuple of (normalized_q_a, normalized_kv_a)
         """
         if group_fp8_out_q_a is not None and not _is_amd:
             raise ValueError("group_fp8_out_q_a is implemented on AMD only")
+        if gather_q_a is not None:
+            if not self.gathers_q_a or input_q_a is not None or output_q_a is None:
+                raise ValueError(
+                    "gather_q_a needs the AMD launch, no input_q_a and an output_q_a"
+                )
+            triton_rmsnorm_fused_parallel(
+                input1=gather_q_a.table,
+                weight1=self.weight_q_a,
+                output1=output_q_a,
+                input2=input_kv_a,
+                weight2=self.weight_kv_a,
+                output2=output_kv_a if output_kv_a is not None else input_kv_a,
+                eps=self.q_a_norm.variance_epsilon,
+                group_fp8_out1=group_fp8_out_q_a,
+                gather1=(
+                    gather_q_a.ids,
+                    gather_q_a.org_range,
+                    gather_q_a.num_org_padding,
+                    gather_q_a.added_range,
+                ),
+            )
+            return output_q_a, input_kv_a
         if _platform.is_npu:
             # Ascend uses the registered RMSNorm leaves. Preserve the dual
             # norm contract: omitted outputs overwrite their input buffers.

@@ -31,7 +31,9 @@ descending order. ``K`` is the lane count (children kept per depth).
 Every kernel fixes its arithmetic and reduction order and is launched
 without FMA contraction, so its results are deterministic bit for bit.
 Kernels that rewrite a buffer they also read (the frontier scores, the sort
-list, the lane masks) load everything first and store after a CTA barrier.
+list, the lane masks) load everything first and store after a CTA barrier;
+the depth step, which splits a row over several programs, stores from the
+row's last program to arrive.
 """
 
 from __future__ import annotations
@@ -131,6 +133,213 @@ def _work_deltas_kernel(
         tl.store(work_deltas_ptr + j, mean)
 
 
+@triton.jit
+def _depth_children(
+    child_probs_ptr,
+    child_tokens_ptr,
+    expanded_ptr,
+    frontier_scores_ptr,
+    lanes,
+    n,
+    K: tl.constexpr,
+    SORT: tl.constexpr,
+    LOG_SORT: tl.constexpr,
+):
+    """A row's ``K * K`` children as ``SORT``-entry vectors (``SORT = 2 **
+    LOG_SORT`` covering them): child position, path score (its probability
+    times its lane's frontier score), token and parent pool index; then the
+    first ``n`` path scores sorted descending with their child positions.
+
+    The sort is a descending bitonic network: pairs reaching past ``n``
+    skip and equal scores never swap, so the order is deterministic. For
+    ``SORT <= 16`` a wider network's further stages never swap (checked
+    over every 0/1 input), so the result is the 64-entry network's.
+    """
+    p = tl.arange(0, SORT)
+    in_lanes = p < K * K
+    probs = tl.load(child_probs_ptr + lanes * K + p, mask=in_lanes, other=0.0)
+    parent_score = tl.load(
+        frontier_scores_ptr + lanes + p // K, mask=in_lanes, other=0.0
+    )
+    score = probs * parent_score
+    tokens = tl.load(child_tokens_ptr + lanes * K + p, mask=in_lanes, other=0)
+    prev = tl.load(expanded_ptr + lanes + p // K, mask=in_lanes, other=0)
+
+    v = tl.where(p < n, score, -1e10)
+    x = p
+    for size_log in tl.static_range(1, LOG_SORT + 1):
+        size = 1 << size_log
+        for stride_log in tl.static_range(size_log - 1, -1, -1):
+            stride = 1 << stride_log
+            partner = p ^ stride
+            o = tl.gather(v, partner, 0)
+            ox = tl.gather(x, partner, 0)
+            lower = (p & stride) == 0
+            descending = (p & size) == 0
+            swap = ((p | stride) < n) & tl.where(lower == descending, v < o, v > o)
+            v = tl.where(swap, o, v)
+            x = tl.where(swap, ox, x)
+    return p, score, tokens, prev, v, x
+
+
+@triton.jit
+def _depth_sort_ranks(sort_row, v, head, total, RANKS: tl.constexpr):
+    """The first ``total`` entries of ``[sort list head (``head`` entries),
+    sorted children]`` and their stable descending ranks (ties to the
+    earlier entry), counted 32 entries at a time; ``RANKS`` is a power of
+    two covering ``total``."""
+    e = tl.arange(0, RANKS)
+    e_head = e < head
+    e_ok = e < total
+    key = tl.where(
+        e_head,
+        tl.load(sort_row + e, mask=e_head, other=0.0),
+        tl.gather(v, tl.where(e_ok & ~e_head, e - head, 0), 0),
+    )
+    rank = tl.zeros([RANKS], dtype=tl.int32)
+    for start in range(0, total, 32):
+        jj = start + tl.arange(0, 32)
+        j_head = jj < head
+        j_ok = jj < total
+        other = tl.where(
+            j_head,
+            tl.load(sort_row + jj, mask=j_head, other=0.0),
+            tl.gather(v, tl.where(j_ok & ~j_head, jj - head, 0), 0),
+        )
+        before = (other[None, :] > key[:, None]) | (
+            (other[None, :] == key[:, None]) & (jj[None, :] < e[:, None])
+        )
+        rank += tl.sum((before & j_ok[None, :]).to(tl.int32), axis=1)
+    return e, e_head, e_ok, key, rank
+
+
+@triton.jit
+def _depth_lane_masks(
+    lane_mask_ptr,
+    lanes,
+    lane,
+    lane_ok,
+    best_parent,
+    depth,
+    num_slots,
+    K: tl.constexpr,
+    K_PAD: tl.constexpr,
+    MASK_WORDS: tl.constexpr,
+    MASK_PAD: tl.constexpr,
+):
+    """The next depth's lane masks (the parent lane's, plus the lane's own
+    slot), their words and which of them to write (none when depth
+    ``depth + 1`` does not fit in the window)."""
+    word = tl.arange(0, MASK_PAD)
+    mask_ok = lane_ok[:, None] & (word[None, :] < MASK_WORDS)
+    write_masks = (depth + 1) * K <= num_slots
+    old_mask = tl.load(
+        lane_mask_ptr + (lanes + best_parent[:, None]) * MASK_WORDS + word[None, :],
+        mask=mask_ok & write_masks,
+        other=0,
+    )
+    slot = depth * K + lane
+    own = tl.where(
+        (slot // 64)[:, None] == word[None, :],
+        tl.full([K_PAD, MASK_PAD], 1, tl.int64) << (slot % 64).to(tl.int64)[:, None],
+        0,
+    )
+    return word, mask_ok & write_masks, old_mask | own
+
+
+@triton.jit
+def _depth_store(
+    pool_tokens_ptr,
+    pool_scores_ptr,
+    pool_prev_ptr,
+    frontier_tokens_ptr,
+    frontier_scores_ptr,
+    frontier_index_ptr,
+    work_row,
+    sort_row,
+    lane_mask_ptr,
+    positions_ptr,
+    slot_starts_ptr,
+    b,
+    node_row,
+    lanes,
+    depth,
+    cumu_count,
+    n,
+    p,
+    score,
+    tokens,
+    prev,
+    lane,
+    lane_ok,
+    best_child,
+    best_score,
+    best_token,
+    head,
+    kept,
+    e,
+    e_head,
+    e_ok,
+    key,
+    rank,
+    word,
+    mask_store,
+    new_mask,
+    positions,
+    slot_start,
+    K: tl.constexpr,
+    MASK_WORDS: tl.constexpr,
+):
+    """A depth update's row stores: the children appended to the pool, the
+    next frontier, the merged sort list and work list, the lane masks and
+    the lanes' next slots."""
+    # Draft depth d >= 1's children enter the pool at path score * DEPTH_DECAY^(d + 1).
+    DEPTH_DECAY: tl.constexpr = 0.9999
+
+    decay = libdevice.pow(
+        tl.full([], DEPTH_DECAY, tl.float32), (depth + 1).to(tl.float32)
+    )
+    child_ok = p < n
+    tl.store(pool_tokens_ptr + node_row + cumu_count + p, tokens, mask=child_ok)
+    tl.store(pool_scores_ptr + node_row + cumu_count + p, score * decay, mask=child_ok)
+    tl.store(pool_prev_ptr + node_row + cumu_count + p, prev, mask=child_ok)
+
+    tl.store(frontier_index_ptr + lanes + lane, cumu_count + best_child, mask=lane_ok)
+    tl.store(frontier_scores_ptr + lanes + lane, best_score, mask=lane_ok)
+    tl.store(frontier_tokens_ptr + lanes + lane, best_token, mask=lane_ok)
+    tl.store(work_row + head + lane, best_score, mask=lane_ok)
+    tl.store(work_row + e, key, mask=e_head)
+    tl.store(sort_row + rank, key, mask=e_ok & (rank < kept))
+    tl.store(
+        lane_mask_ptr + (lanes + lane[:, None]) * MASK_WORDS + word[None, :],
+        new_mask,
+        mask=mask_store,
+    )
+    tl.store(positions_ptr + lanes + lane, positions + 1, mask=lane_ok)
+    tl.store(slot_starts_ptr + b, slot_start + K)
+
+
+@triton.jit
+def _copy_hidden_rows(
+    child_hidden_ptr,
+    frontier_hidden_ptr,
+    lanes,
+    lane,
+    lane_ok,
+    best_parent,
+    h0,
+    hidden_size,
+    BLOCK_H: tl.constexpr,
+):
+    """Columns ``h0 .. h0 + BLOCK_H`` of the frontier's input hidden rows:
+    their parent lanes' output rows."""
+    src = child_hidden_ptr + (lanes + best_parent).to(tl.int64)[:, None] * hidden_size
+    dst = frontier_hidden_ptr + (lanes + lane).to(tl.int64)[:, None] * hidden_size
+    h = h0 + tl.arange(0, BLOCK_H)
+    ok = lane_ok[:, None] & (h < hidden_size)[None, :]
+    tl.store(dst + h[None, :], tl.load(src + h[None, :], mask=ok), mask=ok)
+
+
 @triton.jit(
     do_not_specialize=[
         "node_stride",
@@ -207,9 +416,6 @@ def _draft_depth_update_kernel(
     are device int32 ``[1]`` scalars, so one compiled launch serves every
     round.
     """
-    # Draft depth d >= 1's children enter the pool at path score * DEPTH_DECAY^(d + 1).
-    DEPTH_DECAY: tl.constexpr = 0.9999
-
     b = tl.program_id(0).to(tl.int64)
     width = tl.load(width_ptr)
     cumu_count = tl.load(cumu_count_ptr)
@@ -225,31 +431,17 @@ def _draft_depth_update_kernel(
     work_row = work_scores_ptr + b * work_stride
 
     # --- Loads (every buffer rewritten below is read before the barrier).
-    p = tl.arange(0, 64)
-    in_lanes = p < K * K
-    probs = tl.load(child_probs_ptr + lanes * K + p, mask=in_lanes, other=0.0)
-    parent_score = tl.load(
-        frontier_scores_ptr + lanes + p // K, mask=in_lanes, other=0.0
+    p, score, tokens, prev, v, x = _depth_children(
+        child_probs_ptr,
+        child_tokens_ptr,
+        expanded_ptr,
+        frontier_scores_ptr,
+        lanes,
+        n,
+        K,
+        64,
+        6,
     )
-    score = probs * parent_score
-    tokens = tl.load(child_tokens_ptr + lanes * K + p, mask=in_lanes, other=0)
-    prev = tl.load(expanded_ptr + lanes + p // K, mask=in_lanes, other=0)
-
-    # Descending bitonic sort of 64 positions; pairs reaching past n skip, ties never swap.
-    v = tl.where(p < n, score, -1e10)
-    x = p
-    for size_log in tl.static_range(1, 7):
-        size = 1 << size_log
-        for stride_log in tl.static_range(size_log - 1, -1, -1):
-            stride = 1 << stride_log
-            partner = p ^ stride
-            o = tl.gather(v, partner, 0)
-            ox = tl.gather(x, partner, 0)
-            lower = (p & stride) == 0
-            descending = (p & size) == 0
-            swap = ((p | stride) < n) & tl.where(lower == descending, v < o, v > o)
-            v = tl.where(swap, o, v)
-            x = tl.where(swap, ox, x)
 
     # The frontier: the best K children, their parent lanes.
     lane = tl.arange(0, K_PAD)
@@ -262,83 +454,326 @@ def _draft_depth_update_kernel(
         child_tokens_ptr + lanes * K + best_child, mask=lane_ok, other=0
     )
 
-    # The stable rank of each entry of [sort list head, sorted children]: the best
-    # `kept` land at their rank.
-    total = head + n
-    e = tl.arange(0, 512)
-    e_head = e < head
-    e_ok = e < total
-    key = tl.where(
-        e_head,
-        tl.load(sort_row + e, mask=e_head, other=0.0),
-        tl.gather(v, tl.where(e_ok & ~e_head, e - head, 0), 0),
+    # The best `kept` entries of [sort list head, sorted children] land at their rank.
+    e, e_head, e_ok, key, rank = _depth_sort_ranks(sort_row, v, head, head + n, 512)
+    word, mask_store, new_mask = _depth_lane_masks(
+        lane_mask_ptr,
+        lanes,
+        lane,
+        lane_ok,
+        best_parent,
+        depth,
+        num_slots,
+        K,
+        K_PAD,
+        MASK_WORDS,
+        MASK_PAD,
     )
-    rank = tl.zeros([512], dtype=tl.int32)
-    for start in range(0, total, 32):
-        jj = start + tl.arange(0, 32)
-        j_head = jj < head
-        j_ok = jj < total
-        other = tl.where(
-            j_head,
-            tl.load(sort_row + jj, mask=j_head, other=0.0),
-            tl.gather(v, tl.where(j_ok & ~j_head, jj - head, 0), 0),
-        )
-        before = (other[None, :] > key[:, None]) | (
-            (other[None, :] == key[:, None]) & (jj[None, :] < e[:, None])
-        )
-        rank += tl.sum((before & j_ok[None, :]).to(tl.int32), axis=1)
-
-    # The next depth's lane masks: the parent lane's, plus the lane's own slot.
-    word = tl.arange(0, MASK_PAD)
-    mask_ok = lane_ok[:, None] & (word[None, :] < MASK_WORDS)
-    write_masks = (depth + 1) * K <= num_slots
-    old_mask = tl.load(
-        lane_mask_ptr + (lanes + best_parent[:, None]) * MASK_WORDS + word[None, :],
-        mask=mask_ok & write_masks,
-        other=0,
-    )
-    slot = depth * K + lane
-    own = tl.where(
-        (slot // 64)[:, None] == word[None, :],
-        tl.full([K_PAD, MASK_PAD], 1, tl.int64) << (slot % 64).to(tl.int64)[:, None],
-        0,
-    )
-    new_mask = old_mask | own
     positions = tl.load(positions_ptr + lanes + lane, mask=lane_ok, other=0)
     slot_start = tl.load(slot_starts_ptr + b)
 
     tl.debug_barrier()
 
     # --- Stores.
-    decay = libdevice.pow(
-        tl.full([], DEPTH_DECAY, tl.float32), (depth + 1).to(tl.float32)
-    )
-    child_ok = p < n
-    tl.store(pool_tokens_ptr + node_row + cumu_count + p, tokens, mask=child_ok)
-    tl.store(pool_scores_ptr + node_row + cumu_count + p, score * decay, mask=child_ok)
-    tl.store(pool_prev_ptr + node_row + cumu_count + p, prev, mask=child_ok)
-
-    tl.store(frontier_index_ptr + lanes + lane, cumu_count + best_child, mask=lane_ok)
-    tl.store(frontier_scores_ptr + lanes + lane, best_score, mask=lane_ok)
-    tl.store(frontier_tokens_ptr + lanes + lane, best_token, mask=lane_ok)
-    tl.store(work_row + head + lane, best_score, mask=lane_ok)
-    tl.store(work_row + e, key, mask=e_head)
-    tl.store(sort_row + rank, key, mask=e_ok & (rank < kept))
-    tl.store(
-        lane_mask_ptr + (lanes + lane[:, None]) * MASK_WORDS + word[None, :],
+    _depth_store(
+        pool_tokens_ptr,
+        pool_scores_ptr,
+        pool_prev_ptr,
+        frontier_tokens_ptr,
+        frontier_scores_ptr,
+        frontier_index_ptr,
+        work_row,
+        sort_row,
+        lane_mask_ptr,
+        positions_ptr,
+        slot_starts_ptr,
+        b,
+        node_row,
+        lanes,
+        depth,
+        cumu_count,
+        n,
+        p,
+        score,
+        tokens,
+        prev,
+        lane,
+        lane_ok,
+        best_child,
+        best_score,
+        best_token,
+        head,
+        kept,
+        e,
+        e_head,
+        e_ok,
+        key,
+        rank,
+        word,
+        mask_store,
         new_mask,
-        mask=mask_ok & write_masks,
+        positions,
+        slot_start,
+        K,
+        MASK_WORDS,
     )
-    tl.store(positions_ptr + lanes + lane, positions + 1, mask=lane_ok)
-    tl.store(slot_starts_ptr + b, slot_start + K)
-
-    # The frontier's input hidden rows: their parent lanes' output rows.
-    src = child_hidden_ptr + (lanes + best_parent).to(tl.int64)[:, None] * hidden_size
-    dst = frontier_hidden_ptr + (lanes + lane).to(tl.int64)[:, None] * hidden_size
     for h0 in range(0, hidden_size, BLOCK_H):
-        h = h0 + tl.arange(0, BLOCK_H)
-        ok = lane_ok[:, None] & (h < hidden_size)[None, :]
-        tl.store(dst + h[None, :], tl.load(src + h[None, :], mask=ok), mask=ok)
+        _copy_hidden_rows(
+            child_hidden_ptr,
+            frontier_hidden_ptr,
+            lanes,
+            lane,
+            lane_ok,
+            best_parent,
+            h0,
+            hidden_size,
+            BLOCK_H,
+        )
+
+
+@triton.jit
+def _batch_work_deltas(
+    work_scores_ptr,
+    work_deltas_ptr,
+    live_rows_ptr,
+    node_count_ptr,
+    verify_num,
+    work_stride,
+    NUM_DELTAS: tl.constexpr,
+    DELTA_PAD: tl.constexpr,
+    ROWS_PAD: tl.constexpr,
+    LOG_ROWS: tl.constexpr,
+):
+    """``_work_deltas_kernel``'s ``NUM_DELTAS`` deltas in one program: a
+    ``[DELTA_PAD, ROWS_PAD]`` tile of (``j``, row) merges, each adding the
+    same scores in the same order as that kernel's lane, then the same
+    halving tree over the rows (``ROWS_PAD = 2 ** LOG_ROWS`` covers the
+    live rows; that kernel's wider tree only adds exact zeros first)."""
+    node_count = tl.load(node_count_ptr)
+    if node_count != 0:
+        batch_size = tl.load(live_rows_ptr)
+        j = tl.arange(0, DELTA_PAD)[:, None]
+        row = tl.arange(0, ROWS_PAD)[None, :]
+        live = (row < batch_size) & (j < NUM_DELTAS)
+        head = work_scores_ptr + row.to(tl.int64) * work_stride
+        tail = head + node_count
+        k = tl.minimum(node_count + j, verify_num)
+        pa = tl.zeros([DELTA_PAD, ROWS_PAD], dtype=tl.int32)
+        pb = tl.zeros([DELTA_PAD, ROWS_PAD], dtype=tl.int32)
+        total = tl.zeros([DELTA_PAD, ROWS_PAD], dtype=tl.float32)
+        for step in range(0, tl.minimum(node_count + NUM_DELTAS - 1, verify_num)):
+            go = live & (step < k)
+            va = tl.load(head + pa, mask=go & (pa < node_count), other=0.0)
+            vb = tl.load(tail + pb, mask=go & (pb < j), other=0.0)
+            take_a = va >= vb
+            total = tl.where(go, total + tl.where(take_a, va, vb), total)
+            pa += take_a.to(tl.int32)
+            pb += (~take_a).to(tl.int32)
+        # The halving tree: lane t adds lane t + half, half = ROWS_PAD / 2 .. 1.
+        for _ in tl.static_range(LOG_ROWS):
+            total = tl.sum(
+                tl.reshape(total, (DELTA_PAD, 2, total.shape[1] // 2)), axis=1
+            )
+        mean = tl.math.div_rn(
+            tl.reshape(total, (DELTA_PAD,)), batch_size.to(tl.float32)
+        )
+        d = tl.arange(0, DELTA_PAD)
+        tl.store(work_deltas_ptr + d, mean, mask=d < NUM_DELTAS)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "node_stride",
+        "work_stride",
+        "sort_stride",
+        "depth",
+        "num_slots",
+        "hidden_size",
+    ]
+)
+def _draft_depth_step_kernel(
+    child_probs_ptr,  # [rows, K, K]
+    child_tokens_ptr,  # [rows, K, K]
+    expanded_ptr,  # [rows, K]
+    child_hidden_ptr,  # [rows, K, H]
+    frontier_tokens_ptr,  # [rows, K]
+    frontier_scores_ptr,  # [rows, K]
+    frontier_hidden_ptr,  # [rows, K, H]
+    frontier_index_ptr,  # [rows, K]
+    pool_tokens_ptr,
+    pool_scores_ptr,
+    pool_prev_ptr,
+    work_scores_ptr,
+    sort_scores_ptr,
+    positions_ptr,  # [rows, K]
+    slot_starts_ptr,  # [rows]
+    lane_mask_ptr,  # [rows, K, MASK_WORDS]
+    width_ptr,
+    cumu_count_ptr,
+    verify_num_ptr,
+    work_deltas_ptr,  # [NUM_DELTAS] (DELTAS)
+    live_rows_ptr,  # (DELTAS)
+    node_count_ptr,  # (DELTAS)
+    counters_ptr,  # int32 [1 + rows], zero between launches
+    node_stride,
+    work_stride,
+    sort_stride,
+    depth,
+    num_slots,
+    hidden_size,
+    K: tl.constexpr,
+    K_PAD: tl.constexpr,
+    MASK_WORDS: tl.constexpr,
+    MASK_PAD: tl.constexpr,
+    SORT: tl.constexpr,
+    LOG_SORT: tl.constexpr,
+    RANKS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    DELTAS: tl.constexpr,
+    NUM_DELTAS: tl.constexpr,
+    DELTA_PAD: tl.constexpr,
+    ROWS_PAD: tl.constexpr,
+    LOG_ROWS: tl.constexpr,
+):
+    """``_draft_depth_update_kernel`` and, with ``DELTAS``, then
+    ``_work_deltas_kernel``, in one launch with the same results (grid:
+    ``rows`` x the hidden row's ``BLOCK_H``-column blocks).
+
+    Every program of a row computes the row's update and copies its block
+    of the frontier's hidden rows; the row's last program to finish (by
+    the row's arrival counter) does the row's stores. With ``DELTAS``, the
+    last row to finish (by the batch counter, ``counters[0]``) then writes
+    the work deltas. Each last program resets its counter. ``SORT = 2 **
+    LOG_SORT`` covers ``K * K`` and ``RANKS`` the sort list plus the
+    children; ``NUM_DELTAS`` is ``K + 1``.
+    """
+    b = tl.program_id(0).to(tl.int64)
+    width = tl.load(width_ptr)
+    cumu_count = tl.load(cumu_count_ptr)
+    verify_num = tl.load(verify_num_ptr)
+    n = width * K
+    head = tl.minimum(verify_num, cumu_count)
+    kept = tl.minimum(verify_num, cumu_count + n)
+    lanes = b * K
+    node_row = b * node_stride
+    sort_row = sort_scores_ptr + b * sort_stride
+    work_row = work_scores_ptr + b * work_stride
+
+    p, score, tokens, prev, v, x = _depth_children(
+        child_probs_ptr,
+        child_tokens_ptr,
+        expanded_ptr,
+        frontier_scores_ptr,
+        lanes,
+        n,
+        K,
+        SORT,
+        LOG_SORT,
+    )
+    lane = tl.arange(0, K_PAD)
+    lane_ok = lane < K
+    lane_safe = tl.where(lane_ok, lane, 0)
+    best_child = tl.gather(x, lane_safe, 0)
+    best_score = tl.gather(v, lane_safe, 0)
+    best_parent = best_child // K
+    best_token = tl.load(
+        child_tokens_ptr + lanes * K + best_child, mask=lane_ok, other=0
+    )
+    _copy_hidden_rows(
+        child_hidden_ptr,
+        frontier_hidden_ptr,
+        lanes,
+        lane,
+        lane_ok,
+        best_parent,
+        tl.program_id(1) * BLOCK_H,
+        hidden_size,
+        BLOCK_H,
+    )
+    e, e_head, e_ok, key, rank = _depth_sort_ranks(sort_row, v, head, head + n, RANKS)
+    word, mask_store, new_mask = _depth_lane_masks(
+        lane_mask_ptr,
+        lanes,
+        lane,
+        lane_ok,
+        best_parent,
+        depth,
+        num_slots,
+        K,
+        K_PAD,
+        MASK_WORDS,
+        MASK_PAD,
+    )
+    positions = tl.load(positions_ptr + lanes + lane, mask=lane_ok, other=0)
+    slot_start = tl.load(slot_starts_ptr + b)
+
+    # Every program of the row has read the row before its last one stores:
+    # a program is one wave (num_warps 1), so the release of its count waits
+    # for all of its loads and stores.
+    tl.debug_barrier()
+    done = tl.atomic_add(counters_ptr + 1 + b, 1, sem="acq_rel", scope="gpu")
+    if done == tl.num_programs(1) - 1:
+        _depth_store(
+            pool_tokens_ptr,
+            pool_scores_ptr,
+            pool_prev_ptr,
+            frontier_tokens_ptr,
+            frontier_scores_ptr,
+            frontier_index_ptr,
+            work_row,
+            sort_row,
+            lane_mask_ptr,
+            positions_ptr,
+            slot_starts_ptr,
+            b,
+            node_row,
+            lanes,
+            depth,
+            cumu_count,
+            n,
+            p,
+            score,
+            tokens,
+            prev,
+            lane,
+            lane_ok,
+            best_child,
+            best_score,
+            best_token,
+            head,
+            kept,
+            e,
+            e_head,
+            e_ok,
+            key,
+            rank,
+            word,
+            mask_store,
+            new_mask,
+            positions,
+            slot_start,
+            K,
+            MASK_WORDS,
+        )
+        tl.store(counters_ptr + 1 + b, 0)
+        if DELTAS:
+            # Every row's work list is stored before the last row's deltas read it.
+            tl.debug_barrier()
+            rows_done = tl.atomic_add(counters_ptr, 1, sem="acq_rel", scope="gpu")
+            if rows_done == tl.num_programs(0) - 1:
+                _batch_work_deltas(
+                    work_scores_ptr,
+                    work_deltas_ptr,
+                    live_rows_ptr,
+                    node_count_ptr,
+                    verify_num,
+                    work_stride,
+                    NUM_DELTAS,
+                    DELTA_PAD,
+                    ROWS_PAD,
+                    LOG_ROWS,
+                )
+                tl.store(counters_ptr, 0)
 
 
 @triton.jit

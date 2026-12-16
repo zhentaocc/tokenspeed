@@ -24,6 +24,8 @@ import numpy as np
 import pytest
 import torch
 from tokenspeed_kernel.ops.sampling.eagle_harness import (
+    eagle_harness_draft_depth_step,
+    eagle_harness_draft_depth_step_available,
     eagle_harness_draft_depth_update,
     eagle_harness_publish_draft_q,
     eagle_harness_residual_sample,
@@ -38,6 +40,7 @@ from tokenspeed_kernel.ops.sampling.eagle_harness import triton as eh_triton
 from tokenspeed_kernel.ops.sampling.eagle_harness._triton import sampled as eh_sampled
 from tokenspeed_kernel.ops.sampling.eagle_harness._triton import tree as eh_tree
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.workspace import capture_session, zeroed_state
 from utils import assert_no_triton_compile
 
 # The CUDA build serves NVIDIA, the Triton build AMD (ops/sampling/eagle_harness).
@@ -48,6 +51,12 @@ pytestmark = pytest.mark.skipif(
 )
 
 _DEVICE = "cuda"
+
+# The fused depth step is built for AMD only.
+_depth_step = pytest.mark.skipif(
+    not torch.cuda.is_available() or not eagle_harness_draft_depth_step_available(),
+    reason="the platform has no fused depth step",
+)
 
 # Both builds have the sampled-tree ops; the check guards a platform with neither.
 _sampled_trees = pytest.mark.skipif(
@@ -377,6 +386,202 @@ def test_draft_depth_update_matches_the_unfused_sequence(
         cumu_count += width * k
         for name, expected in state.items():
             _assert_bitwise_equal(fused[name], expected, f"{name} at depth {depth}")
+
+
+class _DepthRound:
+    """A round's tree buffers for ``max_rows`` requests at ``k`` lanes (two
+    lane-mask words past 64 slots) and one depth's forward outputs, on random
+    contents with ties."""
+
+    def __init__(self, max_rows: int, k: int, steps: int, hidden_size: int, seed: int):
+        self.gen = torch.Generator(device=_DEVICE).manual_seed(seed)
+        self.k, self.hidden_size = k, hidden_size
+        self.num_slots = max(1, steps - 1) * k
+        nodes, verify = max(256, 1 + k + k * k * steps), 64
+        words = (self.num_slots + 63) // 64
+        self.state = {
+            "pool_tokens": self.ints((max_rows, nodes)),
+            "pool_scores": torch.rand((max_rows, nodes), generator=self.gen, device=_DEVICE),
+            "pool_prev": self.ints((max_rows, nodes)),
+            "work": torch.rand((max_rows, verify + k), generator=self.gen, device=_DEVICE),
+            "sort": self.ties((max_rows, verify)).sort(dim=-1, descending=True).values,
+            "tokens": self.ints((max_rows, k)),
+            "scores": self.ties((max_rows, k)),
+            "hidden": self.hidden((max_rows, k)),
+            "frontier_index": self.ints((2, max_rows, k)),
+            "positions": self.ints((max_rows, k)),
+            "slot_starts": self.ints((max_rows,)),
+            "lane_mask": self.ints((max_rows, k, words), 1 << 62),
+            "deltas": torch.rand(k + 1, generator=self.gen, device=_DEVICE),
+        }  # fmt: skip
+
+    def ints(self, shape, high=1000):
+        return torch.randint(-1, high, shape, generator=self.gen, device=_DEVICE)
+
+    def ties(self, shape):
+        return torch.randint(1, 5, shape, generator=self.gen, device=_DEVICE) / 4
+
+    def hidden(self, shape):
+        return torch.randn(
+            (*shape, self.hidden_size), generator=self.gen, device=_DEVICE
+        ).to(torch.bfloat16)
+
+    def forward(self, rows: int) -> tuple[torch.Tensor, ...]:
+        """A lane forward's outputs: K children per lane, their hidden rows,
+        and the parent pool indices of the lanes it expanded."""
+        k = self.k
+        return (
+            self.ties((rows, k, k)),
+            self.ints((rows, k, k)),
+            self.ints((rows, k)),
+            self.hidden((rows, k)),
+        )
+
+
+def _depth_args(state, outputs, rows, depth, counts, num_slots):
+    """``eagle_harness_draft_depth_update``'s arguments on ``state``'s first
+    rows; ``counts`` are the device width, cumulative count and verify num."""
+    child_p, child_tokens, expanded, child_hidden = outputs
+    width, cumu_count, verify_num = counts
+    return (
+        child_p, child_tokens, expanded, child_hidden, state["tokens"][:rows],
+        state["scores"][:rows], state["hidden"][:rows],
+        state["frontier_index"][depth % 2][:rows], state["pool_tokens"][:rows],
+        state["pool_scores"][:rows], state["pool_prev"][:rows], state["work"][:rows],
+        state["sort"][:rows], state["positions"][:rows], state["slot_starts"][:rows],
+        state["lane_mask"][:rows], width, depth, cumu_count, verify_num, num_slots,
+    )  # fmt: skip
+
+
+def _update_then_deltas(state, outputs, rows, depth, counts, num_slots, deltas):
+    """The unfused pair: the depth update, then (``deltas``: live rows and
+    node count) the work deltas over its work lists."""
+    eagle_harness_draft_depth_update(
+        *_depth_args(state, outputs, rows, depth, counts, num_slots)
+    )
+    if deltas is not None:
+        live_rows, node_count = deltas
+        eagle_harness_work_deltas(
+            state["work"][:rows], state["deltas"], live_rows, node_count, counts[2]
+        )
+
+
+def _run_depth_step(state, outputs, rows, depth, counts, num_slots, deltas):
+    slots = () if deltas is None else (state["deltas"], *deltas)
+    eagle_harness_draft_depth_step(
+        *_depth_args(state, outputs, rows, depth, counts, num_slots), *slots
+    )
+
+
+@_depth_step
+@pytest.mark.parametrize(
+    "rows,max_rows,live,k,steps,hidden_size",
+    [
+        (1, 1, 1, 4, 13, 5120),  # one request, the EAGLE-4 draft
+        (4, 5, 3, 4, 13, 5120),  # padded rows past the live ones
+        (7, 7, 7, 2, 40, 1032),  # a partial last hidden block, two mask words
+        (5, 6, 5, 3, 12, 640),  # 9 children
+        (16, 16, 11, 4, 6, 512),  # the most rows a step sums itself
+        (33, 34, 30, 4, 6, 600),  # more rows: a work deltas launch follows
+        (3, 3, 2, 1, 30, 128),
+        (2, 3, 2, 8, 6, 512),  # 64 children
+    ],
+)
+def test_draft_depth_step_matches_update_then_work_deltas(
+    rows: int, max_rows: int, live: int, k: int, steps: int, hidden_size: int
+) -> None:
+    """Depth after depth at random widths, verify sizes and node counts, the
+    fused step leaves every buffer and the work deltas bit-identical to the
+    update followed by the work deltas, ties included; rows past ``rows``
+    stay untouched and the arrival counters end at zero."""
+    seed = 1000 * rows + 10 * k + steps
+    case = _DepthRound(max_rows, k, steps, hidden_size, seed)
+    ref = case.state
+    fused = {name: t.clone() for name, t in ref.items()}
+    gen = case.gen
+    verify_num = int(torch.randint(1, 65, (1,), generator=gen, device=_DEVICE))
+    cumu_count = 1 + k
+    for depth in range(1, steps):
+        width = int(torch.randint(1, k + 1, (1,), generator=gen, device=_DEVICE))
+        head = min(verify_num, cumu_count)
+        # Mostly the work list's head; also none (no deltas written) and fewer.
+        node_count = (head, 0, max(1, head // 2))[depth % 3]
+        deltas = None if depth % 4 == 1 else (_count(live), _count(node_count))
+        counts = _count(width), _count(cumu_count), _count(verify_num)
+        outputs = case.forward(rows)
+        _update_then_deltas(ref, outputs, rows, depth, counts, case.num_slots, deltas)
+        _run_depth_step(fused, outputs, rows, depth, counts, case.num_slots, deltas)
+        cumu_count += width * k
+        for name, expected in ref.items():
+            _assert_bitwise_equal(fused[name], expected, f"{name} at depth {depth}")
+    counters = zeroed_state(1 + rows, dtype=torch.int32, device=torch.device(_DEVICE))
+    assert not counters.any()
+
+
+@_depth_step
+def test_draft_depth_step_replays_in_a_graph() -> None:
+    """A captured step with new inputs, widths, counts and live rows each
+    replay: every replay matches the eager update and work deltas, so the
+    arrival counters are back at zero after each."""
+    rows, k, depth, hidden_size = 4, 4, 3, 5120
+    case = _DepthRound(rows, k, 13, hidden_size, seed=7)
+    static = case.state
+    outputs = case.forward(rows)
+    counts = _count(1), _count(1 + k), _count(16)
+    deltas = _count(rows), _count(1 + k)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        # Compile before capture.
+        scratch = {name: t.clone() for name, t in static.items()}
+        _run_depth_step(scratch, outputs, rows, depth, counts, case.num_slots, deltas)
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with capture_session(graph), torch.cuda.graph(graph, stream=stream):
+        _run_depth_step(static, outputs, rows, depth, counts, case.num_slots, deltas)
+    for replay in range(4):
+        fresh = _DepthRound(rows, k, 13, hidden_size, seed=100 + replay)
+        for name, t in fresh.state.items():
+            static[name].copy_(t)
+        for dst, src in zip(outputs, fresh.forward(rows)):
+            dst.copy_(src)
+        width = 1 + replay % k
+        cumu_count = 1 + k + 4 * replay
+        values = (width, cumu_count, 9 + 5 * replay)
+        for count, value in zip(counts, values):
+            count.fill_(value)
+        deltas[0].fill_(rows - replay % 2)
+        deltas[1].fill_(min(values[2], cumu_count))
+        ref = {name: t.clone() for name, t in static.items()}
+        graph.replay()
+        _update_then_deltas(ref, outputs, rows, depth, counts, case.num_slots, deltas)
+        for name, expected in ref.items():
+            _assert_bitwise_equal(static[name], expected, f"{name} at replay {replay}")
+
+
+@_depth_step
+def test_draft_depth_step_does_not_recompile_across_rounds() -> None:
+    """Depths, widths and counts are runtime arguments; so is the row count
+    on each side of the step's own work deltas (up to 16 rows, and past)."""
+
+    def step(rows: int, depth: int, deltas: bool) -> None:
+        case = _DepthRound(rows, 4, 13, 5120, seed=rows + depth)
+        slots = (_count(rows), _count(5)) if deltas else None
+        counts = _count(1 + depth % 4), _count(5 + 4 * depth), _count(16)
+        _run_depth_step(
+            case.state, case.forward(rows), rows, depth, counts, case.num_slots, slots
+        )
+
+    for deltas in (False, True):
+        step(5, 2, deltas)
+    step(20, 2, True)
+    with assert_no_triton_compile(
+        eh_tree._draft_depth_step_kernel, eh_tree._work_deltas_kernel
+    ):
+        for rows, depth in ((1, 1), (16, 12), (3, 7)):
+            for deltas in (False, True):
+                step(rows, depth, deltas)
+        step(64, 5, True)
 
 
 @_sampled_trees

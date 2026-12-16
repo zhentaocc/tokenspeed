@@ -719,8 +719,9 @@ class MHAAttnBackend(PagedAttentionBackend):
         prefix's last key), so no prefix tail remains for the window kernel.
         """
         causal_prefix = layer.sliding_window_size < 0
-        # Only lane rows (their own tables) decode a sliding window.
-        if sinks is not None or (not causal_prefix and tree.row_page_table is None):
+        # Only lane rows (their own prefix lengths) decode a sliding window;
+        # both paths below read the request's table row, not per-row copies.
+        if sinks is not None or (not causal_prefix and tree.row_prefix_lens is None):
             raise NotImplementedError(
                 "draft trees have no sliding-window or attention-sink path yet"
             )

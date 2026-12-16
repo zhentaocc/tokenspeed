@@ -52,6 +52,7 @@ from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
 from tokenspeed.runtime.layers.paged_attention import hf_sliding_window_to_window_left
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.vocab_parallel_embedding import (
+    EmbeddingRowGather,
     ParallelLMHead,
     VocabParallelEmbedding,
 )
@@ -277,6 +278,36 @@ class Eagle3DecoderLayer(BaseDecoderLayer):
             return residual.index_select(0, ctx.gather_ids)
         return residual
 
+    def _norm_input(
+        self,
+        embeds: torch.Tensor | None,
+        hidden_states: torch.Tensor,
+        embed_gather: EmbeddingRowGather | None,
+    ) -> torch.Tensor:
+        """``[norm(embeds) || norm(hidden_states)]`` in one launch; with
+        ``embed_gather`` (and no ``embeds``) the launch looks the embeddings
+        up itself."""
+        source = embeds if embed_gather is None else embed_gather.table
+        h = source.size(-1)
+        fused_norm_out = torch.empty(
+            hidden_states.size(0),
+            h + hidden_states.size(-1),
+            dtype=source.dtype,
+            device=hidden_states.device,
+        )
+        # FusedRMSNorm's q_a/kv_a kwargs are MLA-specific names. Here
+        # embeds and hidden_states correspond to q_a and kv_a, separately.
+        # Skip the launch on zero-token (idle) forwards.
+        if hidden_states.shape[0] > 0:
+            self.fused_input_hidden_norm(
+                input_q_a=embeds,
+                input_kv_a=hidden_states,
+                output_q_a=fused_norm_out[..., :h],
+                output_kv_a=fused_norm_out[..., h:],
+                gather_q_a=embed_gather,
+            )
+        return fused_norm_out
+
     def forward_low_latency(
         self,
         positions: torch.Tensor,
@@ -286,6 +317,7 @@ class Eagle3DecoderLayer(BaseDecoderLayer):
         residual: torch.Tensor | None,
         final_norm: RMSNorm = None,
         fuse_embed_reduce: bool = False,
+        embed_gather: EmbeddingRowGather | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         residual = hidden_states
 
@@ -300,24 +332,7 @@ class Eagle3DecoderLayer(BaseDecoderLayer):
             hidden_states = self.hidden_norm(hidden_states)
             hidden_states = concat(embeds, hidden_states)
         else:
-            h = embeds.size(-1)
-            fused_norm_out = torch.empty(
-                embeds.size(0),
-                h + hidden_states.size(-1),
-                dtype=embeds.dtype,
-                device=embeds.device,
-            )
-            # FusedRMSNorm's q_a/kv_a kwargs are MLA-specific names. Here
-            # embeds and hidden_states correspond to q_a and kv_a, separately.
-            # Skip the launch on zero-token (idle) forwards.
-            if embeds.shape[0] > 0:
-                self.fused_input_hidden_norm(
-                    input_q_a=embeds,
-                    input_kv_a=hidden_states,
-                    output_q_a=fused_norm_out[..., :h],
-                    output_kv_a=fused_norm_out[..., h:],
-                )
-            hidden_states = fused_norm_out
+            hidden_states = self._norm_input(embeds, hidden_states, embed_gather)
         hidden_states, residual = self._fuse_input(hidden_states, residual)
 
         # Attention
@@ -365,8 +380,10 @@ class Eagle3DecoderLayer(BaseDecoderLayer):
         residual: torch.Tensor | None,
         final_norm: RMSNorm = None,
         fuse_embed_reduce: bool = False,
+        embed_gather: EmbeddingRowGather | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-
+        """``embed_gather`` (with ``embeds`` None): the input norm gathers the
+        embeddings in its own launch."""
         if self.comm_manager.should_fuse(hidden_states.shape[0]):
             return self.forward_low_latency(
                 positions,
@@ -376,29 +393,13 @@ class Eagle3DecoderLayer(BaseDecoderLayer):
                 residual,
                 final_norm,
                 fuse_embed_reduce=fuse_embed_reduce,
+                embed_gather=embed_gather,
             )
 
         # Non-fused path: fuse_embed_reduce is always False here because
         # the model only sets it when should_fuse() is True.
         residual = hidden_states
-        h = embeds.size(-1)
-        fused_norm_out = torch.empty(
-            embeds.size(0),
-            h + hidden_states.size(-1),
-            dtype=embeds.dtype,
-            device=embeds.device,
-        )
-        # FusedRMSNorm's q_a/kv_a kwargs are MLA-specific names. Here
-        # embeds and hidden_states correspond to q_a and kv_a, separately.
-        # Skip the launch on zero-token (idle) forwards.
-        if embeds.shape[0] > 0:
-            self.fused_input_hidden_norm(
-                input_q_a=embeds,
-                input_kv_a=hidden_states,
-                output_q_a=fused_norm_out[..., :h],
-                output_kv_a=fused_norm_out[..., h:],
-            )
-        hidden_states = fused_norm_out
+        hidden_states = self._norm_input(embeds, hidden_states, embed_gather)
         hidden_states, residual = self._fuse_input(hidden_states, residual)
 
         # Attention
@@ -514,6 +515,7 @@ class Eagle3LlamaModel(BaseTransformerModel):
         hidden_states: torch.Tensor = None,
     ) -> torch.Tensor:
 
+        embed_gather = None
         if input_embeds is None:
             # When the embedding is vocab-parallel (tp_size > 1), skip its
             # NCCL allreduce and let the midlayer fuse it with input_layernorm.
@@ -524,7 +526,14 @@ class Eagle3LlamaModel(BaseTransformerModel):
                 self.embed_tokens.tp_size > 1
                 and midlayer.comm_manager.should_fuse(num_tokens)
             )
-            embeds = self.embed_tokens(input_ids, reduce_results=not fuse_embed_reduce)
+            if midlayer.fused_input_hidden_norm.gathers_q_a:
+                # A single shard's plain lookup runs inside the input norm's launch.
+                embed_gather = self.embed_tokens.lookup_gather(input_ids)
+            embeds = (
+                None
+                if embed_gather is not None
+                else self.embed_tokens(input_ids, reduce_results=not fuse_embed_reduce)
+            )
         else:
             embeds = input_embeds
             fuse_embed_reduce = False
@@ -532,7 +541,8 @@ class Eagle3LlamaModel(BaseTransformerModel):
         if hidden_states is None:
             raise ValueError("Eagle3 forward requires hidden_states")
 
-        if hidden_states.size(-1) != embeds.size(-1):
+        width = (embeds if embed_gather is None else embed_gather.table).size(-1)
+        if hidden_states.size(-1) != width:
             if self.input_norm is not None:
                 hidden_states = self.input_norm(hidden_states)
             if self.fc_norm is not None and hidden_states.shape[0] > 0:
@@ -564,6 +574,7 @@ class Eagle3LlamaModel(BaseTransformerModel):
             residual,
             self.norm,
             fuse_embed_reduce=fuse_embed_reduce,
+            embed_gather=embed_gather,
         )
         if hidden_states is None:
             return None, None

@@ -198,17 +198,39 @@ def _rmsnorm_fused_parallel_kernel(
     fp8_eps,
     fp8_min,
     fp8_max,
+    ids1_ptr,
+    org_start1,
+    org_end1,
+    added_start1,
+    added_end1,
+    added_offset1,
     BLOCK1: tl.constexpr,
     BLOCK2: tl.constexpr,
     QUANT1: tl.constexpr,
+    GATHER1: tl.constexpr,
 ):
     row = tl.program_id(0)
 
     offsets1 = tl.arange(0, BLOCK1)
     mask1 = offsets1 < n_cols1
-    input1_offsets = row * stride_input1 + offsets1
     output1_offsets = row * stride_output1 + offsets1
-    input1 = tl.load(input1_ptr + input1_offsets, mask=mask1, other=0.0).to(tl.float32)
+    if GATHER1:
+        # vocab_shard_embedding's row: the shard's table row of the id, zero
+        # for ids outside the shard.
+        index = tl.load(ids1_ptr + row).to(tl.int64)
+        original = (index >= org_start1) & (index < org_end1)
+        added = (index >= added_start1) & (index < added_end1)
+        local = tl.where(original, index - org_start1, index - added_offset1)
+        input1 = tl.load(
+            input1_ptr + local * stride_input1 + offsets1,
+            mask=(original | added) & mask1,
+            other=0.0,
+        ).to(tl.float32)
+    else:
+        input1_offsets = row * stride_input1 + offsets1
+        input1 = tl.load(input1_ptr + input1_offsets, mask=mask1, other=0.0).to(
+            tl.float32
+        )
     variance1 = tl.sum(input1 * input1, axis=0) / n_cols1
     weight1 = tl.load(weight1_ptr + offsets1, mask=mask1, other=0.0).to(tl.float32)
     output1 = input1 * tl.rsqrt(variance1 + eps) * weight1
@@ -1283,6 +1305,7 @@ def rmsnorm_fused_parallel(
     enable_pdl: bool = False,
     *,
     group_fp8_out1: tuple[torch.Tensor, torch.Tensor] | None = None,
+    gather1: tuple[torch.Tensor, tuple[int, int], int, tuple[int, int]] | None = None,
 ) -> None:
     """RMSNorm two row sets in one launch.
 
@@ -1292,18 +1315,37 @@ def rmsnorm_fused_parallel(
             write ``output1`` quantized per 128-column group, bit for bit as
             ``quantize_fp8(output1, granularity="token_group",
             group_size=128)``'s reciprocal form does.
+        gather1: Optional ``(ids, org_range, num_org_padding, added_range)``:
+            ``input1`` is then a vocab shard's embedding table and the first
+            row set is the rows ``vocab_shard_embedding(input1, ids,
+            org_range, num_org_padding, added_range)`` returns, gathered in
+            the same launch.
     """
     del enable_pdl
-    if input1.shape[0] == 0:
+    rows = input2.shape[0]
+    if rows == 0:
         return
     if input1.dim() != 2 or input2.dim() != 2:
         raise ValueError("rmsnorm_fused_parallel expects 2D inputs")
-    if input1.shape[0] != input2.shape[0]:
-        raise ValueError(f"input row mismatch: {input1.shape[0]} vs {input2.shape[0]}")
-    if input1.shape != output1.shape:
+    if gather1 is None:
+        ids1 = output1
+        org_range = added_range = (0, 0)
+        added_offset = 0
+        if input1.shape[0] != rows:
+            raise ValueError(f"input row mismatch: {input1.shape[0]} vs {rows}")
+    else:
+        ids1, org_range, num_org_padding, added_range = gather1
+        ids1 = ids1.contiguous()
+        added_offset = added_range[0] - (org_range[1] - org_range[0]) - num_org_padding
+        if ids1.shape != (rows,) or ids1.dtype not in (torch.int32, torch.int64):
+            raise ValueError(
+                f"gather1 ids must be {rows} int32/int64 ids, got {ids1.dtype} "
+                f"{tuple(ids1.shape)}"
+            )
+    if output1.shape != (rows, input1.shape[1]):
         raise ValueError(
-            f"output1 shape {tuple(output1.shape)} does not match input1 "
-            f"shape {tuple(input1.shape)}"
+            f"output1 shape {tuple(output1.shape)} does not match "
+            f"{rows} rows of {input1.shape[1]}"
         )
     if input2.shape != output2.shape:
         raise ValueError(
@@ -1336,9 +1378,9 @@ def rmsnorm_fused_parallel(
         if (
             n_cols1 % 128
             or codes1.dtype != torch.float8_e4m3fn
-            or tuple(codes1.shape) != tuple(input1.shape)
+            or tuple(codes1.shape) != (rows, n_cols1)
             or scales1.dtype != torch.float32
-            or tuple(scales1.shape) != (input1.shape[0], n_cols1 // 128)
+            or tuple(scales1.shape) != (rows, n_cols1 // 128)
             or codes1.stride(-1) != 1
             or scales1.stride(-1) != 1
         ):
@@ -1349,7 +1391,7 @@ def rmsnorm_fused_parallel(
                 f"{scales1.dtype} {tuple(scales1.shape)}"
             )
     fp8_max = torch.finfo(torch.float8_e4m3fn).max
-    _rmsnorm_fused_parallel_kernel[(input1.shape[0],)](
+    _rmsnorm_fused_parallel_kernel[(rows,)](
         input1,
         weight1,
         output1,
@@ -1370,9 +1412,14 @@ def rmsnorm_fused_parallel(
         1e-10,
         -fp8_max,
         fp8_max,
+        ids1,
+        *org_range,
+        *added_range,
+        added_offset,
         BLOCK1=block1,
         BLOCK2=block2,
         QUANT1=group_fp8_out1 is not None,
+        GATHER1=gather1 is not None,
     )
 
 

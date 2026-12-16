@@ -50,11 +50,13 @@ from tokenspeed_kernel.ops.sampling.eagle_harness._triton import tree as _tree
 from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signature
+from tokenspeed_kernel.workspace import zeroed_state
 
 __all__ = [
     "triton_eagle_harness_update_node_data",
     "triton_eagle_harness_work_deltas",
     "triton_eagle_harness_draft_depth_update",
+    "triton_eagle_harness_draft_depth_step",
     "triton_eagle_harness_stable_topk_desc",
     "triton_eagle_harness_write_verify_tree",
     "triton_eagle_harness_policy_load",
@@ -175,6 +177,87 @@ def triton_eagle_harness_work_deltas(
     )
 
 
+def _depth_update_shapes(
+    child_probs: torch.Tensor,
+    child_tokens: torch.Tensor,
+    expanded: torch.Tensor,
+    child_hidden: torch.Tensor,
+    frontier_tokens: torch.Tensor,
+    frontier_scores: torch.Tensor,
+    frontier_hidden: torch.Tensor,
+    frontier_index: torch.Tensor,
+    pool_tokens: torch.Tensor,
+    pool_scores: torch.Tensor,
+    pool_prev: torch.Tensor,
+    work_scores: torch.Tensor,
+    sort_scores: torch.Tensor,
+    positions: torch.Tensor,
+    slot_starts: torch.Tensor,
+    lane_mask: torch.Tensor,
+    depth: int,
+    num_slots: int,
+) -> tuple[int, int, int, int, int]:
+    """A depth update's ``(rows, K, mask words, hidden size, pool nodes)``,
+    after checking its tensors."""
+    rows, k = child_probs.shape[:2]
+    for t in (
+        child_probs,
+        child_tokens,
+        expanded,
+        child_hidden,
+        frontier_tokens,
+        frontier_scores,
+        frontier_hidden,
+        frontier_index,
+        pool_tokens,
+        pool_scores,
+        pool_prev,
+        work_scores,
+        sort_scores,
+        positions,
+        slot_starts,
+        lane_mask,
+    ):
+        if not (t.is_contiguous() and t.size(0) == rows):
+            raise ValueError("eagle_harness: contiguous [rows, ...]")
+    for t in (child_probs, child_tokens, child_hidden, frontier_hidden, lane_mask):
+        if not (t.dim() == 3 and t.size(1) == k):
+            raise ValueError("eagle_harness: [rows, lanes, *] tensors")
+    if not (
+        child_probs.size(2) == k
+        and child_tokens.size(2) == k
+        and k * k <= _tree.MAX_CHILDREN
+    ):
+        raise ValueError(f"eagle_harness: {k} lanes of {child_probs.size(2)} children")
+    for t in (expanded, frontier_tokens, frontier_scores, frontier_index, positions):
+        if not (t.dim() == 2 and t.size(1) == k):
+            raise ValueError("eagle_harness: frontier")
+    num_nodes = pool_tokens.size(1)
+    if not (pool_scores.size(1) == num_nodes and pool_prev.size(1) == num_nodes):
+        raise ValueError("eagle_harness: node pool")
+    if not (
+        depth >= 1
+        and sort_scores.size(1) <= _tree.MAX_VERIFY
+        and sort_scores.size(1) + k <= work_scores.size(1)
+    ):
+        raise ValueError("eagle_harness: verify lists")
+    mask_words = lane_mask.size(2)
+    if not (mask_words <= _tree.MAX_MASK_WORDS and 0 <= num_slots <= 64 * mask_words):
+        raise ValueError("eagle_harness: lane masks")
+    hidden_size = child_hidden.size(2)
+    if not (
+        child_hidden.dtype == frontier_hidden.dtype
+        and frontier_hidden.size(2) == hidden_size
+    ):
+        raise ValueError("eagle_harness: hidden rows")
+    # The copy gathers rows across lanes: it cannot run in place.
+    span = rows * k * hidden_size * child_hidden.element_size()
+    a, b = child_hidden.data_ptr(), frontier_hidden.data_ptr()
+    if not (a + span <= b or b + span <= a):
+        raise ValueError("eagle_harness: child_hidden overlaps frontier_hidden")
+    return rows, k, mask_words, hidden_size, num_nodes
+
+
 @register_kernel(
     "sampling",
     "eagle_harness_draft_depth_update",
@@ -241,8 +324,7 @@ def triton_eagle_harness_draft_depth_update(
     ``depth >= 1`` and ``num_slots`` are host ints passed unspecialized.
     Constraints: ``K * K <= 64``. Grid: one program per request row.
     """
-    rows, k = child_probs.shape[:2]
-    for t in (
+    rows, k, mask_words, hidden_size, num_nodes = _depth_update_shapes(
         child_probs,
         child_tokens,
         expanded,
@@ -259,44 +341,9 @@ def triton_eagle_harness_draft_depth_update(
         positions,
         slot_starts,
         lane_mask,
-    ):
-        if not (t.is_contiguous() and t.size(0) == rows):
-            raise ValueError("eagle_harness: contiguous [rows, ...]")
-    for t in (child_probs, child_tokens, child_hidden, frontier_hidden, lane_mask):
-        if not (t.dim() == 3 and t.size(1) == k):
-            raise ValueError("eagle_harness: [rows, lanes, *] tensors")
-    if not (
-        child_probs.size(2) == k
-        and child_tokens.size(2) == k
-        and k * k <= _tree.MAX_CHILDREN
-    ):
-        raise ValueError(f"eagle_harness: {k} lanes of {child_probs.size(2)} children")
-    for t in (expanded, frontier_tokens, frontier_scores, frontier_index, positions):
-        if not (t.dim() == 2 and t.size(1) == k):
-            raise ValueError("eagle_harness: frontier")
-    num_nodes = pool_tokens.size(1)
-    if not (pool_scores.size(1) == num_nodes and pool_prev.size(1) == num_nodes):
-        raise ValueError("eagle_harness: node pool")
-    if not (
-        depth >= 1
-        and sort_scores.size(1) <= _tree.MAX_VERIFY
-        and sort_scores.size(1) + k <= work_scores.size(1)
-    ):
-        raise ValueError("eagle_harness: verify lists")
-    mask_words = lane_mask.size(2)
-    if not (mask_words <= _tree.MAX_MASK_WORDS and 0 <= num_slots <= 64 * mask_words):
-        raise ValueError("eagle_harness: lane masks")
-    hidden_size = child_hidden.size(2)
-    if not (
-        child_hidden.dtype == frontier_hidden.dtype
-        and frontier_hidden.size(2) == hidden_size
-    ):
-        raise ValueError("eagle_harness: hidden rows")
-    # The copy gathers rows across lanes: it cannot run in place.
-    span = rows * k * hidden_size * child_hidden.element_size()
-    a, b = child_hidden.data_ptr(), frontier_hidden.data_ptr()
-    if not (a + span <= b or b + span <= a):
-        raise ValueError("eagle_harness: child_hidden overlaps frontier_hidden")
+        depth,
+        num_slots,
+    )
     if rows == 0:
         return
     _tree._draft_depth_update_kernel[(rows,)](
@@ -332,6 +379,145 @@ def triton_eagle_harness_draft_depth_update(
         BLOCK_H=min(triton.next_power_of_2(hidden_size), 1024),
         **_EXACT,
     )
+
+
+# Hidden columns each program of a depth step copies.
+_STEP_BLOCK_H = 512
+# Rows whose work deltas a depth step sums in its own launch (one tile of a
+# single wave); larger batches run the work deltas kernel after it.
+_STEP_DELTA_ROWS = 16
+
+
+@register_kernel(
+    "sampling",
+    "eagle_harness_draft_depth_step",
+    name="triton_eagle_harness_draft_depth_step",
+    solution="triton",
+    capability=_AMD,
+    signatures=frozenset({format_signature()}),
+    priority=Priority.PORTABLE,
+)
+def triton_eagle_harness_draft_depth_step(
+    child_probs: torch.Tensor,
+    child_tokens: torch.Tensor,
+    expanded: torch.Tensor,
+    child_hidden: torch.Tensor,
+    frontier_tokens: torch.Tensor,
+    frontier_scores: torch.Tensor,
+    frontier_hidden: torch.Tensor,
+    frontier_index: torch.Tensor,
+    pool_tokens: torch.Tensor,
+    pool_scores: torch.Tensor,
+    pool_prev: torch.Tensor,
+    work_scores: torch.Tensor,
+    sort_scores: torch.Tensor,
+    positions: torch.Tensor,
+    slot_starts: torch.Tensor,
+    lane_mask: torch.Tensor,
+    width: torch.Tensor,
+    depth: int,
+    cumu_count: torch.Tensor,
+    verify_num: torch.Tensor,
+    num_slots: int,
+    work_deltas: torch.Tensor | None = None,
+    live_rows: torch.Tensor | None = None,
+    node_count: torch.Tensor | None = None,
+) -> None:
+    """``draft_depth_update`` and then, given ``work_deltas``,
+    ``work_deltas(work_scores, work_deltas, live_rows, node_count,
+    verify_num)``, in one launch with the same results bit for bit.
+
+    Grid: the rows x ``ceil(H / 512)`` single-wave programs. Each program
+    computes its row's update and copies 512 columns of the frontier's
+    hidden rows; the row's last program to finish does the row's other
+    stores, and with work deltas over at most 16 rows the last row to finish
+    then writes them (more rows: a work deltas launch follows). The arrival
+    counters come from ``tokenspeed_kernel.workspace``.
+    """
+    rows, k, mask_words, hidden_size, num_nodes = _depth_update_shapes(
+        child_probs,
+        child_tokens,
+        expanded,
+        child_hidden,
+        frontier_tokens,
+        frontier_scores,
+        frontier_hidden,
+        frontier_index,
+        pool_tokens,
+        pool_scores,
+        pool_prev,
+        work_scores,
+        sort_scores,
+        positions,
+        slot_starts,
+        lane_mask,
+        depth,
+        num_slots,
+    )
+    if work_deltas is not None and not (
+        work_deltas.shape == (k + 1,) and work_deltas.stride(0) == 1
+    ):
+        raise ValueError("eagle_harness: depth step work deltas")
+    if rows == 0:
+        return
+    deltas = work_deltas is not None and rows <= _STEP_DELTA_ROWS
+    # Up to 16 children, the narrower sort network's result is checked to be the
+    # update's (exhaustively over 0/1 inputs); past that, it is the same network.
+    sort = triton.next_power_of_2(k * k) if k * k <= 16 else _tree.MAX_CHILDREN
+    _tree._draft_depth_step_kernel[
+        (rows, max(1, triton.cdiv(hidden_size, _STEP_BLOCK_H)))
+    ](
+        child_probs,
+        child_tokens,
+        expanded,
+        child_hidden,
+        frontier_tokens,
+        frontier_scores,
+        frontier_hidden,
+        frontier_index,
+        pool_tokens,
+        pool_scores,
+        pool_prev,
+        work_scores,
+        sort_scores,
+        positions,
+        slot_starts,
+        lane_mask,
+        width,
+        cumu_count,
+        verify_num,
+        work_deltas if deltas else width,
+        live_rows if deltas else width,
+        node_count if deltas else width,
+        zeroed_state(1 + rows, dtype=torch.int32, device=child_probs.device),
+        num_nodes,
+        work_scores.size(1),
+        sort_scores.size(1),
+        depth,
+        num_slots,
+        hidden_size,
+        K=k,
+        K_PAD=triton.next_power_of_2(k),
+        MASK_WORDS=mask_words,
+        MASK_PAD=triton.next_power_of_2(mask_words),
+        SORT=sort,
+        LOG_SORT=sort.bit_length() - 1,
+        RANKS=triton.next_power_of_2(sort_scores.size(1) + k * k),
+        BLOCK_H=_STEP_BLOCK_H,
+        DELTAS=deltas,
+        NUM_DELTAS=k + 1,
+        DELTA_PAD=triton.next_power_of_2(k + 1),
+        ROWS_PAD=_STEP_DELTA_ROWS,
+        LOG_ROWS=_STEP_DELTA_ROWS.bit_length() - 1,
+        # One wave a program: each count's release then covers the whole
+        # program's loads and stores (see the kernel).
+        num_warps=1,
+        **_EXACT,
+    )
+    if work_deltas is not None and not deltas:
+        triton_eagle_harness_work_deltas(
+            work_scores, work_deltas, live_rows, node_count, verify_num
+        )
 
 
 @register_kernel(

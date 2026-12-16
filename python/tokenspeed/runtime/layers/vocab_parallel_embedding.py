@@ -63,6 +63,20 @@ _FLOAT8_DTYPES = tuple(
 _FUSED_GATHER_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
+@dataclass(frozen=True)
+class EmbeddingRowGather:
+    """A vocab shard's embedding rows of ``ids`` as one masked row gather:
+    ``table``'s row of each id inside the shard (``org_range`` or
+    ``added_range``), zero for the others; ``vocab_shard_embedding``'s
+    arguments."""
+
+    table: torch.Tensor
+    ids: torch.Tensor
+    org_range: tuple[int, int]
+    num_org_padding: int
+    added_range: tuple[int, int]
+
+
 class UnquantizedEmbeddingMethod(QuantizeMethodBase):
     """Unquantized method for embeddings."""
 
@@ -504,6 +518,30 @@ class VocabParallelEmbedding(torch.nn.Module):
             return self.weight
         return None
 
+    def lookup_gather(self, input_: torch.Tensor) -> EmbeddingRowGather | None:
+        """``forward(input_)`` as one masked row gather a consumer can run in
+        its own launch, or None: a single shard (no all-reduce) on the gather
+        kernel's path only."""
+        if self.tp_size > 1 or not self._fused_shard_gather(input_):
+            return None
+        return self._row_gather(input_)
+
+    def _row_gather(self, input_: torch.Tensor) -> EmbeddingRowGather:
+        indices = self.shard_indices
+        return EmbeddingRowGather(
+            table=self.weight,
+            ids=input_.contiguous(),
+            org_range=(
+                indices.org_vocab_start_index,
+                indices.org_vocab_end_index,
+            ),
+            num_org_padding=indices.num_org_vocab_padding,
+            added_range=(
+                indices.added_vocab_start_index,
+                indices.added_vocab_end_index,
+            ),
+        )
+
     def _fused_shard_gather(self, input_: torch.Tensor) -> bool:
         """Whether the plain table lookup can run as one masked gather kernel.
 
@@ -584,18 +622,13 @@ class VocabParallelEmbedding(torch.nn.Module):
             # zeroing of other ranks' rows.
             from tokenspeed_kernel.ops.embedding import vocab_shard_embedding
 
+            gather = self._row_gather(input_)
             return vocab_shard_embedding(
-                self.weight,
-                input_.contiguous(),
-                (
-                    self.shard_indices.org_vocab_start_index,
-                    self.shard_indices.org_vocab_end_index,
-                ),
-                self.shard_indices.num_org_vocab_padding,
-                (
-                    self.shard_indices.added_vocab_start_index,
-                    self.shard_indices.added_vocab_end_index,
-                ),
+                gather.table,
+                gather.ids,
+                gather.org_range,
+                gather.num_org_padding,
+                gather.added_range,
             )
         if self.tp_size == 1:
             # No shard mask here: clamp the out-of-range ids CUDA-graph capture warmup can feed.
