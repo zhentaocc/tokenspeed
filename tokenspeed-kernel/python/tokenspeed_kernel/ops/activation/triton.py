@@ -253,6 +253,8 @@ def moe_finalize_gate_add(
     hidden_states: torch.Tensor,
     gate_weight: torch.Tensor,
     shared_output: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """MoE finalize fused with ``fused_gate_sigmoid_mul_add``.
 
@@ -271,9 +273,11 @@ def moe_finalize_gate_add(
         hidden_states: ``[tokens, hidden]`` MoE input (the gate's input).
         gate_weight: ``[hidden]`` shared-expert gate weight.
         shared_output: ``[tokens, hidden]`` shared-expert output.
+        out: Optional contiguous ``[tokens, hidden]`` bf16 destination, such as
+            producer-direct all-reduce memory; None allocates one.
 
     Returns:
-        A new ``[tokens, hidden]`` bf16 tensor.
+        ``out``, or a new ``[tokens, hidden]`` bf16 tensor.
     """
     if hidden_states.ndim != 2 or not hidden_states.is_contiguous():
         raise ValueError("hidden_states must be a contiguous 2D tensor")
@@ -291,6 +295,7 @@ def moe_finalize_gate_add(
         shared_output,
         hidden_states=hidden_states,
         gate_weight=gate_weight,
+        out=out,
     )
 
 
@@ -345,9 +350,11 @@ def _moe_finalize(
     *,
     hidden_states: torch.Tensor | None,
     gate_weight: torch.Tensor | None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Launch ``_moe_finalize_gate_add_kernel``; the shared output is gated
-    by ``sigmoid(hidden_states . gate_weight)`` when both are given."""
+    by ``sigmoid(hidden_states . gate_weight)`` when both are given. Writes
+    ``out`` when given, else a new tensor."""
     if gemm2_out.dtype != torch.bfloat16:
         raise ValueError("the MoE finalize expects bf16 activations")
     if shared_output is not None:
@@ -364,9 +371,16 @@ def _moe_finalize(
         or gemm2_out.shape[1] < hidden_dim
     ):
         raise ValueError("gemm2_out must be [rows, >= hidden] with unit column stride")
-    out = torch.empty(
-        (num_tokens, hidden_dim), dtype=torch.bfloat16, device=gemm2_out.device
-    )
+    if out is None:
+        out = torch.empty(
+            (num_tokens, hidden_dim), dtype=torch.bfloat16, device=gemm2_out.device
+        )
+    elif (
+        out.shape != (num_tokens, hidden_dim)
+        or out.dtype != torch.bfloat16
+        or not out.is_contiguous()
+    ):
+        raise ValueError("out must be a contiguous [tokens, hidden] bf16 tensor")
     if num_tokens == 0:
         return out
     top_k = expert_weights.shape[-1]
