@@ -65,6 +65,7 @@ from tokenspeed.runtime.layers.linear import (
     QKVParallelLinear,
     RowParallelLinear,
 )
+from tokenspeed.runtime.layers.mlp import GatedMLP, GatedMLPFusion
 from tokenspeed.runtime.layers.moe import (
     ExpertCheckpointSchema,
     MoECheckpointLoader,
@@ -163,6 +164,18 @@ def _uses_packed_fp8_output(projection: RowParallelLinear) -> bool:
         and method.block_quant
         and method.quant_config.weight_block_size[1] == 128
         and projection.weight_scale_inv.dtype == torch.int32
+    )
+
+
+def _writes_reduction_input(projection: RowParallelLinear) -> bool:
+    """Whether ``projection`` writes its unreduced output straight into a
+    caller's ``out`` (an unquantized BF16 row-parallel GEMM), so lending it
+    producer-direct reduction memory saves a copy instead of adding one."""
+    return (
+        isinstance(projection.quant_method, UnquantizedLinearMethod)
+        and projection.weight.dtype == torch.bfloat16
+        and projection.input_is_parallel
+        and not projection.reduce_results
     )
 
 
@@ -614,7 +627,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         hidden_states: torch.Tensor,
         hidden_fp8: torch.Tensor | None,
         ctx: ForwardContext,
+        *,
+        out: torch.Tensor | None = None,
     ):
+        """``out``, when given, receives out_proj's output (``RowParallelLinear``)."""
         seq_len, _ = hidden_states.shape
 
         projected_states_qkvz, projected_states_ba = self._forward_input_proj(
@@ -685,7 +701,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         core_attn_out = core_attn_out.reshape(seq_len, -1)
         if output_norm is not None:
-            output, _ = self.out_proj(core_attn_out)
+            output, _ = self.out_proj(core_attn_out, out=out)
             return output
         if packs_fp8_output:
             packed = try_output_fp8_quant_pack(
@@ -699,10 +715,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             if packed is not None:
                 codes, scales = packed
-                output, _ = self.out_proj(codes, scale=scales)
+                output, _ = self.out_proj(codes, scale=scales, out=out)
                 return output
         core_attn_out = self.norm(core_attn_out, z)
-        output, _ = self.out_proj(core_attn_out)
+        output, _ = self.out_proj(core_attn_out, out=out)
         return output
 
 
@@ -775,9 +791,54 @@ class Qwen3_5DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         hidden_fp8: torch.Tensor | None,
         ctx: ForwardContext,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Run the token mixer on the normed rows or, when present, their FP8 copy."""
+        """Run the token mixer on the normed rows or, when present, their FP8
+        copy; ``out``, when given, receives its output projection."""
         raise NotImplementedError
+
+    def mixer_output_projection(self) -> RowParallelLinear:
+        """The token mixer's row-parallel output projection."""
+        raise NotImplementedError
+
+    def _fused_reduce_out(
+        self,
+        projection: RowParallelLinear,
+        rows: int,
+        like: torch.Tensor,
+        ctx: ForwardContext,
+    ) -> torch.Tensor | None:
+        """Producer-direct storage for ``projection``'s ``[rows, hidden]``
+        partial, which this layer's fused all-reduce + norm reduces next
+        (``CommManager.fused_reduce_input``), or None: the projection then
+        allocates its output, as where the kernel reads it in place, the
+        reduction is not fused, the projection would stage the write itself,
+        or a draft step narrows the rows."""
+        if (
+            ctx.forward_mode.is_idle()
+            or ctx.draft_narrowing is not None
+            or not _writes_reduction_input(projection)
+        ):
+            return None
+        return self.comm_manager.fused_reduce_input(rows, projection.output_size, like)
+
+    def _mlp_fused_reduce_out(
+        self, hidden_states: torch.Tensor, ctx: ForwardContext
+    ) -> torch.Tensor | None:
+        """``_fused_reduce_out`` for the dense MLP's down_proj, whose output
+        ``post_mlp_fused`` leaves to the next layer's input norm or the final
+        norm, over the attention TP group as the dense one."""
+        mlp = self.mlp
+        if (
+            not isinstance(mlp, GatedMLP)
+            or mlp.fusion != GatedMLPFusion.NONE
+            or self.mapping.dense.tp_group != self.mapping.attn.tp_group
+        ):
+            return None
+        return self._fused_reduce_out(
+            mlp.down_proj, hidden_states.shape[0], hidden_states, ctx
+        )
 
     def _maybe_narrow_residual(
         self,
@@ -810,7 +871,15 @@ class Qwen3_5DecoderLayer(nn.Module):
             )
             capture_layer_input(self.comm_manager, residual, ctx, aux_hidden_states)
             hidden_states = self.comm_manager.pre_attn_comm(hidden_states, ctx)
-            hidden_states = self.attend(positions, hidden_states, hidden_fp8, ctx)
+            out = self._fused_reduce_out(
+                self.mixer_output_projection(),
+                hidden_states.shape[0],
+                hidden_states,
+                ctx,
+            )
+            hidden_states = self.attend(
+                positions, hidden_states, hidden_fp8, ctx, out=out
+            )
             # Free the copy once consumed, as the projection frees its own quant.
             del hidden_fp8
             residual = self._maybe_narrow_residual(residual, ctx)
@@ -854,7 +923,8 @@ class Qwen3_5DecoderLayer(nn.Module):
             )
         else:
             hidden_states = self.comm_manager.pre_mlp_comm(hidden_states, ctx)
-            hidden_states = self.mlp(hidden_states, hidden_fp4)
+            out = self._mlp_fused_reduce_out(hidden_states, ctx)
+            hidden_states = self.mlp(hidden_states, hidden_fp4, out=out)
             hidden_states, residual = self.comm_manager.post_mlp_fused(
                 hidden_states, residual, ctx
             )
@@ -909,14 +979,19 @@ class Qwen3_5LinearDecoderLayer(Qwen3_5DecoderLayer):
     def attention_fp8_scale(self) -> torch.Tensor | None:
         return self.linear_attn.input_fp8_scale()
 
+    def mixer_output_projection(self) -> RowParallelLinear:
+        return self.linear_attn.out_proj
+
     def attend(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         hidden_fp8: torch.Tensor | None,
         ctx: ForwardContext,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self.linear_attn(hidden_states, hidden_fp8, ctx)
+        return self.linear_attn(hidden_states, hidden_fp8, ctx, out=out)
 
 
 class Qwen3_5AttentionDecoderLayer(Qwen3_5DecoderLayer):
@@ -1096,8 +1171,13 @@ class Qwen3_5AttentionDecoderLayer(Qwen3_5DecoderLayer):
         )
 
     def _project_output(
-        self, x: torch.Tensor, deferred_gate: torch.Tensor | None
+        self,
+        x: torch.Tensor,
+        deferred_gate: torch.Tensor | None,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """o_proj of the attention rows; ``out``, when given, receives it."""
         if deferred_gate is not None:
             packed = try_output_fp8_quant_pack(
                 x,
@@ -1110,10 +1190,10 @@ class Qwen3_5AttentionDecoderLayer(Qwen3_5DecoderLayer):
             )
             if packed is not None:
                 codes, scales = packed
-                output, _ = self.o_proj(codes, scale=scales)
+                output, _ = self.o_proj(codes, scale=scales, out=out)
                 return output
             x = sigmoid_mul(x.contiguous(), deferred_gate)
-        output, _ = self.o_proj(x)
+        output, _ = self.o_proj(x, out=out)
         return output
 
     def self_attention(
@@ -1121,18 +1201,26 @@ class Qwen3_5AttentionDecoderLayer(Qwen3_5DecoderLayer):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         ctx: ForwardContext,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Run full attention using the input rows or their static-FP8 copy."""
+        """Run full attention using the input rows or their static-FP8 copy;
+        ``out``, when given, receives o_proj's output."""
         q, k, v, gate = self._project_qkv(hidden_states)
         fuse_output_quant = self._should_fuse_output_quant(gate)
         attn_output = self._attn(
             positions, q, k, v, None if fuse_output_quant else gate, ctx
         )
-        output = self._project_output(attn_output, gate if fuse_output_quant else None)
+        output = self._project_output(
+            attn_output, gate if fuse_output_quant else None, out=out
+        )
         return output
 
     def attention_fp8_scale(self) -> torch.Tensor | None:
         return self.qkv_proj.quant_method.static_fp8_input_scale(self.qkv_proj)
+
+    def mixer_output_projection(self) -> RowParallelLinear:
+        return self.o_proj
 
     def attend(
         self,
@@ -1140,12 +1228,15 @@ class Qwen3_5AttentionDecoderLayer(Qwen3_5DecoderLayer):
         hidden_states: torch.Tensor,
         hidden_fp8: torch.Tensor | None,
         ctx: ForwardContext,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # qkv_proj is the only reader, so the FP8 copy can stand in for the rows.
         return self.self_attention(
             positions=positions,
             hidden_states=hidden_states if hidden_fp8 is None else hidden_fp8,
             ctx=ctx,
+            out=out,
         )
 
 

@@ -366,7 +366,13 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
         ctx: ForwardContext,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """The block's output rows; ``out`` (``[tokens, hidden]`` bf16, such as
+        producer-direct all-reduce memory) receives them where the TP path's
+        shared-expert gate add absorbs the routed finalize. Other paths
+        return their own tensor: callers compare it with ``out``."""
         if self.use_mega_moe:
             return self._forward_mega_moe(
                 hidden_states, num_global_tokens, max_num_tokens_per_gpu, ctx
@@ -376,7 +382,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                 hidden_states, num_global_tokens, max_num_tokens_per_gpu, ctx
             )
         return self._forward_tp(
-            hidden_states, num_global_tokens, max_num_tokens_per_gpu, ctx
+            hidden_states, num_global_tokens, max_num_tokens_per_gpu, ctx, out=out
         )
 
     def _forward_mega_moe(
@@ -461,6 +467,8 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
         ctx: ForwardContext,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
@@ -535,6 +543,12 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                     hidden_states,
                     self.shared_expert_gate.weight.squeeze(0),
                     shared_output,
+                    # Only rows the pre-MLP communication kept fit ``out``.
+                    out=(
+                        out
+                        if out is not None and out.shape == hidden_states.shape
+                        else None
+                    ),
                 )
             elif self.shared_expert_gate is not None and hidden_states.shape[0] > 0:
                 fused_gate_sigmoid_mul_add(

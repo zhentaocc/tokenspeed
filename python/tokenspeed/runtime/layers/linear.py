@@ -72,6 +72,7 @@ from tokenspeed.runtime.layers.quantization import (
     W8A8Fp8Config,
 )
 from tokenspeed.runtime.layers.quantization.base_config import (
+    LinearMethodBase,
     QuantizationConfig,
     QuantizeMethodBase,
 )
@@ -1199,11 +1200,20 @@ class RowParallelLinear(LinearBase):
         return output, output_bias
 
     def forward_with_activation(
-        self, input_: torch.Tensor, activation: torch.nn.Module
+        self,
+        input_: torch.Tensor,
+        activation: torch.nn.Module,
+        *,
+        out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Apply ``activation`` before this linear, fusing when prepared."""
+        """Apply ``activation`` before this linear, fusing when prepared.
+
+        ``out``, as in ``forward``, receives the output (such as producer-
+        direct all-reduce memory). A method that fuses the activation into its
+        own kernel computes as without it, then copies into ``out``.
+        """
         if not self.input_is_parallel:
-            return self.forward(activation(input_))
+            return self.forward(activation(input_), out=out)
         input_parallel = input_
 
         assert self.quant_method is not None
@@ -1211,11 +1221,21 @@ class RowParallelLinear(LinearBase):
         apply_with_activation = getattr(
             self.quant_method, "apply_with_activation", None
         )
+        if out is not None and (
+            apply_with_activation is None
+            or type(self.quant_method).apply_with_activation
+            is LinearMethodBase.apply_with_activation
+        ):
+            # Nothing fused: the linear of the activated rows writes ``out``.
+            return self.forward(activation(input_parallel), out=out)
         output_parallel = (
             apply_with_activation(self, input_parallel, activation, bias=bias_)
             if apply_with_activation is not None
             else self.quant_method.apply(self, activation(input_parallel), bias=bias_)
         )
+        if out is not None:
+            out.copy_(output_parallel)
+            output_parallel = out
         if self.reduce_results and self.tp_size > 1:
             output = all_reduce(output_parallel, self.tp_group)
         else:

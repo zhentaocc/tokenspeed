@@ -37,7 +37,12 @@ from tokenspeed.runtime.configs.qwen4_exp_config import (
     Qwen4ExpTextConfig,
 )
 from tokenspeed.runtime.distributed.comm_manager import CommManager
-from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.distributed.comm_ops import (
+    acquire_all_reduce_outputs,
+    all_reduce,
+    can_acquire_all_reduce_outputs,
+)
+from tokenspeed.runtime.distributed.mapping import Group, Mapping
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     BreakableCapture,
     current_forward_ctx,
@@ -49,6 +54,7 @@ from tokenspeed.runtime.layers.hyperconnection import (
     HyperConnectionConfig,
     prepare_gated_residual_prefill_weights,
 )
+from tokenspeed.runtime.layers.mlp import GatedMLPFusion
 from tokenspeed.runtime.layers.moe import (
     ExpertCheckpointSchema,
     build_moe_checkpoint_loader,
@@ -76,6 +82,7 @@ from tokenspeed.runtime.models.qwen3_5 import (
     Qwen3_5GatedDeltaNet,
     Qwen3_5LinearDecoderLayer,
     _gdn_in_proj_stacked_mapping,
+    _writes_reduction_input,
     build_qwen3_5_mlp,
 )
 from tokenspeed.runtime.models.qwen3_5_moe import Qwen3_5MoeSparseMoeBlock
@@ -230,21 +237,65 @@ class _Qwen4ExpDecoderMixin:
             hidden_states = self.ple(hidden_states, input_ids, ctx)
         return self.attn_hyper_connection.mix(hidden_states, normalized=None)
 
+    def _all_reduce_out(
+        self,
+        rows: int,
+        like: torch.Tensor,
+        group: Group | None,
+        ctx: ForwardContext,
+    ) -> torch.Tensor | None:
+        """Producer-direct memory for a ``[rows, hidden]`` sublayer output that
+        the all-reduce over ``group`` then reads in place, or None (no such
+        all-reduce, a draft step narrowing the rows, or no symmetric memory
+        for it). Collective, as ``can_acquire_all_reduce_outputs``."""
+        if (
+            group is None
+            or ctx.forward_mode.is_idle()
+            or ctx.draft_narrowing is not None
+            or like.dtype != torch.bfloat16
+        ):
+            return None
+        shapes = ((rows, self.hidden_size),)
+        if not can_acquire_all_reduce_outputs(shapes, like, group):
+            return None
+        return acquire_all_reduce_outputs(shapes, like, group)[0]
+
+    def _attention_all_reduce_out(
+        self, mixed: torch.Tensor, ctx: ForwardContext
+    ) -> tuple[torch.Tensor | None, Group | None]:
+        """``_all_reduce_out`` for the mixer's output projection, which
+        ``post_attn_comm`` all-reduces when that is its only work; returns
+        the memory and the group to pass on to ``_finish_attention``."""
+        if not _writes_reduction_input(self.mixer_output_projection()):
+            return None, None
+        group = self.comm_manager.post_attn_all_reduce_group(ctx)
+        out = self._all_reduce_out(mixed.shape[0], mixed, group, ctx)
+        return out, (group if out is not None else None)
+
     def _finish_attention(
         self,
         attention_output: torch.Tensor,
         residuals,
         ctx: ForwardContext,
+        *,
+        reduce_group: Group | None = None,
     ):
+        """``reduce_group``: the output is in producer-direct memory of the
+        all-reduce over this group (``_attention_all_reduce_out``)."""
         if not ctx.forward_mode.is_idle():
             residual = residuals[0]
-            if self.comm_manager.needs_pre_attn_all_gather():
-                # mix() ran on the gathered rows, but post_attn_comm expects
-                # the residual in the previous layer's scattered layout.
-                residual = self.comm_manager.slice_scattered_rows(residual, ctx)
-            attention_output, residual = self.comm_manager.post_attn_comm(
-                attention_output, residual, ctx
-            )
+            if reduce_group is not None:
+                # post_attn_comm's only work, reading the output in place.
+                attention_output = all_reduce((attention_output,), reduce_group)[0]
+            else:
+                if self.comm_manager.needs_pre_attn_all_gather():
+                    # mix() ran on the gathered rows, but post_attn_comm
+                    # expects the residual in the previous layer's scattered
+                    # layout.
+                    residual = self.comm_manager.slice_scattered_rows(residual, ctx)
+                attention_output, residual = self.comm_manager.post_attn_comm(
+                    attention_output, residual, ctx
+                )
             residuals = self.attn_hyper_connection.norm_for(residual, residuals)
         # The MLP consumes this updated residual immediately, so inject the
         # attention output in the MLP's grouped norm before its mix projection.
@@ -257,15 +308,40 @@ class _Qwen4ExpDecoderMixin:
                 not self.mlp.use_deepep
                 and self.mlp.comm_manager.should_fuse(mixed.shape[0])
             )
-            output = self.mlp(mixed, num_global_tokens, max_tokens_per_gpu, ctx)
+            out = None
+            group = None
+            if deferred_reduce and not self.mlp.use_mega_moe:
+                group = self.mlp.comm_manager.post_mlp_all_reduce_group(ctx)
+                out = self._all_reduce_out(mixed.shape[0], mixed, group, ctx)
+            output = self.mlp(
+                mixed, num_global_tokens, max_tokens_per_gpu, ctx, out=out
+            )
             if deferred_reduce:
-                output, _ = self.mlp.comm_manager.post_mlp_comm(
-                    output, residuals[0], ctx
-                )
+                if out is not None and output.data_ptr() == out.data_ptr():
+                    # The block finalized into producer-direct memory (the
+                    # same decision on every rank: it depends on the rows
+                    # and the expert plan only).
+                    output = all_reduce((output,), group)[0]
+                else:
+                    output, _ = self.mlp.comm_manager.post_mlp_comm(
+                        output, residuals[0], ctx
+                    )
         else:
             mixed = self.comm_manager.pre_mlp_comm(mixed, ctx)
-            output = self.mlp(mixed)
-            output, _ = self.comm_manager.post_mlp_comm(output, residuals[0], ctx)
+            group = None
+            if (
+                self.mlp.fusion == GatedMLPFusion.NONE
+                and _writes_reduction_input(self.mlp.down_proj)
+                and self.comm_manager.pre_mlp_comm_keeps_rows(ctx)
+            ):
+                group = self.comm_manager.post_mlp_all_reduce_group(ctx)
+            out = self._all_reduce_out(mixed.shape[0], mixed, group, ctx)
+            output = self.mlp(mixed, out=out)
+            if out is not None:
+                # post_mlp_comm's all-reduce, reading the output in place.
+                output = all_reduce((output,), group)[0]
+            else:
+                output, _ = self.comm_manager.post_mlp_comm(output, residuals[0], ctx)
         return output, residuals
 
 
@@ -353,10 +429,15 @@ class Qwen4ExpLinearDecoderLayer(_Qwen4ExpDecoderMixin, Qwen3_5LinearDecoderLaye
             hidden_states, residual, input_ids, ctx
         )
         _capture_attention_input(mixed, aux_hidden_states)
+        out, reduce_group = self._attention_all_reduce_out(mixed, ctx)
         attention_output = (
-            mixed if ctx.forward_mode.is_idle() else self.linear_attn(mixed, None, ctx)
+            mixed
+            if ctx.forward_mode.is_idle()
+            else self.linear_attn(mixed, None, ctx, out=out)
         )
-        mixed, residuals = self._finish_attention(attention_output, residuals, ctx)
+        mixed, residuals = self._finish_attention(
+            attention_output, residuals, ctx, reduce_group=reduce_group
+        )
         return self._run_mlp(mixed, residuals, ctx)
 
 
@@ -437,6 +518,8 @@ class Qwen4ExpAttentionDecoderLayer(
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         ctx: ForwardContext,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         overlap = self._can_overlap_qsa(hidden_states, ctx)
         capturing = overlap and torch.cuda.is_current_stream_capturing()
@@ -481,7 +564,7 @@ class Qwen4ExpAttentionDecoderLayer(
             topk_indices=selected_slots,
         )
         return self._project_output(
-            attention_output, gate if fuse_output_quant else None
+            attention_output, gate if fuse_output_quant else None, out=out
         )
 
     def forward(
@@ -499,12 +582,15 @@ class Qwen4ExpAttentionDecoderLayer(
             hidden_states, residual, input_ids, ctx
         )
         _capture_attention_input(mixed, aux_hidden_states)
+        out, reduce_group = self._attention_all_reduce_out(mixed, ctx)
         attention_output = (
             mixed
             if ctx.forward_mode.is_idle()
-            else self.self_attention(positions, mixed, ctx)
+            else self.self_attention(positions, mixed, ctx, out=out)
         )
-        mixed, residuals = self._finish_attention(attention_output, residuals, ctx)
+        mixed, residuals = self._finish_attention(
+            attention_output, residuals, ctx, reduce_group=reduce_group
+        )
         return self._run_mlp(mixed, residuals, ctx)
 
 
