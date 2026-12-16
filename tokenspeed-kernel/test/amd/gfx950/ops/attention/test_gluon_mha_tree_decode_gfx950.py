@@ -26,7 +26,8 @@ when bit ``j`` of its mask words is set. Covered: target verify rows (16 over
 a 16-key window, head dim 256, GQA 6) and EAGLE-4 drafting lanes (4 rows over
 16 and 44 keys, two mask words past 64, head dim 128, sliding), over BF16 and
 FP8 E4M3 caches under BF16 and FP8 queries, prefixes shorter than a page,
-padding requests without keys, and non-finite V in window slots no row sees.
+padding requests without keys, non-finite V in window slots no row sees, and
+splits without keys over a NaN workspace.
 """
 
 from __future__ import annotations
@@ -213,6 +214,24 @@ def test_unseen_window_slots_stay_out(kv_dtype):
     out = launch_gluon_mha_tree_decode_gfx950(
         q, k, v, table, seq_lens, mask,
         rows_per_req=4, window=44, max_seqlen_k=8192, window_left=4095,
+    )  # fmt: skip
+    _check(out, ref, BF16)
+
+
+@pytest.mark.parametrize("prefixes", [[3], [3, 100, None, 1000]])
+def test_empty_splits_leave_no_partial_to_read(prefixes):
+    """Short contexts leave most splits of a long ``max_seqlen_k`` without
+    keys: those store no partial, only lse = -inf, and the reduce reads none
+    of them, even from a workspace whose blocks hold NaN."""
+    q, k, v, table, seq_lens, mask, ref = _problem(
+        prefixes, 16, 16, 24, 4, 256, BF16, BF16, seed=len(prefixes)
+    )
+    # The workspace comes from the caching allocator: leave NaN in its blocks.
+    torch.cuda.empty_cache()
+    torch.full((64 << 20,), float("nan"), device="cuda")
+    out = launch_gluon_mha_tree_decode_gfx950(
+        q, k, v, table, seq_lens, mask,
+        rows_per_req=16, window=16, max_seqlen_k=32768,
     )  # fmt: skip
     _check(out, ref, BF16)
 

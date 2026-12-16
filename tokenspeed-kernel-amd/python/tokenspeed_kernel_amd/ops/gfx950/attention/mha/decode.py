@@ -713,8 +713,8 @@ class AttentionProgram:
         l_i = gl.convert_layout(l_i, gl.SliceLayout(1, cfg.store_layout))
         m_i = gl.convert_layout(m_i, gl.SliceLayout(1, cfg.store_layout))
         # A row without keys in this split (an empty split, or one past the
-        # row's causal end or before its window) stores a zero partial with
-        # lse = -inf, which the merge ignores.
+        # row's causal end or before its window) stores lse = -inf, which the
+        # merge ignores, and a zero partial (a tree's stores none).
         has_kv = l_i > 0.0
         recip_l_i = 1.0 / l_i
         part_o = gl.where(has_kv[:, None], acc * recip_l_i[:, None], 0.0)
@@ -730,7 +730,12 @@ class AttentionProgram:
         mid_lse_offsets = (
             tokens * cfg.NUM_Q_HEADS + q_heads
         ) * cfg.NUM_KV_SPLITS + self.split_id
-        cdna4.buffer_store(part_o, self.mid_o_ptr, mid_o_offsets, mask=valid[:, None])
+        o_mask = valid[:, None]
+        if cfg.TREE_WINDOW > 0:
+            # A tree's reduce reads no partial whose lse is -inf (EMPTY_ROWS):
+            # its empty splits, most of them on a short context, write none.
+            o_mask = o_mask & has_kv[:, None]
+        cdna4.buffer_store(part_o, self.mid_o_ptr, mid_o_offsets, mask=o_mask)
         cdna4.buffer_store(part_lse, self.mid_lse_ptr, mid_lse_offsets, mask=valid)
 
     @gluon.jit
@@ -1620,8 +1625,9 @@ def gluon_mha_decode_reduce_gfx950(
     offs_s = gl.arange(0, SPLIT_TILE, layout=gl.SliceLayout(1, cfg.reduce_layout))
     offs_c = gl.arange(0, SPLIT_CHUNK, layout=gl.SliceLayout(1, cfg.reduce_layout))
     offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.reduce_layout))
-    # Every split stores its partial, with lse = -inf when it has no tokens, so
-    # the loads need not wait on cache_seqlens; only the padding tail is masked.
+    # Every split stores its lse, -inf when it has no tokens (a tree's such
+    # split stores no partial, EMPTY_ROWS), so the loads need not wait on
+    # cache_seqlens; only the padding tail is masked.
     base = (q_index * cfg.NUM_Q_HEADS + q_head) * cfg.NUM_KV_SPLITS
     all_lse = gl.load(
         mid_lse_ptr + base + offs_s,
@@ -1652,9 +1658,12 @@ def gluon_mha_decode_reduce_gfx950(
             mid_lse_ptr + base + split, mask=split_valid, other=-float("inf")
         )
         o_off = (base + split)[:, None] * cfg.HEAD_DIM + offs_d[None, :]
-        part_o = cdna4.buffer_load(
-            mid_o_ptr, o_off, mask=split_valid[:, None], other=0.0
-        )
+        load_o = split_valid
+        if EMPTY_ROWS:
+            # A tree stores no partial with lse = -inf (store_split), whose
+            # weight is 0: read it as the zero it would have stored.
+            load_o = load_o & (part_lse > -float("inf"))
+        part_o = cdna4.buffer_load(mid_o_ptr, o_off, mask=load_o[:, None], other=0.0)
         acc += gl.sum(part_o * gl.exp2(part_lse - m_i)[:, None], axis=0)
 
     if EMPTY_ROWS:
