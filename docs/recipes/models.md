@@ -69,6 +69,7 @@ MI355X GPUs or NVFP4 on B300 GPUs.
 
 - [Serve Qwen3 dense or Qwen3 30B-A3B](qwen3.md): Choose the Ascend NPU recipe for Qwen3-0.6B or MoE with expert parallelism for 30B-A3B.
 - <a id="qwen3-8"></a>[Serve Qwen3.8](qwen3-8.md): Deploy 2.4T-A95B on two nodes or 27B on one GPU.
+- [Serve Qwen3.8-27B with EAGLE-4 on MI355X](../guides/eagle4-mi355x.md): Learn how EAGLE-4 and EAGLE-Harness work, then launch, check, benchmark and tune the verify width table.
 - <a id="qwen4-35b-a3b"></a>[Serve Qwen4](qwen4.md): Use FP8 or BF16 weights on NVIDIA, or MXFP4 weights on AMD.
 - <a id="qwen3-8-flash-next"></a>[Serve Qwen3.8 Flash Next](qwen3-8-flash-next.md): Configure NVIDIA or AMD serving with MTP and optional PLE and QSA.
 
