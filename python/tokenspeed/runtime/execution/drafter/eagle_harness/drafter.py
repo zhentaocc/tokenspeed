@@ -203,9 +203,10 @@ class EagleHarness(Eagle4):
     (``eagle_harness_device_chain_available``), a round on captured graphs is
     device-chained (``DeviceChain``): the host launches depth 1's graph behind the decode
     graph (``replay_decode_graph``), and each depth's graph launches the next
-    one or the finalize on the GPU. Otherwise (eager rounds, exec mode 2)
-    ``finish_round`` launches depth 1, the host each next depth once its
-    decision lands, and the finalize in ``complete_round``.
+    one or the finalize on the GPU. Otherwise the host launches depth 1's
+    graph behind the decode graph too (eager rounds and exec mode 2: from
+    ``finish_round``), each next depth once its decision lands, and the
+    finalize in ``complete_round``.
 
     W=0 rounds (the verify width table's W=0 rows; host-launched rounds
     only) draft no depth: ``complete_round`` writes a root-only tree, which the
@@ -244,8 +245,11 @@ class EagleHarness(Eagle4):
         self._depth_done: list[torch.cuda.Event] = []
         # Runs a depth's decision beside its forward, which reads none of its outputs.
         self._decide_stream = torch.cuda.Stream(device=self.device)
-        # Drafts a round beside the next forward's staging.
-        self._round_stream = torch.cuda.Stream(device=self.device)
+        # Drafts a round beside the next forward's staging. High priority: on
+        # ROCm such a stream holds a hardware queue of its own, whereas streams
+        # of the default priority share GPU_MAX_HW_QUEUES queues once they
+        # outnumber them, and streams sharing a queue run in launch order.
+        self._round_stream = torch.cuda.Stream(device=self.device, priority=-1)
         # The device-launchable round graphs (the device policy's; else None).
         self._chain: DeviceChain | None = None
         # Whether the coming round draws its children (prepare_round_sampling).
@@ -264,12 +268,16 @@ class EagleHarness(Eagle4):
         self._verify_query_width: int | None = None
         # The padded batch whose round replay_decode_graph launched, until finish_round.
         self._launched_rows: int | None = None
+        # Whether the host-launched round replay_decode_graph opened is W=0.
+        self._launched_skip = False
         # The round finish_round started and complete_round finishes.
         self._pending: _PendingRound | None = None
         # (padded batch, depth) -> captured depth graph.
         self._depth_graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
         # (padded batch, sampled) -> captured ranking and verify tree write.
         self._finalize_graphs: dict[tuple[int, bool], torch.cuda.CUDAGraph] = {}
+        # Host-launched rounds' graph pool (capture_round_graphs), until released.
+        self._round_graph_pool: tuple[int, int] | None = None
         # Sampled trees: the verifier's pools, the round's sampling scalars, counter and q.
         self._pools: SpeculativeSamplingPools | None = None
         self._sampled: dict[str, torch.Tensor] = {}
@@ -818,11 +826,14 @@ class EagleHarness(Eagle4):
     def replay_decode_graph(
         self, graph: torch.cuda.CUDAGraph, *, bs: int, graph_bs: int
     ) -> None:
-        """With device-chained rounds, replay the decode graph on the round
-        stream and launch its round's depth 1 behind it: the forward's stream
-        waits for the decode graph alone, so the verified-state commit, the
-        outputs and the next forward's staging run beside the round."""
-        if self._chain is None or bs == 0:
+        """Replay the decode graph and launch its round's depth 1 behind it on
+        the round stream, which waits for the decode graph alone: the
+        verified-state commit, the outputs and the next forward's staging run
+        beside the round. Device-chained rounds replay the decode graph on the
+        round stream too, whose depth 1 launches the rest; host-launched rounds
+        launch the next depths from ``finish_round`` on. Exec mode 2 times its
+        rounds between drained GPUs, so its depth 1 waits for the forward."""
+        if bs == 0 or (self._chain is None and self.measurement is not None):
             graph.replay()
             return
         if self._launched_rows is not None:
@@ -830,6 +841,9 @@ class EagleHarness(Eagle4):
                 "EAGLE-Harness decode graph replayed before finish_round took "
                 "the round the last replay launched"
             )
+        if self._chain is None:
+            self._launch_first_depth(graph, bs, graph_bs)
+            return
         self._open_round(bs, graph_bs, num_extends=0)
         stream, round_stream = torch.cuda.current_stream(), self._round_stream
         round_stream.wait_stream(stream)
@@ -840,6 +854,29 @@ class EagleHarness(Eagle4):
             self._depth_graphs[(graph_bs, 1)].replay()
         stream.wait_event(self._target_done)
         self._launched_rows = graph_bs
+
+    @maybe_inference_mode()
+    def _launch_first_depth(
+        self, graph: torch.cuda.CUDAGraph, bs: int, graph_bs: int
+    ) -> None:
+        """Replay the decode graph, open its round on the forward's stream and
+        launch depth 1 behind both on the round stream (unless the round is
+        W=0). Depth 1 reads the decode graph's outputs alone (the accepted
+        frontier, hidden rows and children), none of what the forward's
+        stream runs next for the target (the verified-state commit, the
+        accepted frontier advance, the outputs' copies)."""
+        graph.replay()
+        kv_only, self._kv_only_round = self._kv_only_round, False
+        skip = self._open_round(bs, graph_bs, num_extends=0, kv_only=kv_only)
+        self._launched_skip = skip
+        self._launched_rows = graph_bs
+        if skip:
+            return
+        self._round_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self._round_stream):
+            self._depth_done[0].record()
+            self._depth_graphs[(graph_bs, 1)].replay()
+            self._depth_done[1].record()
 
     @maybe_inference_mode()
     def finish_round(self, ctx: ForwardContext, graph_bs: int | None) -> None:
@@ -869,6 +906,9 @@ class EagleHarness(Eagle4):
                 f"EAGLE-Harness decode graph at {launched} rows launched a round "
                 f"the forward finishes at {graph_bs}"
             )
+        elif self._chain is None:
+            # replay_decode_graph opened the round and launched its depth 1.
+            skip = self._launched_skip
         chained = self._chain is not None and graph_bs is not None
         self._pending = pending = _PendingRound(
             ctx=ctx,
@@ -880,7 +920,13 @@ class EagleHarness(Eagle4):
             skip=skip,
         )
         self._skip_inputs = skip
-        if launched is not None or skip:
+        if skip or chained and launched is not None:
+            return
+        if launched is not None:
+            # Depth 1 runs beside the forward's stream: launch each next depth
+            # whose decision has landed behind it.
+            with torch.cuda.stream(self._round_stream):
+                self._advance(pending, pause_before_wait=True)
             return
         self._round_stream.wait_stream(pending.stream)
         with torch.cuda.stream(self._round_stream):
@@ -1437,11 +1483,20 @@ class EagleHarness(Eagle4):
         (``decode_graph_floors``; floor 0 for a padded batch it does not list).
         A device chain's depths launch the round's next graph after their
         decision; depths 2 and on and the finalize are instantiated for device
-        launch."""
+        launch. A device chain's graphs draw from ``pool``, host-launched
+        rounds' from their own."""
         floor = dict(self.harness.decode_graph_floors).get(graph_bs, 0)
         depths = max(self.round_depth(bs) for bs in range(floor + 1, graph_bs + 1))
         lanes = self._lane_context(graph_bs, None, None, True)
         chain = self._chain
+        if chain is None:
+            # Depth 1 drafts while the forward's stream still reads the decode
+            # graph's outputs (replay_decode_graph), so no decode graph may
+            # hold the blocks these graphs free: one captured after them in
+            # ``pool`` (a narrower verify width) would take them.
+            if self._round_graph_pool is None:
+                self._round_graph_pool = torch.cuda.graph_pool_handle()
+            pool = self._round_graph_pool
         with torch.cuda.stream(stream), self.attn_backend.override_num_extends(0):
             # Warm up on a full round, without the decisions whose state the rounds own.
             self.policy.write_full_round()
@@ -1486,6 +1541,8 @@ class EagleHarness(Eagle4):
             self._chain.release()
         self._depth_graphs.clear()
         self._finalize_graphs.clear()
+        # The next capture starts a fresh pool.
+        self._round_graph_pool = None
 
     def _lane_context(
         self,

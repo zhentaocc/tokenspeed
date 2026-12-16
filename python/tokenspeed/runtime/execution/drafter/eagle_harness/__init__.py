@@ -32,10 +32,10 @@ finalize, so the host launches depth 1 only, behind the decode graph
 (``replay_decode_graph``); an eager round has the host poll a pinned flag to
 launch each depth (the event loop's one named host-polling exception). Where
 the platform has no device-side graph launch (ROCm), every round runs like an
-eager one over its captured depth graphs: the host launches each depth once
-its go flag lands. The round drafts on the drafter's round stream, which owns
-the kernel workspace until the next forward's settle (``complete_round``)
-joins it.
+eager one over its captured depth graphs: the host launches depth 1 behind
+the decode graph and each next depth once its go flag lands. The round drafts
+on the drafter's round stream, which owns the kernel workspace until the next
+forward's settle (``complete_round``) joins it.
 
 There, a tree round also verifies only its trees (a narrow verify): the
 decode graph is captured at 8, 16, 32, ... rows per request below the full

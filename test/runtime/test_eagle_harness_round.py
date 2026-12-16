@@ -337,6 +337,8 @@ class _Rounds:
     nodes: int  # verified per request
     # The padded batches whose round graphs replay, ascending (empty: rounds run eagerly).
     ladder: tuple[int, ...] = ()
+    # The stand-in decode graph ``finish_round`` replays (None: not captured yet).
+    decode: torch.cuda.CUDAGraph | None = None
 
     def capture(self, ladder: tuple[int, ...]) -> None:
         """(Re)capture the round graphs at each padded batch of ``ladder``,
@@ -409,10 +411,21 @@ class _Rounds:
             all_decode_or_idle=True,
         )
 
-    def finish_round(self, bs: int) -> None:
+    def finish_round(self, bs: int, *, decode_graph: bool = False) -> None:
+        """Finish a round of ``bs`` requests; ``decode_graph``: as the
+        executor does after a decode graph, which ``replay_decode_graph``
+        replays first (a stand-in graph; eager rounds replay none)."""
         drafter = self.drafter
         drafter.prepare_round_sampling([SamplingParams(temperature=0.0)] * bs)
-        drafter.finish_round(self.decode_ctx(bs), self.graph_bs(bs))
+        graph_bs = self.graph_bs(bs)
+        if decode_graph and graph_bs is not None:
+            if self.decode is None:
+                self.decode = torch.cuda.CUDAGraph()
+                tail = torch.zeros((1,), dtype=torch.int64, device=drafter.device)
+                with torch.cuda.graph(self.decode):
+                    tail.add_(1)
+            drafter.replay_decode_graph(self.decode, bs=bs, graph_bs=graph_bs)
+        drafter.finish_round(self.decode_ctx(bs), graph_bs)
 
     def graph_bs(self, bs: int) -> int | None:
         """The padded batch whose round graphs a round of ``bs`` replays."""
@@ -575,7 +588,9 @@ def _depths(parents: torch.Tensor) -> list[int]:
     return depths
 
 
-@pytest.mark.parametrize("timing", ["late_decisions", "slow_drafts", "graphs"])
+@pytest.mark.parametrize(
+    "timing", ["late_decisions", "slow_drafts", "graphs", "decode_graphs"]
+)
 @torch.inference_mode()
 def test_rounds_write_the_same_trees_however_their_streams_interleave(
     tmp_path, timing: str
@@ -583,8 +598,9 @@ def test_rounds_write_the_same_trees_however_their_streams_interleave(
     """The decisions run on their own stream beside the depths they size.
     Rounds whose decisions (and ranking) land late, whose draft forwards run
     long, or which replay their captured graphs (late decisions too, captured
-    before the first round and again between rounds) write the verify trees
-    of eager rounds run in program order, each read on the round's stream as
+    before the first round and again between rounds; launched from
+    ``finish_round`` or behind a decode graph) write the verify trees of
+    eager rounds run in program order, each read on the round's stream as
     soon as ``complete_round`` returns: a depth reads its slots only after the
     decision writing them, a decision reads the previous depth's work deltas
     only after that depth wrote them, the next forward waits for the tree, and
@@ -600,7 +616,7 @@ def test_rounds_write_the_same_trees_however_their_streams_interleave(
     ordered = _rounds(root, late=False, forward_cycles=0, shape=_TREE)
     # Batch sizes across the cost tiers, so depth 1's width changes between rounds.
     batch_sizes = [1, 4, 2, 8, 1, 5, 3, 8, 2, 6, 1, 7]
-    captures = {0, 6} if timing == "graphs" else set()
+    captures = {0, 6} if timing in ("graphs", "decode_graphs") else set()
     trees = []
     for rounds in (timed, ordered):
         rng = random.Random(0)
@@ -609,7 +625,9 @@ def test_rounds_write_the_same_trees_however_their_streams_interleave(
             if rounds is timed and i in captures:
                 rounds.capture((MAX_BS,))
             slots = rounds.draft(bs, rng)
-            rounds.finish_round(bs)
+            rounds.finish_round(
+                bs, decode_graph=rounds is timed and timing == "decode_graphs"
+            )
             rounds.drafter.complete_round()
             trees[-1].append(rounds.verify_tree(slots))
     depths = set()
@@ -699,13 +717,13 @@ def test_a_device_chained_round_completes_without_the_host(tmp_path) -> None:
     assert len(depths) > 2
 
 
-@needs_device_chain
 @torch.inference_mode()
 def test_a_round_launched_behind_the_decode_graph_drafts_beside_the_forward(
     tmp_path,
 ) -> None:
-    """``replay_decode_graph`` replays the decode graph on the round stream
-    and launches its device-chained round behind it: the forward's stream
+    """``replay_decode_graph`` launches the round's depth 1 behind the decode
+    graph on the round stream (device-chained: the round; else the host
+    launches the next depths from ``finish_round`` on): the forward's stream
     reads what the decode graph wrote while the round still drafts, and the
     round writes the verify trees of an eager round run in program order."""
     _write_cost_data(str(tmp_path))
@@ -720,6 +738,8 @@ def test_a_round_launched_behind_the_decode_graph_drafts_beside_the_forward(
     with torch.cuda.graph(decode):
         torch.cuda._sleep(_LAG_CYCLES)
         tail.add_(1)
+    # Allocated up front: a device allocation can wait for the whole GPU (ROCm).
+    seen = torch.zeros_like(tail)
     for i, bs in enumerate([1, 4, 8, 3]):
         trees = []
         for rounds in (launched, ordered):
@@ -727,11 +747,13 @@ def test_a_round_launched_behind_the_decode_graph_drafts_beside_the_forward(
             if rounds is launched:
                 drafter.prepare_round_sampling([SamplingParams(temperature=0.0)] * bs)
                 drafter.replay_decode_graph(decode, bs=bs, graph_bs=rounds.graph_bs(bs))
-                seen = tail.clone()
+                seen.copy_(tail)
                 done = torch.cuda.Event()
                 done.record()
                 done.synchronize()
-                # The forward's stream ran past the decode graph alone.
+                # The forward's stream ran past the decode graph alone, on a
+                # hardware queue the high-priority round stream never shares
+                # (ROCm), however many streams earlier tests left.
                 assert seen.item() == i + 1
                 assert not drafter._round_stream.query()
             rounds.finish_round(bs)
@@ -816,10 +838,12 @@ def test_one_request_verifies_at_the_narrowest_width_holding_its_tree(
 
 
 @needs_host_chain
-@pytest.mark.parametrize("graphs", [False, True])
+@pytest.mark.parametrize(
+    "graphs, decode_graph", [(False, False), (True, False), (True, True)]
+)
 @torch.inference_mode()
 def test_w0_rounds_verify_the_root_alone_and_drafting_resumes(
-    tmp_path, monkeypatch, graphs
+    tmp_path, monkeypatch, graphs, decode_graph
 ) -> None:
     """With a verify width table W=0 from two requests (``{"2": [0]}``) a
     round of two or more requests is a W=0 round: it launches no depth and
@@ -830,7 +854,9 @@ def test_w0_rounds_verify_the_root_alone_and_drafting_resumes(
     one-request rounds after them draft the trees of a drafter that never ran
     the W=0 rounds: the drafting state resumes as if they had not
     happened. Eager rounds (no round graphs: an eager forward verifies the
-    full window) are never W=0: they all draft as without the table."""
+    full window) are never W=0: they all draft as without the table. Rounds
+    finished behind a decode graph (``replay_decode_graph`` opens them) run
+    the same."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
     )
@@ -867,7 +893,7 @@ def test_w0_rounds_verify_the_root_alone_and_drafting_resumes(
         forwards = runner.forwards
         slots = random.Random(100 + i).sample(range(POOL), bs)
         rounds.draft(bs, random.Random(i), slots)
-        rounds.finish_round(bs)
+        rounds.finish_round(bs, decode_graph=decode_graph)
         drafter.complete_round()
         if not graphs:
             assert not drafter._skip_inputs
@@ -2078,6 +2104,11 @@ def test_a_narrow_decode_graph_forwards_the_full_graphs_rows_of_the_tree(
     }
     assert target.forwarded == {NODES: NODES, 16: 16, 8: 8}
     rounds.ladder = (1,)
+    # The stand-in graphs draft no round (``rounds.draft`` does, before
+    # ``finish_round`` launches it): their replays launch none.
+    monkeypatch.setattr(
+        drafter, "replay_decode_graph", lambda graph, *, bs, graph_bs: graph.replay()
+    )
 
     rng = random.Random(5)
     empty = torch.zeros(0, dtype=torch.int32)
