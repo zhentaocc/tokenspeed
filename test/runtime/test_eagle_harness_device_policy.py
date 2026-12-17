@@ -1008,6 +1008,43 @@ def test_rounds_at_exact_boundaries(name: str) -> None:
     assert got == _BOUNDARY_EXPECTED[name]
 
 
+def _tree_policy_at(model_ratio: float) -> DevicePolicy:
+    target = IntervalCost(value=[1.0] * 4, ratio=[1.0, 1.05, 1.1, 1.2], index=_W4)
+    draft = IntervalCost(value=[1.0, 1.0], ratio=[1.0, 1.2], index=[0, 1])
+    batch = BatchCost(
+        intervals=[(target, draft)], cache_length_step=1000, model_ratio=[model_ratio]
+    )
+    return _policy(dict.fromkeys((1, 2, 4), batch), topk=2, depth=5, verify=16)
+
+
+@pytest.mark.parametrize("model_ratio", [100.01, 150.0, 1e6])
+def test_model_cost_ratios_above_100_are_accepted(model_ratio: float) -> None:
+    """EAGLE-4 refuses a ratio above 100, which a fast draft at a large batch
+    size exceeds; past it the round decides as EAGLE-4 does at 100."""
+    policy = _tree_policy_at(model_ratio)
+    device = _DeviceDrafter(policy, 4)
+    rows = [[0.0] + [1e6] * policy.node_top_k for _ in range(policy.tree_depth)]
+    top = torch.rand(
+        (4, policy.verify_num_limit), generator=torch.Generator().manual_seed(1)
+    )
+    top = top.sort(dim=-1, descending=True).values
+    top[:, 0] = 1.001
+    device.load(_Round(4, 2000, False, torch.tensor(rows), top))
+    device.step()
+    expected = _BOUNDARY_EXPECTED["model_ratio_exactly_100"]
+    assert [device.outcome().recorded()] == expected
+
+
+@pytest.mark.parametrize("model_ratio", [4.99, -1.0, math.inf, math.nan])
+def test_model_cost_ratios_below_5_or_not_finite_are_refused(
+    model_ratio: float,
+) -> None:
+    """A draft too costly for speculation (4.99), no draft cost (-1.0,
+    ``load_cost_data``'s marker), or a broken measurement (inf, NaN)."""
+    with pytest.raises(ValueError, match="below 5 or not finite"):
+        _tree_policy_at(model_ratio)
+
+
 def test_exec_mode_1_reads_the_benchmark_past_one_request(tmp_path) -> None:
     _write_cost_dir(
         str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
