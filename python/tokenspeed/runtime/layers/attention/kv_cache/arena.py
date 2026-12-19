@@ -32,8 +32,7 @@ import numpy as np
 import torch
 from tokenspeed_kernel import host_memory
 from tokenspeed_kernel.ops.kvcache import zero_byte_ranges, zero_page_groups
-from tokenspeed_kernel.ops.kvcache.triton import copy_page_fields, zero_page_fields
-from tokenspeed_kernel.ops.metadata import uses_packed_prefill_metadata
+from tokenspeed_kernel.ops.kvcache.triton import copy_page_fields
 
 from tokenspeed.runtime.cache.host_allocation import (
     _RegisteredHostBuffer,
@@ -150,6 +149,12 @@ class CacheArena:
     contract, so a secondary view cannot republish or diverge from it.
     Publication is unconditional: an arena without group specs would be an
     arena no scheduler can address, and ModelExecutor rejects it anyway.
+
+    ``device_pool``, when given, is the memory pool the device regions are
+    allocated from instead of the ordinary allocator: memory that RDMA NICs
+    can register without the device charging it twice
+    (``pd.host_peer.cache_arena_pool``). The arena owns it, so dropping the
+    arena, or releasing a probe arena's storage, returns its memory.
     """
 
     def __init__(
@@ -162,10 +167,16 @@ class CacheArena:
         enable_memory_saver: bool = False,
         backup_device_kv: bool | None = None,
         storage_plan: CacheStoragePlan | None = None,
+        device_pool: torch.cuda.MemPool | None = None,
     ):
         if not cache_group_specs:
             raise ValueError(
                 "cache arena requires at least one cache group spec to publish"
+            )
+        if device_pool is not None and enable_memory_saver:
+            raise ValueError(
+                "a cache arena cannot take its device regions from a pool under "
+                "the memory saver, which remaps them at fixed addresses"
             )
         self.plan = plan
         self.device = device
@@ -198,6 +209,7 @@ class CacheArena:
         self.offload: SparseKVOffload | None = None
         self.regions: dict[str, torch.Tensor] = {}
         self._registered_host_regions: dict[str, _RegisteredHostBuffer] = {}
+        self._device_pool = device_pool
         # Device history regions and SparseKVOffload's GPU hot/metadata buffers
         # live in the memory saver's kv_cache pool; pinned Host regions (sparse
         # offload history) are allocated outside the CUDA VMM pool and, when
@@ -347,6 +359,12 @@ class CacheArena:
                 device=device,
                 has_device_regions=bool(device_regions),
                 enable_cpu_backup=self.backup_device_kv,
+            ), (
+                # A device pool takes the device regions only; Host regions are
+                # pinned Host allocations either way.
+                nullcontext()
+                if device_pool is None
+                else torch.cuda.use_mem_pool(device_pool)
             ):
                 for region in device_regions:
                     with pages_on_node(None):
@@ -689,30 +707,19 @@ class CacheArena:
             for region_id, ranges in self.storage_plan.split_ranges(segments).items():
                 zero_byte_ranges(self.regions[region_id], ranges, device=self.device)
             return
-        # Ascend consumes one packed descriptor across groups on the clearing
+        # One packed descriptor clears every group in one launch on the clearing
         # stream. The field pointers belong to this arena for its lifetime.
-        if uses_packed_prefill_metadata(self.buffer.device):
-            zero_page_groups(
-                self.buffer,
-                [
-                    (
-                        ids,
-                        self._zero_field_tables[gid][1],
-                        self._zero_field_tables[gid][2],
-                    )
-                    for gid, ids in zip(groups, arrays, strict=True)
-                ],
-            )
-            return
-        pages, spans = self._upload_block_ids(arrays, columns=1)
-        for group_id, start, ids in zip(groups, spans, arrays, strict=True):
-            _, fields, max_field_bytes = self._zero_field_tables[group_id]
-            zero_page_fields(
-                self.buffer,
-                pages[start : start + ids.size],
-                fields,
-                max_field_bytes=max_field_bytes,
-            )
+        zero_page_groups(
+            self.buffer,
+            [
+                (
+                    ids,
+                    self._zero_field_tables[gid][1],
+                    self._zero_field_tables[gid][2],
+                )
+                for gid, ids in zip(groups, arrays, strict=True)
+            ],
+        )
 
     def copy_blocks(self, block_pairs_by_group: Mapping[str, np.ndarray]) -> None:
         """Copy local physical blocks whole onto other blocks of their group.
@@ -904,6 +911,9 @@ class CacheArena:
                 registered.discard()
             else:
                 buffer.untyped_storage().resize_(0)
+        # A pool keeps its freed segments until it is dropped; drop it so the
+        # replacement arena can take its memory.
+        self._device_pool = None
 
     @torch.no_grad()
     def clear(
