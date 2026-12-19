@@ -160,3 +160,22 @@ def test_verify_host_needs_its_round_count() -> None:
             0,
             verify_host=torch.zeros((1,), dtype=torch.int64, pin_memory=True),
         )
+
+
+@pytest.mark.skipif(not current_platform().is_nvidia, reason="the CUDA op is NVIDIA's")
+def test_cuda_rejects_the_host_mirror() -> None:
+    max_rows = eagle_harness_policy_max_rows()
+    i32 = dict(dtype=torch.int32, device=_DEVICE)
+    with pytest.raises(ValueError, match="no verify_host mirror on CUDA"):
+        eagle_harness_policy_select_verify(
+            torch.zeros(_NUM_STATE, **i32),
+            torch.zeros(1, **i32),
+            torch.zeros((max_rows, 1), **i32),
+            torch.zeros(_MAX_COLS, device=_DEVICE),
+            torch.zeros((1, 1), device=_DEVICE),
+            *_one_context_tables(max_rows),
+            1,
+            0,
+            seq=torch.zeros(1, dtype=torch.int64, device=_DEVICE),
+            verify_host=torch.zeros((1,), dtype=torch.int64, pin_memory=True),
+        )
