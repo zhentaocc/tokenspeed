@@ -472,7 +472,9 @@ def eagle_harness_policy_select_verify(
     """Publishes a tree round's cumulative ranked scores and sizes its verify
     width; with ``verify_host`` (int64 ``[1]`` in pinned host memory, AMD
     only) also mirrors the width there for the host, tagged as the go flags
-    with the round count ``seq``: ``(seq[0] << 8) | width``."""
+    with the round count ``seq``: ``(seq[0] << 8) | width``. The CUDA build,
+    whose rounds chain on the device, raises ``ValueError`` if ``seq`` or
+    ``verify_host`` is given."""
     return _kernel("eagle_harness_policy_select_verify")(
         state,
         recent,

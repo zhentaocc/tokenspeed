@@ -652,8 +652,8 @@ class CacheGroupRouter(AttentionBackend):
         graph-padded forward carries: the extend span, then a MIXED round's
         decode rows, then the stack buffer's zero tail; decode rows carry their
         own slots, and a narrower tree verify of one request its window's
-        first ``rows`` (``_tree_verify_rows``). A forward wider than the buffer
-        runs eager and gets a fresh tensor."""
+        first ``rows`` (``PagedAttentionBackend._tree_verify_rows``). A
+        forward wider than the buffer runs eager and gets a fresh tensor."""
         locations = self.forward_write_locations(layer, forward_mode)
         if locations.numel() == rows:
             return locations

@@ -62,9 +62,9 @@ A round, on one stream (every launch graph-capturable, sizes on the device):
 ``begin_round`` count (``next_round``'s on the host), for polling without a
 CUDA synchronization (``go_ready``); ``verify_host`` mirrors a tree round's
 ``verify_num`` the same way (``verify_ready``), so the host can pick the
-narrowest verify graph that holds the round's tree. Cost data EAGLE-4's decisions would
-reject in some round is refused when the tables are built instead, except a
-model cost ratio above 100 (``_tree_interval_rows``).
+narrowest verify graph that holds the round's tree. Cost data EAGLE-4's
+decisions would reject in some round is refused when the tables are built
+instead, except a model cost ratio above 100 (``_tree_interval_rows``).
 MeasurePolicy (exec mode 2) decides on the host.
 """
 
@@ -194,8 +194,6 @@ _MAX_WIDTHS = 32
 # verify_host packs (round << _VERIFY_TAG_SHIFT) | verify_num, as
 # eagle_harness_policy_select_verify stores it; verify_num <= 64.
 _VERIFY_TAG_SHIFT = 8
-
-
 _INT32_MAX = 2**31 - 1
 
 

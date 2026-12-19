@@ -875,8 +875,8 @@ class EagleHarness(Eagle4):
         """The pending inputs' tree's ``verify_num``, which its finalize
         mirrors to the host: waits on the finalize's event (an event wait,
         which ``torch.cuda.set_sync_debug_mode`` does not flag), so the host
-        sleeps through the round's last depth and finalize instead of
-        spinning on the mirror."""
+        waits out the round's last depth and finalize on the event instead
+        of polling the mirror."""
         self._finalize_done.synchronize()
         verify_num = self.policy.verify_ready()
         if verify_num is None:
