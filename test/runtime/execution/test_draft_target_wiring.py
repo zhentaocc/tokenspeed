@@ -45,12 +45,22 @@ from tokenspeed.runtime.execution.model_executor import (  # noqa: E402
     drafter_accept_lengths,
 )
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+from tokenspeed.runtime.models.deepseek_v3 import (  # noqa: E402
+    DeepseekV3ForCausalLM,
+)
+from tokenspeed.runtime.models.glm5 import GlmMoeDsaForCausalLM  # noqa: E402
+from tokenspeed.runtime.models.gpt_oss import GptOssForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.kimi_k3 import (  # noqa: E402
     KimiK3ForConditionalGeneration,
 )
 from tokenspeed.runtime.models.kimi_k25 import (  # noqa: E402
     KimiK25ForConditionalGeneration,
 )
+from tokenspeed.runtime.models.longcat_flash import (  # noqa: E402
+    LongcatFlashForCausalLM,
+)
+from tokenspeed.runtime.models.nemotron_h import NemotronHForCausalLM  # noqa: E402
+from tokenspeed.runtime.models.qwen4_exp import Qwen4ExpForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.registry import ModelRegistry  # noqa: E402
 from tokenspeed.runtime.models.target_capture import (  # noqa: E402
     TargetCaptureConfigurator,
@@ -850,6 +860,32 @@ def test_block_drafter_binds_local_embedding_on_last_pipeline_stage():
     )
     drafter.wire_target(target)
     assert drafter.embed_tokens is embedding
+
+
+@pytest.mark.parametrize(
+    "target_class",
+    [
+        GptOssForCausalLM,
+        DeepseekV3ForCausalLM,
+        GlmMoeDsaForCausalLM,
+        LongcatFlashForCausalLM,
+        NemotronHForCausalLM,
+        Qwen4ExpForCausalLM,
+    ],
+)
+def test_dflash_binds_the_embedding_of_an_aux_capture_target(target_class):
+    # Each of these targets opts into aux capture, so a DFLASH draft can attach
+    # to it and borrows its token embedding.
+    target = target_class.__new__(target_class)
+    torch.nn.Module.__init__(target)
+    target.model = torch.nn.Module()
+    target.model.embed_tokens = torch.nn.Embedding(4, 2)
+    target.lm_head = object()
+    target.logits_processor = _head_layout()
+    drafter = DFlash.__new__(DFlash)
+    drafter.model = SimpleNamespace(mapping=_mapping())
+    drafter.wire_target(target)
+    assert drafter.embed_tokens is target.model.embed_tokens
 
 
 def test_deepseek_dspark_wire_target_only_binds_resources():
