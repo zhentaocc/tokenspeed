@@ -801,6 +801,37 @@ class CommManager:
         producer_is_moe = self.prev_is_moe if self.layer_id > 0 else self.is_moe
         return self._should_fuse(num_tokens, is_moe=producer_is_moe)
 
+    def fused_reduce_input(
+        self, num_tokens: int, hidden_dim: int, like: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Producer-direct storage for a ``[num_tokens, hidden_dim]`` partial
+        this layer's fused all-reduce + norm consumes, or None.
+
+        For the attention output, which ``post_attn_reduce_norm`` reduces, and
+        the dense MLP output, which ``post_mlp_fused`` leaves to the next
+        layer's input norm or the final norm (both fuse alike on a model whose
+        layers share one MLP layout): where ``should_fuse`` holds and the
+        fused kernel stages its input into symmetric memory, a producer that
+        writes the returned view saves that copy. The caller passes the
+        partial unchanged to that consumer. None where the reduction is not
+        fused, is quantized, or reads its input in place: the producer writes
+        its own tensor.
+        """
+        from tokenspeed.runtime.distributed.comm_ops import (
+            acquire_all_reduce_norm_input,
+        )
+        from tokenspeed.runtime.utils.env import global_server_args_dict
+
+        if not self.should_fuse(num_tokens) or quantized_allreduce_selected(num_tokens):
+            return None
+        return acquire_all_reduce_norm_input(
+            num_tokens,
+            hidden_dim,
+            like,
+            self.mapping.attn.tp_group,
+            global_server_args_dict["comm_fusion_max_num_tokens"],
+        )
+
     def _should_fuse(self, num_tokens: int, *, is_moe: bool) -> bool:
         from tokenspeed.runtime.utils.env import global_server_args_dict
 

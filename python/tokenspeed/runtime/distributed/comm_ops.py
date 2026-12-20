@@ -855,6 +855,38 @@ def acquire_all_reduce_outputs(
     return backend.acquire_all_reduce_outputs(shapes, like, group, op=op)
 
 
+def acquire_all_reduce_norm_input(
+    num_tokens: int,
+    hidden_dim: int,
+    like: torch.Tensor,
+    group: Group,
+    max_token_num: int,
+) -> torch.Tensor | None:
+    """Producer-direct storage for the ``[num_tokens, hidden_dim]`` partial,
+    of ``like``'s dtype, of the next fused all-reduce + residual + RMSNorm
+    over ``group`` with ``max_token_num`` (``forward_with_allreduce_fusion``),
+    or None.
+
+    Where that kernel stages the partial into symmetric memory before peers
+    read it, a producer writing the returned view saves the copy; pass the
+    view itself to the fused call, with no other fused call of the group in
+    between. None where the kernel reads the partial in place anyway, where
+    it is not prepared yet or has no such route: write an ordinary tensor.
+    Unlike ``acquire_all_reduce_outputs`` it is not collective: every route
+    reduces either tensor alike, so ranks may differ.
+    """
+    if len(group) <= 1 or like.dtype != torch.bfloat16 or not like.is_cuda:
+        return None
+    from tokenspeed_kernel.ops.communication import allreduce_residual_rmsnorm_input
+
+    return allreduce_residual_rmsnorm_input(
+        _get_process_group(group),
+        num_tokens,
+        hidden_dim,
+        max_token_num=max_token_num,
+    )
+
+
 def acquire_exchange_input(
     nbytes: int,
     like: torch.Tensor,

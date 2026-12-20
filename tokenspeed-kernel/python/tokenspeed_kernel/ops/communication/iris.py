@@ -1154,6 +1154,36 @@ class IrisAllReduceResidualRMSNorm(object):
         """Whether ``fused_moe_combine`` serves this group and width."""
         return self._row_owned is not None
 
+    def _sentinel_serves(self, numel: int) -> bool:
+        """Whether ``_fused_sentinel_or_pull`` takes the sentinel mailbox."""
+        return (
+            self._lamport is not None
+            and 0 < numel <= self._lamport[3]
+            and numel % 512 == 0
+        )
+
+    def acquire_input(self, num_tokens: int) -> torch.Tensor | None:
+        """Producer-direct storage for the partial of a later ``fused`` call
+        with ``num_tokens`` rows, or None where that call reads its partial in
+        place anyway.
+
+        Only the staged pull copies the partial into its symmetric buffer
+        (``_input_buf``) before peers read it. A producer that writes this
+        view instead saves that copy; ``fused`` recognizes the view and skips
+        it. The view is valid until the next ``fused`` call of this state:
+        produce, then reduce, with no other ``fused`` call in between. The
+        row-owned kernel and the sentinel mailbox read the caller's partial
+        directly, so they get None, as does a size past ``max_token_num``.
+        """
+        if (
+            self._row_owned is not None
+            or self._input_buf is None
+            or not 0 < num_tokens <= self.max_token_num
+            or self._sentinel_serves(num_tokens * self.hidden_dim)
+        ):
+            return None
+        return self._input_buf[:num_tokens]
+
     def fused_moe_combine(
         self,
         route_outputs: torch.Tensor,
@@ -1310,11 +1340,7 @@ class IrisAllReduceResidualRMSNorm(object):
 
         num_tokens = input_tensor.shape[0]
         numel = input_tensor.numel()
-        if (
-            self._lamport is not None
-            and 0 < numel <= self._lamport[3]
-            and numel % 512 == 0
-        ):
+        if self._sentinel_serves(numel):
             region, epochs, addresses, max_numel = self._lamport
             reduced = torch.empty(
                 input_tensor.shape, dtype=torch.float32, device=input_tensor.device
@@ -1349,7 +1375,15 @@ class IrisAllReduceResidualRMSNorm(object):
             return norm_out, residual_out
 
         in_view = self._input_buf[:num_tokens, :]
-        in_view.copy_(input_tensor)
+        # A producer-direct partial (``acquire_input``) is already in place.
+        if input_tensor.data_ptr() != in_view.data_ptr():
+            start = input_tensor.data_ptr()
+            end = start + input_tensor.numel() * input_tensor.element_size()
+            view_end = in_view.data_ptr() + in_view.numel() * in_view.element_size()
+            if start < view_end and in_view.data_ptr() < end:
+                # Other rows of the buffer: a copy would overlap its source.
+                input_tensor = input_tensor.clone()
+            in_view.copy_(input_tensor)
 
         self._ctx.device_barrier()
 

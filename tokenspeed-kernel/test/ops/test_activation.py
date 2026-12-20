@@ -562,6 +562,44 @@ def test_moe_finalize_gate_add_token_order_matches_identity_map(
     torch.testing.assert_close(token_order, mapped, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("token_order", [False, True])
+def test_moe_finalize_gate_add_writes_the_given_output(
+    token_order: bool, device: str
+) -> None:
+    gemm2_out, permuted, weights, hidden, gate_weight, shared = _moe_finalize_inputs(
+        17, 2560, 10, 0, torch.float32, device
+    )
+    if token_order:
+        gemm2_out = gemm2_out[: 17 * 10]
+        permuted = None
+    expected = moe_finalize_gate_add(
+        gemm2_out, permuted, weights, hidden, gate_weight, shared
+    )
+    # A row slice of a larger buffer, as producer-direct all-reduce memory is.
+    storage = torch.full((32, 2560), float("nan"), device=device, dtype=torch.bfloat16)
+    out = storage[:17]
+    returned = moe_finalize_gate_add(
+        gemm2_out, permuted, weights, hidden, gate_weight, shared, out=out
+    )
+    assert returned.data_ptr() == out.data_ptr()
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+    assert torch.isnan(storage[17:]).all()
+
+
+def test_moe_finalize_gate_add_rejects_a_bad_output(device: str) -> None:
+    gemm2_out, permuted, weights, hidden, gate_weight, shared = _moe_finalize_inputs(
+        4, 256, 2, 0, torch.float32, device
+    )
+    args = (gemm2_out, permuted, weights, hidden, gate_weight, shared)
+    for out in (
+        torch.empty(5, 256, device=device, dtype=torch.bfloat16),
+        torch.empty(4, 256, device=device, dtype=torch.float16),
+        torch.empty(256, 4, device=device, dtype=torch.bfloat16).t(),
+    ):
+        with pytest.raises(ValueError):
+            moe_finalize_gate_add(*args, out=out)
+
+
 @pytest.mark.parametrize("with_shared", [False, True])
 @pytest.mark.parametrize("token_order", [False, True])
 @pytest.mark.parametrize(

@@ -813,3 +813,132 @@ def test_fp8_outputs_without_the_row_owned_kernel():
     )
     if error_dict:
         raise RuntimeError("\n".join(error_dict.values()))
+
+
+def _check_producer_direct_input(rank, world_size, port, error_dict):
+    """The staged pull over TP2 (no row-owned kernel, no sentinel mailbox):
+    a partial written straight into ``allreduce_residual_rmsnorm_input``
+    reduces bitwise as the same partial handed over in its own tensor,
+    eagerly and on graph replay; a partial in other rows of the buffer still
+    reduces correctly."""
+    try:
+        device = torch.device("cuda", rank)
+        torch.cuda.set_device(device)
+        dist.init_process_group(
+            "nccl",
+            init_method=f"tcp://localhost:{port}",
+            rank=rank,
+            world_size=world_size,
+        )
+        from tokenspeed_kernel.ops.communication import (
+            allreduce_residual_rmsnorm,
+            allreduce_residual_rmsnorm_input,
+        )
+
+        group = dist.group.WORLD
+        hidden, max_rows = 5120, 64
+
+        def reduce(partial, residual, weight):
+            return allreduce_residual_rmsnorm(
+                partial,
+                residual,
+                weight,
+                rank,
+                group,
+                eps=EPS,
+                max_token_num=max_rows,
+            )
+
+        # No state yet: the first call creates it, collectively.
+        assert allreduce_residual_rmsnorm_input(group, 4, hidden, max_rows) is None
+        gen = torch.Generator(device=device).manual_seed(1234 + rank)
+        weight = torch.randn(hidden, device=device, generator=gen).bfloat16()
+        warm = torch.randn(4, hidden, device=device, generator=gen).bfloat16()
+        reduce(warm, warm.clone(), weight)
+
+        assert allreduce_residual_rmsnorm_input(group, 0, hidden, max_rows) is None
+        assert (
+            allreduce_residual_rmsnorm_input(group, max_rows + 1, hidden, max_rows)
+            is None
+        )
+        for rows in (1, 3, 17, max_rows):
+            partial = torch.randn(rows, hidden, device=device, generator=gen)
+            partial = partial.bfloat16()
+            residual = torch.randn(rows, hidden, device=device, generator=gen)
+            residual = residual.bfloat16()
+            copied = reduce(partial, residual, weight)
+            view = allreduce_residual_rmsnorm_input(group, rows, hidden, max_rows)
+            assert view is not None and view.shape == (rows, hidden)
+            assert view.is_contiguous()
+            # Stable across calls: a captured producer writes the same rows.
+            again = allreduce_residual_rmsnorm_input(group, rows, hidden, max_rows)
+            assert again.data_ptr() == view.data_ptr()
+            view.copy_(partial)
+            direct = reduce(view, residual, weight)
+            for a, b in zip(copied[:2], direct[:2]):
+                assert torch.equal(a.view(torch.int16), b.view(torch.int16))
+
+        # Rows of the buffer other than the ones the pull stages into.
+        rows = 8
+        partial = torch.randn(rows, hidden, device=device, generator=gen).bfloat16()
+        residual = torch.randn(rows, hidden, device=device, generator=gen).bfloat16()
+        copied = reduce(partial, residual, weight)
+        buffer = allreduce_residual_rmsnorm_input(group, 2 * rows, hidden, max_rows)
+        shifted = buffer[rows // 2 : rows // 2 + rows]
+        shifted.copy_(partial)
+        moved = reduce(shifted, residual, weight)
+        for a, b in zip(copied[:2], moved[:2]):
+            assert torch.equal(a.view(torch.int16), b.view(torch.int16))
+
+        # Graph replay: the producer writes the view inside the graph.
+        rows = 16
+        source = torch.zeros(rows, hidden, device=device, dtype=torch.bfloat16)
+        residual = torch.zeros_like(source)
+        view = allreduce_residual_rmsnorm_input(group, rows, hidden, max_rows)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            torch.mul(source, 1.0, out=view)
+            reduce(view, residual, weight)
+        torch.cuda.current_stream().wait_stream(stream)
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            torch.mul(source, 1.0, out=view)
+            captured = reduce(view, residual, weight)
+        for step in range(3):
+            source.copy_(
+                torch.randn(rows, hidden, device=device, generator=gen).bfloat16()
+            )
+            residual.copy_(
+                torch.randn(rows, hidden, device=device, generator=gen).bfloat16()
+            )
+            dist.barrier()
+            graph.replay()
+            torch.cuda.synchronize()
+            replayed = [t.clone() for t in captured[:2]]
+            eager = reduce(source.clone(), residual.clone(), weight)
+            for a, b in zip(replayed, eager[:2]):
+                assert torch.equal(a.view(torch.int16), b.view(torch.int16))
+        dist.barrier()
+    except Exception:
+        error_dict[rank] = traceback.format_exc()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def test_producer_direct_input_on_the_staged_pull():
+    world_size = 2
+    if world_size > torch.cuda.device_count():
+        pytest.skip(f"Need {world_size} GPUs, have {torch.cuda.device_count()}")
+    pytest.importorskip("iris")
+    error_dict = mp.Manager().dict()
+    mp.spawn(
+        _check_producer_direct_input,
+        args=(world_size, _get_open_port(), error_dict),
+        nprocs=world_size,
+        join=True,
+    )
+    if error_dict:
+        raise RuntimeError("\n".join(f"Rank {r}: {e}" for r, e in error_dict.items()))

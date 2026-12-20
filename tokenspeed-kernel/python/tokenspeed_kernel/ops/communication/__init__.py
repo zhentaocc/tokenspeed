@@ -151,6 +151,40 @@ def _iris_ar_rmsnorm_state(
     return state
 
 
+def allreduce_residual_rmsnorm_input(
+    group: dist.ProcessGroup,
+    num_tokens: int,
+    hidden_dim: int,
+    max_token_num: int = 2048,
+) -> torch.Tensor | None:
+    """Producer-direct storage for the partial of the next
+    ``allreduce_residual_rmsnorm`` call of this group, or None.
+
+    A producer that writes its ``[num_tokens, hidden_dim]`` BF16 partial into
+    the returned view (e.g. a GEMM's ``out=``) and passes that view to the
+    next ``allreduce_residual_rmsnorm`` of the same group, width and
+    ``max_token_num`` saves the copy into symmetric memory that the staged
+    pull would otherwise make; no other call of that kind may come in
+    between. None, when the call would read the partial in place anyway, its
+    state does not exist yet (the first call creates it, collectively), or
+    the platform has no such route: the caller then writes its own tensor.
+    Every route computes the same result either way, so ranks may decide
+    independently.
+    """
+
+    if not current_platform().is_amd or group.size() <= 1:
+        return None
+    if not 0 < num_tokens <= max_token_num:
+        return None
+    from tokenspeed_kernel.ops.communication import iris as iris_ops
+
+    key = (id(group), max_token_num, hidden_dim, torch.bfloat16)
+    state = iris_ops.IRIS_AR_RMSNORM_STATES.get(key)
+    if state is None:
+        return None
+    return state.acquire_input(num_tokens)
+
+
 def quantized_allreduce_residual_rmsnorm_heap_bytes(
     world_size: int, max_token_num: int, hidden_dim: int, group_size: int
 ) -> int:
@@ -651,6 +685,7 @@ __all__ = [
     "allreduce_lane_latent_norm",
     "allreduce_lane_latent_norm_supported",
     "allreduce_residual_rmsnorm",
+    "allreduce_residual_rmsnorm_input",
     "moe_combine_allreduce_residual_rmsnorm",
     "allreduce_sandwich_rmsnorm",
     "prepare_allreduce_fusion",

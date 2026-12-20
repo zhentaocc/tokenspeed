@@ -179,12 +179,18 @@ class GatedMLP(nn.Module):
         x: torch.Tensor,
         x_nvfp4: tuple[torch.Tensor, torch.Tensor] | None = None,
         x_fp8: GroupFp8Rows | None = None,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run the MLP; ``x_nvfp4`` or ``x_fp8`` is gate_up_proj's input when
         its producer quantized ``x`` (NVFP4, or block-FP8 rows that
-        ``takes_group_fp8_rows`` selected)."""
+        ``takes_group_fp8_rows`` selected). ``out``, given only to the unfused
+        form (``fusion`` NONE), receives down_proj's output, as
+        ``RowParallelLinear.forward``'s does."""
         if x.shape[0] == 0:
             return x
+        if out is not None and self.fusion != GatedMLPFusion.NONE:
+            raise ValueError("out serves only the unfused gate/up projection")
         if x_fp8 is not None and (
             x_nvfp4 is not None or self.fusion != GatedMLPFusion.NONE
         ):
@@ -213,5 +219,7 @@ class GatedMLP(nn.Module):
                 if x_nvfp4 is not None
                 else apply_on_rows(self.gate_up_proj, x, x_fp8)
             )
-            output, _ = self.down_proj.forward_with_activation(gate_up, self.act_fn)
+            output, _ = self.down_proj.forward_with_activation(
+                gate_up, self.act_fn, out=out
+            )
         return output
