@@ -192,12 +192,13 @@ writes per-request records under
 EAGLE-4 serving has no model task. The runtime test
 `test/runtime/models/test_eagle4_serving_dummy.py` (suite `runtime-1gpu`)
 serves the Qwen3.8-27B and Qwen3.8-27B-EAGLE4 configs, shrunk and with dummy
-weights, so it downloads nothing. It covers a static chain (top-k 1, 7 steps,
-8 draft tokens, a forced acceptance length of 4 so rounds commit several draft
-tokens), a static tree (top-k 4, 5 steps, 16 draft tokens) and
-EAGLE-Harness (`--speculative-exec-mode 0`, top-k 4, 12 steps, 16 draft tokens,
-on synthetic cost data), and fails when an engine does not start or a request
-does not finish through speculative verify rounds.
+weights, so it downloads nothing. It covers an EAGLE-Harness chain
+(`--speculative-exec-mode 0`, `chain_intensity`, top-k 1, 7 steps, 8 draft
+tokens), a static tree (top-k 4, 5 steps, 16 draft tokens) and an
+EAGLE-Harness tree (`--speculative-exec-mode 0`, top-k 4, 12 steps, 16 draft
+tokens), both EAGLE-Harness modes on synthetic cost data, and fails when an
+engine does not start or a request does not finish through speculative verify
+rounds.
 
 The long-context performance report accepts both current EvalScope metrics
 (`Avg TPOT (ms)`, `Avg Decoded Tok/Iter`) and their older names. Missing or
