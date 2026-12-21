@@ -946,6 +946,67 @@ def test_online_rounds_probe_w0_and_keep_the_faster_kind(
 
 
 @needs_host_chain
+@pytest.mark.parametrize("graphs", [False, True])
+@pytest.mark.parametrize("w0_ms, w0", [(0.1, True), (1000.0, False)])
+@pytest.mark.parametrize("mode", ["alcost", "alp", "e4p"])
+@torch.inference_mode()
+def test_al_policies_decide_w0_by_the_accepted_length(
+    tmp_path, graphs, w0_ms, w0, mode
+) -> None:
+    """With an alcost policy (W=0 from two requests: the table's round
+    times of cost data batch 2) rounds of two requests draft until their
+    accepted length (e4p: the path scores' prediction) is read back, a few
+    rounds late; from then on they are W=0 when it accepts fewer tokens per
+    drafting round's time than the W=0 round's root, and draft otherwise
+    (e4p's capped at its predicted best verify width)."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    table = json.dumps(
+        {
+            "step": 1024,
+            "caps": {"1": [NODES]},
+            "w0_ms": {"2": [w0_ms]},
+            "draft_ms": {"2": {"6": [5.0], "12": [6.0], str(NODES): [8.0]}},
+        }
+    )
+    with envs.TOKENSPEED_EAGLE_HARNESS_POLICY.override(
+        mode
+    ), envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        table
+    ), envs.TOKENSPEED_EAGLE_HARNESS_ALP_PERIOD.override(
+        1
+    ):
+        rounds = _rounds(str(tmp_path), late=None, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    al = drafter._al_rounds
+    assert al is not None and al.mode == mode and drafter._w0_from == 2
+    assert not drafter.policy.online and al.table.draft_widths(2) == (6, 12, NODES)
+    if graphs:
+        rounds.capture((MAX_BS,))
+    rng = random.Random(5)
+    slots = rng.sample(range(POOL), 2)
+    skips = []
+    for _ in range(12):
+        rounds.draft(2, rng, slots)
+        rounds.finish_round(2)
+        drafter.complete_round()
+        skip = drafter._skip_inputs
+        skips.append(skip)
+        cap = al._last.cap
+        if not skip:
+            assert 1 <= drafter._wait_verify_num() <= (cap or NODES)
+        drafter.prepare_decode_graph_token_layout(
+            rounds.decode_ctx(2), actual_bs=2, padded_bs=2
+        )
+    torch.cuda.synchronize()
+    assert skips == [False] * 4 + [w0] * 8
+    if mode == "e4p" and not w0:
+        assert al._last.cap in (6, 12, NODES)
+        assert drafter.policy._verify_cap_host[2] == al._last.cap
+
+
+@needs_host_chain
 @torch.inference_mode()
 def test_a_w0_prefill_round_keeps_the_decode_batchs_drafted_trees(
     tmp_path,

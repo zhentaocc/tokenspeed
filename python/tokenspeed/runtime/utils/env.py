@@ -347,7 +347,8 @@ class Envs:
     # tokenspeed.runtime.execution.drafter.eagle_harness.offline_w build), else the
     # target's shipped table (eagle_harness/verify_caps.py), else none. The online
     # policy runs none; the hybrid policy caps with it (a W=0 entry reads as the
-    # nearest lower row's) and decides W=0 rounds as online.
+    # nearest lower row's) and decides W=0 rounds as online; the alcost policy
+    # caps with it too and needs its round times ("w0_ms", "draft_ms").
     TOKENSPEED_EAGLE_HARNESS_W_TABLE = EnvStr("")
     # EAGLE-Harness acceptance curves per verify width, logged with the round stats (0: off).
     # On, the drafter runs no verify width table unless TOKENSPEED_EAGLE_HARNESS_W_TABLE is set.
@@ -355,9 +356,22 @@ class Envs:
     # EAGLE-Harness tree round policy: "offline" (the cost data's thresholds and
     # the verify width table), "online" (depth, verify width and W=0 rounds
     # decided against the accepted tokens per millisecond measured while serving;
-    # no verify width table) or "hybrid" (W=0 rounds as online, drafting rounds
-    # as offline).
+    # no verify width table), "hybrid" (W=0 rounds as online, drafting rounds
+    # as offline), "alcost" (drafting rounds as offline; W=0 rounds where the
+    # batch's requests' mean accepted length per drafting round is below the
+    # table's drafting over W=0 round time, offline_w's prices; no timing),
+    # "alp" (alcost, the accepted length refreshed every
+    # TOKENSPEED_EAGLE_HARNESS_ALP_PERIOD decode rounds) or "e4p" (alcost with
+    # EAGLE-4's path score prediction for the accepted length, which also caps
+    # the verify width instead of the table).
     TOKENSPEED_EAGLE_HARNESS_POLICY = EnvStr("offline")
+    # The alcost policy's batch of a prefill-only round (whose requests join the
+    # decode batch): "decode" (the last decode round's batch size and context)
+    # or "joined" (the joined batch's, as offline).
+    TOKENSPEED_EAGLE_HARNESS_ALCOST_JOIN = EnvStr("decode")
+    # The alp policy (alcost's accepted length, refreshed periodically): decode
+    # rounds between refreshes of the running requests' mean accepted length.
+    TOKENSPEED_EAGLE_HARNESS_ALP_PERIOD = EnvInt(1024)
     # Online and hybrid policies: the live batch size from which rounds may be
     # W=0 (0: never).
     TOKENSPEED_EAGLE_HARNESS_ONLINE_W0_FROM = EnvInt(16)

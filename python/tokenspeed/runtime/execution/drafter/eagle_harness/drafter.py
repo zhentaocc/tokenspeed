@@ -72,6 +72,10 @@ from tokenspeed.runtime.execution.drafter.eagle import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.accept_stats import (
     AcceptStats,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.al_rounds import (
+    AL_POLICIES,
+    AlRounds,
+)
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     EagleHarnessConfig,
     chain_table_width,
@@ -290,6 +294,17 @@ class EagleHarness(Eagle4):
         self._w0_table: WTable | None = None
         # The online policy's round timing and W=0 decisions (None: offline).
         self._online: OnlineRounds | None = None
+        # The round policy (TOKENSPEED_EAGLE_HARNESS_POLICY, _policy_mode), and
+        # an alcost policy's W=0 decisions (None: not one).
+        self._mode = "offline"
+        self._al_rounds: AlRounds | None = None
+        # The last decode (or mixed) round's batch size (an alcost policy's
+        # join rounds decide by it), and whether the last round was a drafting
+        # decode round.
+        self._decode_bs = 0
+        self._last_scored = False
+        # An alcost policy's join round batch (TOKENSPEED_EAGLE_HARNESS_ALCOST_JOIN).
+        self._al_join = "decode"
         # The next forward's inputs are a W=0 round's root-only trees.
         self._skip_inputs = False
         # The graph the forward replays drafted K/V only: its round is W=0.
@@ -391,7 +406,10 @@ class EagleHarness(Eagle4):
 
     def _forget_round_slots(self, slots: Sequence[int] | None) -> None:
         """Drop ``slots`` (None: every slot) from the last round's: their
-        next verify reads the full window, not the mirror."""
+        next verify reads the full window, not the mirror (and an alcost
+        policy drops their accepted lengths)."""
+        if self._al_rounds is not None:
+            self._al_rounds.forget(slots)
         if slots is None:
             # No round's verify_num is left to carry or wait for.
             self._round_slots = frozenset()
@@ -531,7 +549,8 @@ class EagleHarness(Eagle4):
         )
         cost_data = first_rank_value(lambda: load_cost_data(cost_dir), file_group)
         mode = self._policy_mode()
-        online, hybrid = mode != "offline", mode == "hybrid"
+        self._mode = mode
+        online, hybrid = mode in ("online", "hybrid"), mode == "hybrid"
         if harness.compute_intensity == "chain_intensity":
             check_chain_cost_domain(
                 sorted(cost_data),
@@ -550,6 +569,21 @@ class EagleHarness(Eagle4):
             logger.info(
                 "EAGLE-Harness online policy: depth, verify width and W=0 rounds "
                 "by the measured accepted tokens per ms"
+            )
+        elif mode in AL_POLICIES:
+            table = caps.w_table
+            logger.info(
+                "EAGLE-Harness %s policy: W=0 rounds by the accepted length "
+                "against the cost data (no timing), drafting rounds as offline%s; "
+                "verify width table (%s): %s",
+                mode,
+                " but verify width caps by the path scores" if mode == "e4p" else "",
+                caps.source,
+                (
+                    f"step {table.step}: {table.summary()}"
+                    if table is not None
+                    else "none"
+                ),
             )
         elif hybrid:
             table = caps.w_table
@@ -602,21 +636,24 @@ class EagleHarness(Eagle4):
             chain_width_table=harness.chain_width_table,
             device=self.device,
             file_group=file_group,
-            w_table=caps.w_table,
+            # e4p caps each round by the path scores instead.
+            w_table=caps.w_table if mode != "e4p" else None,
             online=online,
             hybrid=hybrid,
         )
 
     def _policy_mode(self) -> str:
         """The rounds' policy (``TOKENSPEED_EAGLE_HARNESS_POLICY``):
-        "offline", or "online" or "hybrid" (the online one's W=0 rounds,
-        drafting rounds as offline) where the host launches greedy tree
-        rounds in exec mode 0 on one attention DP rank (else "offline", with
-        a warning)."""
+        "offline", or "online", "hybrid" (the online one's W=0 rounds,
+        drafting rounds as offline) or an alcost one ("alcost", "alp",
+        "e4p": W=0 rounds by an accepted length and the cost data, al_rounds)
+        where the host launches greedy tree rounds in exec mode 0 on one
+        attention DP rank (else "offline", with a warning)."""
         mode = envs.TOKENSPEED_EAGLE_HARNESS_POLICY.get()
-        if mode not in ("offline", "online", "hybrid"):
+        modes = ("offline", "online", "hybrid", *AL_POLICIES)
+        if mode not in modes:
             raise ValueError(
-                f"TOKENSPEED_EAGLE_HARNESS_POLICY={mode!r}: offline, online or hybrid"
+                f"TOKENSPEED_EAGLE_HARNESS_POLICY={mode!r}: one of {', '.join(modes)}"
             )
         if mode == "offline":
             return mode
@@ -651,6 +688,9 @@ class EagleHarness(Eagle4):
         table = caps.w_table if caps is not None else None
         self._w0_table = None
         self._online = None
+        self._al_rounds = None
+        if self._mode in AL_POLICIES and isinstance(self.policy, DevicePolicy):
+            return self._make_al_rounds(table)
         online = isinstance(self.policy, DevicePolicy) and self.policy.online
         if online:
             w0_from = max(envs.TOKENSPEED_EAGLE_HARNESS_ONLINE_W0_FROM.get(), 0)
@@ -689,6 +729,53 @@ class EagleHarness(Eagle4):
             return 0
         logger.info("EAGLE-Harness W=0 rounds from %d requests", w0_from)
         self._w0_table = table
+        return w0_from
+
+    def _make_al_rounds(self, table: WTable | None) -> int:
+        """An alcost policy's W=0 decisions (al_rounds); returns the live
+        batch size from which rounds may be W=0: the first whose cost data
+        batch size has the table's W=0 and drafting round times.
+
+        Raises:
+            ValueError: No verify width table, one without round times, or
+                verify graphs that forward the full window only.
+        """
+        mode = self._mode
+        if table is None:
+            raise ValueError(
+                f"the {mode} EAGLE-Harness policy needs a verify width table with "
+                "round times (TOKENSPEED_EAGLE_HARNESS_W_TABLE)"
+            )
+        if self._verify_full_only():
+            raise ValueError(
+                f"the {mode} EAGLE-Harness policy's W=0 rounds need narrower "
+                "verify graphs, which these rounds do not run"
+            )
+        join = envs.TOKENSPEED_EAGLE_HARNESS_ALCOST_JOIN.get()
+        if join not in ("decode", "joined"):
+            raise ValueError(
+                f"TOKENSPEED_EAGLE_HARNESS_ALCOST_JOIN={join!r}: decode or joined"
+            )
+        self._al_join = join
+        policy = self.policy
+        self._al_rounds = AlRounds(
+            mode,
+            policy.cost_batch_size,
+            policy.verify_num_limit,
+            table,
+            self.input_buffers.max_bs,
+            self.device,
+            period=envs.TOKENSPEED_EAGLE_HARNESS_ALP_PERIOD.get(),
+            ranked=policy.ranked,
+            flat=policy.flat,
+        )
+        w0_from = self._al_rounds.w0_from
+        logger.info(
+            "EAGLE-Harness %s W=0 rounds from %d requests (join rounds: %s batch)",
+            mode,
+            w0_from,
+            join,
+        )
         return w0_from
 
     def _drafts_kv_only(self, query_width: int, graph_bs: int) -> bool:
@@ -784,6 +871,9 @@ class EagleHarness(Eagle4):
         if self._online is not None:
             # The online policy books the verified tree's accepted lengths.
             self.policy.accepts[:bs].copy_(draft_input.accept_lengths)
+        if self._al_rounds is not None and self._al_rounds.requests is not None:
+            # An alcost policy reads them a few rounds later.
+            self._al_rounds.requests.accepts[:bs].copy_(draft_input.accept_lengths)
         if self._accept_stats is not None:
             path = self._sampling_backend.accepted_path(bs, self.spec_num_tokens)
             self._accept_stats.path[:bs].copy_(path)
@@ -970,7 +1060,15 @@ class EagleHarness(Eagle4):
             if joined > bs:
                 # The joined requests' mean, the rest at the decode batch's.
                 ctx_len = (bs * ctx_len + (joined - bs) * self._decode_ctx) // joined
-            skip = kv_only or self._skip_round(joined, ctx_len)
+            cap_bs = joined
+            if self._al_rounds is not None:
+                skip, cap_bs = self._open_al_round(
+                    bs, num_extends, joined, ctx_len, kv_only
+                )
+            else:
+                skip = kv_only or self._skip_round(joined, ctx_len)
+            if num_extends < bs:
+                self._decode_bs = bs
             if self._online is not None:
                 self._online.opened(bs, num_extends == 0, skip)
             if self._accept_stats is not None:
@@ -979,7 +1077,7 @@ class EagleHarness(Eagle4):
                 )
                 self._accept_stats.open_round(bs, num_extends > 0)
             if not skip:
-                self.policy.next_round(bs, self._cap_batch_size(bs, num_extends))
+                self.policy.next_round(bs, cap_bs)
                 self._round_published = True
             if self._round_stats is not None:
                 width = chain_table_width(self.harness.chain_width_table, bs)
@@ -990,6 +1088,8 @@ class EagleHarness(Eagle4):
                     logger.info(line)
                     if self._online is not None:
                         logger.info(f"EAGLE-Harness online: {self._online.summary()}")
+                    if self._al_rounds is not None:
+                        logger.info(f"EAGLE-Harness {self._al_rounds.summary()}")
                     if self._accept_stats is not None:
                         with allow_host_sync("acceptance curve log line"):
                             summary = self._accept_stats.summary()
@@ -1003,15 +1103,47 @@ class EagleHarness(Eagle4):
             self._live_sampled = self._round_sampled
         return skip
 
-    def _skip_round(self, bs: int, ctx_len: int) -> bool:
+    def _open_al_round(
+        self, bs: int, num_extends: int, joined: int, ctx_len: int, kv_only: bool
+    ) -> tuple[bool, int]:
+        """An alcost policy's round of ``bs`` requests (``joined`` with the
+        decode batch a prefill-only round joins, at mean context
+        ``ctx_len``): decide it, book it, and cap an e4p drafting round's
+        verify. A prefill-only round decides by the last decode round's
+        batch size and context (``TOKENSPEED_EAGLE_HARNESS_ALCOST_JOIN``
+        "decode"; "joined": by ``joined`` and ``ctx_len``). Returns whether it
+        is W=0 and its verify's cap batch size."""
+        al = self._al_rounds
+        slots = self.input_buffers.req_pool_indices_host[:bs]
+        prefill_only = num_extends >= bs
+        decide_slots = tuple(self._round_slots) if prefill_only else slots
+        if prefill_only and self._al_join == "decode" and self._decode_bs > 0:
+            decide_bs, decide_ctx = self._decode_bs, self._decode_ctx
+        else:
+            decide_bs, decide_ctx = joined, ctx_len
+        decision = al.decide(decide_bs, decide_ctx, decide_slots)
+        skip = kv_only or decision.w0
+        al.opened(decision, slots, num_extends, skip, self._last_scored)
+        self._last_scored = not skip and num_extends == 0
+        if al.mode == "e4p" and not skip:
+            cap = decision.cap if decision.cap is not None else self.spec_num_tokens
+            self.policy.set_verify_cap(decide_bs, cap)
+        return skip, decide_bs
+
+    def _skip_round(
+        self, bs: int, ctx_len: int, slots: Sequence[int] | None = None
+    ) -> bool:
         """Whether a round of ``bs`` requests is a W=0 round: the table's
         entry for ``bs`` and the batch's mean prompt length ``ctx_len`` is W=0.
         The prompt lengths are on the host when the batch is staged (the
         context the requests generated is on the device alone), and the mean
         matches the table's context axis (the cost grows with the batch's
-        K/V; one long request does not make a short batch draft)."""
+        K/V; one long request does not make a short batch draft). An alcost
+        policy decides by the accepted length of ``slots``' requests."""
         if self._online is not None:
             return self._online.w0(bs)
+        if self._al_rounds is not None:
+            return self._al_rounds.decide(bs, ctx_len, slots or ()).w0
         table = self._w0_table
         return 0 < self._w0_from <= bs and table is not None and table.w0(bs, ctx_len)
 
@@ -1189,7 +1321,11 @@ class EagleHarness(Eagle4):
             if (
                 rows == padded_bs
                 and self._drafts_kv_only(1, padded_bs)
-                and not self._skip_round(actual_bs, self.input_buffers.mean_prompt_len)
+                and not self._skip_round(
+                    actual_bs,
+                    self.input_buffers.mean_prompt_len,
+                    self.input_buffers.req_pool_indices_host[:actual_bs],
+                )
             ):
                 # Out of W=0 (the context grew past its entries): the one-row
                 # graph drafts K/V only, so verify the roots on the next one.

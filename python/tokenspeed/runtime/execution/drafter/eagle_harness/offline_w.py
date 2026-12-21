@@ -59,7 +59,15 @@ Calibrate, then build::
     python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \\
         build --run-dir RUN --accept-log acc_*.log
 
-Without W=0 logs no entry is W=0.
+Without W=0 logs no entry is W=0. The table also keeps the round times
+it priced: W=0 rounds' per (batch size, context bucket) (``w0_ms``) and
+drafting rounds' per (batch size, verify graph width, context bucket)
+(``draft_ms``), which the alcost policies
+(``TOKENSPEED_EAGLE_HARNESS_POLICY=alcost|alp|e4p``) price rounds with;
+``roundms`` adds them to another table (e.g. the shipped one)::
+
+    python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \\
+        roundms --run-dir RUN --accept-log acc_*.log --table base.json --out t.json
 
 Batch sizes the logs or the cost data miss get no row (a batch reads its
 nearest lower row); rows equal to the one below them, leading uncapped rows
@@ -69,6 +77,7 @@ and trailing equal buckets are dropped (the table reads the same).
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import re
@@ -80,10 +89,18 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
     WTable,
+    parse_w_table,
     run_dir_w_table,
 )
 
-__all__ = ["build_w_table", "compact_w_table", "main", "parse_accept_logs"]
+__all__ = [
+    "build_w_table",
+    "compact_w_table",
+    "main",
+    "draft_round_ms",
+    "parse_accept_logs",
+    "w0_round_ms",
+]
 
 # Rounds a (batch size, verify width)'s logged time needs to count.
 MIN_ROUNDS = 20
@@ -164,6 +181,107 @@ def _cost_context(cost_data: dict[int, BatchCost]) -> int:
     return max(len(c.intervals) * c.cache_length_step for c in cost_data.values())
 
 
+def _bucket_interval(cost: BatchCost, k: int, step: int) -> int:
+    """begin_round's interval of context bucket ``k``'s middle."""
+    middle = k * step + step // 2
+    return min(max(middle // cost.cache_length_step - 1, 0), len(cost.intervals) - 1)
+
+
+def _w0_ms(cost: BatchCost, w0: dict, interval: int) -> float:
+    """A W=0 round's ms at ``interval``: its logged time (at the
+    calibration's context, read as interval 0) plus the root verify's cost
+    difference (0.0: the cost data has no width 1)."""
+    v0, v1 = _interp(_verify_ms(cost, interval), 1), _interp(_verify_ms(cost, 0), 1)
+    return w0["ms"] + v0 - v1 if None not in (v0, v1) else 0.0
+
+
+def _draft_ms(
+    cost: BatchCost, measured: dict[int, dict], w: int, interval: int
+) -> float:
+    """A drafting round's ms at verify width ``w`` and ``interval``: the
+    logged time at ``w`` when well measured, else at the widest well-measured
+    width ``R`` (``measured``; at the calibration's context, read as interval
+    0), plus ``cost(w, interval) - cost(R, 0)`` (0.0: the cost data misses
+    a width)."""
+    from_w = w if w in measured else max(measured)
+    v_w = _interp(_verify_ms(cost, interval), w)
+    v_from = _interp(_verify_ms(cost, 0), from_w)
+    if v_w is None or v_from is None:
+        return 0.0
+    return measured[from_w]["ms"] + v_w - v_from
+
+
+def _well_measured_drafts(widths: dict[int, dict], min_rounds: int) -> dict[int, dict]:
+    """The logged verify widths of drafting rounds (past width 1, the W=0
+    rounds') with ``min_rounds`` rounds."""
+    return {w: e for w, e in widths.items() if w > 1 and e["rounds"] >= min_rounds}
+
+
+def draft_round_ms(
+    cost_data: dict[int, BatchCost],
+    accept: dict[int, dict[int, dict]],
+    *,
+    verify_num: int,
+    step: int = 1024,
+    max_context: int = 0,
+    min_rounds: int = MIN_ROUNDS,
+) -> tuple[tuple[int, tuple[tuple[int, tuple[float, ...]], ...]], ...]:
+    """Per batch size with cost data and a well-measured drafting round time
+    (``min_rounds`` rounds logged at a width past 1), the drafting round ms
+    (``build_w_table``'s) at each verify graph width the cost data measured
+    up to ``verify_num`` per context bucket of ``step`` tokens up to
+    ``max_context`` (0: as far as the cost data tells apart), as
+    :class:`WTable`'s ``draft_ms`` (widths with a bucket at no positive time
+    are left out)."""
+    max_context = max_context or _cost_context(cost_data)
+    buckets = max(1, -(-max_context // step))
+    rows = []
+    for bs in sorted(accept):
+        cost = cost_data.get(bs)
+        measured = _well_measured_drafts(accept[bs], min_rounds)
+        if cost is None or not measured:
+            continue
+        by_width = []
+        for w in sorted(_verify_ms(cost, 0)):
+            if not 1 < w <= verify_num:
+                continue
+            ms = [
+                _draft_ms(cost, measured, w, _bucket_interval(cost, k, step))
+                for k in range(buckets)
+            ]
+            if min(ms) > 0:
+                by_width.append((w, tuple(round(m, 2) for m in ms)))
+        if by_width:
+            rows.append((bs, tuple(by_width)))
+    return tuple(rows)
+
+
+def w0_round_ms(
+    cost_data: dict[int, BatchCost],
+    accept: dict[int, dict[int, dict]],
+    *,
+    step: int = 1024,
+    max_context: int = 0,
+    min_rounds: int = MIN_ROUNDS,
+) -> tuple[tuple[int, tuple[float, ...]], ...]:
+    """Per batch size with cost data and a well-measured W=0 round time
+    (``min_rounds`` rounds logged at width 1), its W=0 round ms per context
+    bucket of ``step`` tokens up to ``max_context`` (0: as far as the cost
+    data tells apart), as :class:`WTable`'s ``w0_ms`` (a batch size with a
+    bucket at no positive time gets no row)."""
+    max_context = max_context or _cost_context(cost_data)
+    buckets = max(1, -(-max_context // step))
+    rows = []
+    for bs in sorted(accept):
+        cost, w0 = cost_data.get(bs), accept[bs].get(1)
+        if cost is None or w0 is None or w0["rounds"] < min_rounds:
+            continue
+        ms = [_w0_ms(cost, w0, _bucket_interval(cost, k, step)) for k in range(buckets)]
+        if min(ms) > 0:
+            rows.append((bs, tuple(round(m, 2) for m in ms)))
+    return tuple(rows)
+
+
 def build_w_table(
     cost_data: dict[int, BatchCost],
     accept: dict[int, dict[int, dict]],
@@ -188,8 +306,9 @@ def build_w_table(
     batch size from which W=0 wins it in every row.
 
     Returns:
-        The table (uncompacted), and per batch size and bucket each width's
-        (accepted length, round ms, tokens/s) for the report.
+        The table (uncompacted, with the W=0 round times :func:`w0_round_ms`),
+        and per batch size and bucket each width's (accepted length, round
+        ms, tokens/s) for the report.
 
     Raises:
         ValueError: No batch size has both cost data and a well-measured
@@ -203,45 +322,34 @@ def build_w_table(
         if cost is None:
             continue
         logged = accept[bs]
-        measured = {w: e for w, e in logged.items() if e["rounds"] >= min_rounds}
         # Width 1 is the W=0 rounds' time (no curve: they draft nothing).
-        w0 = measured.pop(1, None)
+        w0 = logged.get(1) if logged.get(1, {}).get("rounds", 0) >= min_rounds else None
+        measured = _well_measured_drafts(logged, min_rounds)
         curves = [w for w, e in logged.items() if e["al"] and w > 1]
         if not measured or not curves:
             continue
         al: dict[int, float] = {}
         for w in sorted(curves, key=lambda w: (w in measured, w)):
             al.update(logged[w]["al"])
-        ref = max(measured)
         base = _verify_ms(cost, 0)
         # The verify graphs measure_run measured (width 1 verifies the root
         # alone, in the narrowest graph: no speculation).
         widths = [w for w in sorted(base) if 1 < w <= verify_num]
         row, scores, w0_wins = [], [], []
         for k in range(buckets):
-            # begin_round's interval of the bucket's middle.
-            middle = k * step + step // 2
-            interval = min(
-                max(middle // cost.cache_length_step - 1, 0), len(cost.intervals) - 1
-            )
-            at = _verify_ms(cost, interval)
+            interval = _bucket_interval(cost, k, step)
             best, best_score, entry = None, 0.0, {}
             for w in widths:
                 a = _interp(al, w)
-                from_w = w if w in measured else ref
-                v_w, v_from = _interp(at, w), _interp(base, from_w)
-                if a is None or v_w is None or v_from is None:
-                    continue
-                ms = measured[from_w]["ms"] + v_w - v_from
-                if ms <= 0:
+                ms = _draft_ms(cost, measured, w, interval)
+                if a is None or ms <= 0:
                     continue
                 entry[w] = (round(a, 3), round(ms, 2), round(1000 * a * bs / ms, 1))
                 if a / ms > best_score:
                     best, best_score = w, a / ms
             if best is None:
                 break
-            v0, v1 = _interp(at, 1), _interp(base, 1)
-            ms0 = w0["ms"] + v0 - v1 if w0 and None not in (v0, v1) else 0.0
+            ms0 = _w0_ms(cost, w0, interval) if w0 else 0.0
             if ms0 > 0:
                 entry[0] = (1.0, round(ms0, 2), round(1000 * bs / ms0, 1))
             w0_wins.append(ms0 > 0 and 1.0 / ms0 > best_score)
@@ -263,8 +371,16 @@ def build_w_table(
             if not rows[i][2][k]:
                 break
             table_rows[i][1][k] = 0
+    ms_args = dict(step=step, max_context=max_context, min_rounds=min_rounds)
     return (
-        WTable(step=step, rows=tuple((bs, tuple(row)) for bs, row in table_rows)),
+        WTable(
+            step=step,
+            rows=tuple((bs, tuple(row)) for bs, row in table_rows),
+            w0_ms=w0_round_ms(cost_data, accept, **ms_args),
+            draft_ms=draft_round_ms(
+                cost_data, accept, verify_num=verify_num, **ms_args
+            ),
+        ),
         report,
     )
 
@@ -285,7 +401,7 @@ def compact_w_table(table: WTable, verify_num: int) -> WTable:
     if not rows:
         # Uncapped throughout.
         rows = [(table.rows[0][0], (verify_num,))]
-    return WTable(step=table.step, rows=tuple(rows))
+    return dataclasses.replace(table, rows=tuple(rows))
 
 
 def _report(report: dict, out) -> None:
@@ -299,6 +415,38 @@ def _report(report: dict, out) -> None:
                 + " ".join(f"w{w}={a}/{ms}ms/{t}t/s" for w, (a, ms, t) in entry.items())
             )
         print(f"  bs{bs}: " + " | ".join(cells), file=out)
+
+
+def _add_round_ms(
+    a: argparse.Namespace, cost_data: dict[int, BatchCost], verify_num: int
+) -> None:
+    """``roundms``: the table ``a.table`` with the logs' W=0 and drafting
+    round times (``build_w_table``'s prices)."""
+    table = parse_w_table(a.table)
+    if table is None:
+        raise ValueError("offline_w roundms: --table is empty")
+    accept = parse_accept_logs(a.accept_log)
+    ms_args = dict(step=table.step, max_context=a.max_context, min_rounds=a.min_rounds)
+    w0_ms = w0_round_ms(cost_data, accept, **ms_args)
+    draft_ms = draft_round_ms(cost_data, accept, verify_num=verify_num, **ms_args)
+    if not w0_ms or not draft_ms:
+        raise ValueError(
+            f"offline_w roundms: no batch size has cost data and {a.min_rounds}+ "
+            f"{'W=0' if not w0_ms else 'drafting'} rounds logged"
+        )
+    data = dataclasses.replace(table, w0_ms=w0_ms, draft_ms=draft_ms).to_json()
+    data["meta"] = {
+        "run_dir": os.path.abspath(a.run_dir),
+        "accept_logs": [os.path.basename(p) for p in a.accept_log],
+        "verify_num": verify_num,
+        "min_rounds": a.min_rounds,
+    }
+    print(json.dumps(data))
+    if a.out != "-":
+        with open(a.out, "w") as f:
+            json.dump(data, f, indent=1)
+            f.write("\n")
+        print(f"wrote {a.out}")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -336,9 +484,31 @@ def main(argv: list[str] | None = None) -> None:
         help="the last bucket's start (default: as far as the cost data measured)",
     )
     b.add_argument("--min-rounds", type=int, default=MIN_ROUNDS)
+    z = sub.add_parser(
+        "roundms",
+        help="add the logged round times (w0_ms, draft_ms) to a table",
+    )
+    z.add_argument("--run-dir", required=True, help="measure_run's run directory")
+    z.add_argument(
+        "--accept-log",
+        nargs="+",
+        required=True,
+        help="server logs with TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1: no "
+        "table (drafting rounds) and every round W=0",
+    )
+    z.add_argument(
+        "--table", required=True, help="the table to add them to (inline JSON or path)"
+    )
+    z.add_argument("--out", default="-", help="the table's path (-: stdout only)")
+    z.add_argument("--verify-num", type=int, default=0)
+    z.add_argument("--max-context", type=int, default=0)
+    z.add_argument("--min-rounds", type=int, default=MIN_ROUNDS)
     a = ap.parse_args(argv)
     cost_data = load_cost_data(os.path.join(a.run_dir, "cost"))
     verify_num = a.verify_num or max(max(_verify_ms(c, 0)) for c in cost_data.values())
+    if a.command == "roundms":
+        _add_round_ms(a, cost_data, verify_num)
+        return
     table, report = build_w_table(
         cost_data,
         parse_accept_logs(a.accept_log),

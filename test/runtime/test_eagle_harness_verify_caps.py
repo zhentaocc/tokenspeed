@@ -34,6 +34,9 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
+from tokenspeed.runtime.execution.drafter.eagle_harness import (  # noqa: E402
+    verify_caps,
+)
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (  # noqa: E402
     MEASURED_W_TABLES,
     RUN_DIR_W_TABLE,
@@ -131,6 +134,86 @@ def test_w_table_w0_entries_per_batch_size_and_context() -> None:
     assert mixed.cap(4, 0, 16) == 16 and mixed.cap(8, 5000, 32) == 16
     caps = w_table_caps(old, 100, 16, [1024] * 100, [2] * 100)
     assert caps[3] == [16, 16] and caps[4] == caps[100] == [8, 8]
+
+
+def test_w_table_w0_round_times() -> None:
+    table = parse_w_table(
+        '{"step": 1024, "caps": {"24": [8]}, "window": 16, '
+        '"w0_ms": {"128": [24.5, 26], "64": [17.6]}}'
+    )
+    assert table.w0_ms == ((64, (17.6,)), (128, (24.5, 26.0)))
+    assert WTable.from_json(table.to_json()) == table
+    assert "W=0 ms 64:[17.6] 128:[24.5, 26.0]" in table.summary()
+    # The nearest lower row, its last bucket past its end; none below.
+    assert table.w0_round_ms(63, 0) is None
+    assert table.w0_round_ms(64, 5000) == 17.6 and table.w0_round_ms(127, 0) == 17.6
+    assert table.w0_round_ms(256, 1023) == 24.5
+    assert table.w0_round_ms(256, 1024) == table.w0_round_ms(128, 9999) == 26.0
+    # They do not cap: no W=0 entry.
+    assert table.w0_from == 0 and table.cap(128, 0, 16) == 8
+    # A table run at another window keeps them.
+    assert verify_caps._fit_window(table, 8, "test").w0_ms == table.w0_ms
+    assert "w0_ms" not in parse_w_table(_TABLE).to_json()
+
+
+@pytest.mark.parametrize(
+    "w0_ms",
+    ["[[64, [1.0]]]", '{"x": [1.0]}', '{"64": 1.0}', '{"64": []}', '{"64": [0]}'],
+)
+def test_w_table_rejects_malformed_w0_round_times(w0_ms) -> None:
+    with pytest.raises(ValueError):
+        parse_w_table(f'{{"step": 64, "caps": {{"1": [8]}}, "w0_ms": {w0_ms}}}')
+    with pytest.raises(ValueError):
+        parse_w_table('{"step": 64, "caps": {"1": [8]}, "w0_ms": {"64": [true]}}')
+
+
+def test_w_table_drafting_round_times() -> None:
+    table = parse_w_table(
+        '{"step": 1024, "caps": {"24": [8]}, "draft_ms": '
+        '{"128": {"16": [40, 41], "4": [22.5]}, "64": {"8": [30.0]}}}'
+    )
+    assert table.draft_ms == (
+        (64, ((8, (30.0,)),)),
+        (128, ((4, (22.5,)), (16, (40.0, 41.0)))),
+    )
+    assert WTable.from_json(table.to_json()) == table
+    assert "draft ms 64:w8=[30.0] 128:w4=[22.5],w16=[40.0, 41.0]" in table.summary()
+    # The nearest lower row; none below.
+    assert table.draft_widths(63) == () and table.draft_round_ms(63, 8, 0) is None
+    assert table.draft_widths(127) == (8,) and table.draft_widths(999) == (4, 16)
+    # The narrowest width at or above, else the widest; the last bucket past
+    # the end.
+    assert table.draft_round_ms(128, 1, 0) == table.draft_round_ms(128, 4, 0) == 22.5
+    assert table.draft_round_ms(128, 5, 0) == table.draft_round_ms(128, 32, 1023) == 40
+    assert (
+        table.draft_round_ms(256, 16, 1024) == table.draft_round_ms(128, 9, 99999) == 41
+    )
+    assert table.draft_round_ms(100, 4, 5000) == 30.0
+    # They do not cap, and a table run at another window keeps them.
+    assert table.cap(128, 0, 16) == 8
+    assert verify_caps._fit_window(table, 8, "test").draft_ms == table.draft_ms
+    assert "draft_ms" not in parse_w_table(_TABLE).to_json()
+
+
+@pytest.mark.parametrize(
+    "draft_ms",
+    [
+        "[[64, [[8, [1.0]]]]]",
+        '{"x": {"8": [1.0]}}',
+        '{"64": [1.0]}',
+        '{"64": {"x": [1.0]}}',
+        '{"64": {"8": 1.0}}',
+        '{"64": {"8": [true]}}',
+        '{"64": {"8": []}}',
+        '{"64": {"8": [0]}}',
+        '{"64": {"0": [1.0]}}',
+        '{"64": {}}',
+        '{"0": {"8": [1.0]}}',
+    ],
+)
+def test_w_table_rejects_malformed_drafting_round_times(draft_ms) -> None:
+    with pytest.raises(ValueError):
+        parse_w_table(f'{{"step": 64, "caps": {{"1": [8]}}, "draft_ms": {draft_ms}}}')
 
 
 def test_w_table_caps_per_cost_interval() -> None:

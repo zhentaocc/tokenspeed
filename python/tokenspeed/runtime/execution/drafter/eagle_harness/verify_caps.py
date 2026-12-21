@@ -100,14 +100,25 @@ class WTable:
 
     ``window`` is the verify window it was built for (None: any).
 
+    ``w0_ms`` holds the W=0 round milliseconds per cost data batch size and
+    context bucket, as ``rows``, and ``draft_ms`` the drafting round
+    milliseconds per cost data batch size, verify graph width and context
+    bucket: offline_w's prices of the logged rounds (its build's), which the
+    alcost policies price rounds with (:meth:`w0_round_ms`,
+    :meth:`draft_round_ms`; empty: none).
+
     Its JSON (``TOKENSPEED_EAGLE_HARNESS_W_TABLE``, ``w_table_h<W>.json``):
     ``{"step": 1024, "caps": {"BS": [W_0, W_1, ...], ...}}``, optionally
-    with ``"window": W`` and a ``"meta"`` object (provenance, ignored).
+    with ``"window": W``, ``"w0_ms": {"BS": [ms_0, ms_1, ...], ...}``,
+    ``"draft_ms": {"BS": {"W": [ms_0, ms_1, ...], ...}, ...}`` and a
+    ``"meta"`` object (provenance, ignored).
     """
 
     step: int
     rows: tuple[tuple[int, tuple[int, ...]], ...]
     window: int | None = None
+    w0_ms: tuple[tuple[int, tuple[float, ...]], ...] = ()
+    draft_ms: tuple[tuple[int, tuple[tuple[int, tuple[float, ...]], ...]], ...] = ()
 
     def __post_init__(self) -> None:
         if self.step < 1:
@@ -125,6 +136,33 @@ class WTable:
                 )
         if self.window is not None and self.window < 1:
             raise ValueError(f"verify width table: window {self.window} is not >= 1")
+        sizes = [bs for bs, _ in self.w0_ms]
+        if sizes != sorted(set(sizes)):
+            raise ValueError(f"verify width table: W=0 ms batch sizes {sizes} unsorted")
+        for bs, ms in self.w0_ms:
+            if bs < 1 or not ms or min(ms) <= 0:
+                raise ValueError(
+                    f"verify width table: W=0 ms of batch {bs}: needs BS >= 1 and "
+                    "ms > 0"
+                )
+        sizes = [bs for bs, _ in self.draft_ms]
+        if sizes != sorted(set(sizes)):
+            raise ValueError(
+                f"verify width table: draft ms batch sizes {sizes} unsorted"
+            )
+        for bs, by_width in self.draft_ms:
+            widths = [w for w, _ in by_width]
+            if (
+                bs < 1
+                or not widths
+                or widths != sorted(set(widths))
+                or min(widths) < 1
+                or any(not ms or min(ms) <= 0 for _, ms in by_width)
+            ):
+                raise ValueError(
+                    f"verify width table: draft ms of batch {bs}: needs BS >= 1, "
+                    "sorted widths >= 1 and ms > 0"
+                )
 
     @classmethod
     def from_json(cls, data: dict) -> WTable:
@@ -132,12 +170,15 @@ class WTable:
 
         Raises:
             ValueError: ``data`` is not ``{"step": S, "caps": {"BS": [W,
-                ...]}}`` (plus ``"window"`` and ``"meta"``) with integers
-                ``S, BS >= 1`` (and window) and ``W >= 0``.
+                ...]}}`` (plus ``"window"``, ``"w0_ms"``, ``"draft_ms"`` and
+                ``"meta"``) with integers ``S, BS >= 1`` (and window), ``W >=
+                0`` and round milliseconds ``> 0``.
         """
-        if not isinstance(data, dict) or set(data) - {"step", "caps", "window", "meta"}:
+        keys = {"step", "caps", "window", "w0_ms", "draft_ms", "meta"}
+        if not isinstance(data, dict) or set(data) - keys:
             raise ValueError(
-                "verify width table: a JSON object of step, caps (window and meta)"
+                "verify width table: a JSON object of step, caps (window, w0_ms, "
+                "draft_ms and meta)"
             )
         step, caps = data.get("step"), data.get("caps")
         if not _is_int(step) or not isinstance(caps, dict):
@@ -152,13 +193,55 @@ class WTable:
             if not all(_is_int(w) for w in widths):
                 raise ValueError(f"verify width table: batch {bs}: integer caps")
             rows.append((int(bs), tuple(widths)))
-        return cls(step=step, rows=tuple(sorted(rows)), window=window)
+        w0_ms = data.get("w0_ms", {})
+        if not isinstance(w0_ms, dict):
+            raise ValueError('verify width table: w0_ms: {"BS": [ms, ...]}')
+        ms_rows = []
+        for bs, ms in w0_ms.items():
+            if not str(bs).isdigit() or not isinstance(ms, list):
+                raise ValueError(f"verify width table: w0_ms {bs!r}: BS: [ms, ...]")
+            if not all(_is_number(m) for m in ms):
+                raise ValueError(f"verify width table: w0_ms {bs}: numbers")
+            ms_rows.append((int(bs), tuple(float(m) for m in ms)))
+        draft_ms = data.get("draft_ms", {})
+        if not isinstance(draft_ms, dict):
+            raise ValueError('verify width table: draft_ms: {"BS": {"W": [ms, ...]}}')
+        draft_rows = []
+        for bs, by_width in draft_ms.items():
+            if not str(bs).isdigit() or not isinstance(by_width, dict):
+                raise ValueError(
+                    f'verify width table: draft_ms {bs!r}: BS: {{"W": [ms, ...]}}'
+                )
+            widths = []
+            for w, ms in by_width.items():
+                if not str(w).isdigit() or not isinstance(ms, list):
+                    raise ValueError(
+                        f"verify width table: draft_ms {bs} {w!r}: W: [ms, ...]"
+                    )
+                if not all(_is_number(m) for m in ms):
+                    raise ValueError(f"verify width table: draft_ms {bs} {w}: numbers")
+                widths.append((int(w), tuple(float(m) for m in ms)))
+            draft_rows.append((int(bs), tuple(sorted(widths))))
+        return cls(
+            step=step,
+            rows=tuple(sorted(rows)),
+            window=window,
+            w0_ms=tuple(sorted(ms_rows)),
+            draft_ms=tuple(sorted(draft_rows)),
+        )
 
     def to_json(self) -> dict:
         """The table's JSON object (no meta)."""
         data = {"step": self.step, "caps": {str(bs): list(w) for bs, w in self.rows}}
         if self.window is not None:
             data["window"] = self.window
+        if self.w0_ms:
+            data["w0_ms"] = {str(bs): list(ms) for bs, ms in self.w0_ms}
+        if self.draft_ms:
+            data["draft_ms"] = {
+                str(bs): {str(w): list(ms) for w, ms in by_width}
+                for bs, by_width in self.draft_ms
+            }
         return data
 
     @property
@@ -196,13 +279,64 @@ class WTable:
                 return min(self._entry(widths, cached_len), verify_num)
         return verify_num
 
+    def w0_round_ms(self, bs: int, cached_len: int) -> float | None:
+        """The W=0 round milliseconds of cost data batch size ``bs`` at mean
+        cached length ``cached_len``: the row of the largest batch size not
+        above ``bs``, its entry ``cached_len // step`` (its last for longer
+        contexts); None below the first row."""
+        found = _row(self.w0_ms, bs)
+        if found is None:
+            return None
+        return found[min(cached_len // self.step, len(found) - 1)]
+
+    def draft_widths(self, bs: int) -> tuple[int, ...]:
+        """The verify graph widths ``draft_round_ms`` prices at cost data
+        batch size ``bs`` (none below the first row)."""
+        found = _row(self.draft_ms, bs)
+        return tuple(w for w, _ in found) if found is not None else ()
+
+    def draft_round_ms(self, bs: int, width: int, cached_len: int) -> float | None:
+        """The drafting round milliseconds of cost data batch size ``bs`` at
+        verify width (cap) ``width`` and mean cached length ``cached_len``:
+        the row of the largest batch size not above ``bs``, its narrowest
+        width holding ``width`` (its widest past them), entry ``cached_len //
+        step`` (its last for longer contexts); None below the first row."""
+        found = _row(self.draft_ms, bs)
+        if found is None:
+            return None
+        ms = next((m for w, m in found if w >= width), found[-1][1])
+        return ms[min(cached_len // self.step, len(ms) - 1)]
+
     def summary(self) -> str:
-        """The rows, one ``BS:[W, ...]`` each."""
-        return " ".join(f"{bs}:{list(w)}" for bs, w in self.rows)
+        """The rows, one ``BS:[W, ...]`` each (and the round ms rows)."""
+        text = " ".join(f"{bs}:{list(w)}" for bs, w in self.rows)
+        if self.w0_ms:
+            text += "; W=0 ms " + " ".join(f"{bs}:{list(m)}" for bs, m in self.w0_ms)
+        if self.draft_ms:
+            text += "; draft ms " + " ".join(
+                f"{bs}:" + ",".join(f"w{w}={list(m)}" for w, m in by_width)
+                for bs, by_width in self.draft_ms
+            )
+        return text
+
+
+def _row(rows: tuple, bs: int):
+    """The value of the row of ``rows`` (``(first batch size, value)``,
+    sorted) of the largest batch size not above ``bs`` (None: none)."""
+    found = None
+    for first_bs, value in rows:
+        if first_bs > bs:
+            break
+        found = value
+    return found
 
 
 def _is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def parse_w_table(spec: str) -> WTable | None:
@@ -347,7 +481,7 @@ def _fit_window(table: WTable | None, window: int, where: str) -> WTable | None:
         window,
         limit,
     )
-    return WTable(step=table.step, rows=tuple(rows), window=window)
+    return dataclasses.replace(table, rows=tuple(rows), window=window)
 
 
 def _other_window_tables(run_dir: str, window: int) -> list[tuple[int, str]]:

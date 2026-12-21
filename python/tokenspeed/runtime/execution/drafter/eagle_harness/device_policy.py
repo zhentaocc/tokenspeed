@@ -1081,6 +1081,8 @@ class DevicePolicy:
         self._state = torch.tensor(state, dtype=torch.int32, device=device)
         self._hist = hist.to(device=device, dtype=torch.int32)
         self._verify_cap = torch.tensor(verify_cap, dtype=torch.int32, device=device)
+        # Its values as last written (on the host; set_verify_cap).
+        self._verify_cap_host = list(verify_cap)
         # The batch size whose caps the round's verify takes (0: its own;
         # ``next_round``), and its value as last written (on the host).
         self._cap_batch_size = torch.zeros((1,), dtype=torch.int32, device=device)
@@ -1328,6 +1330,16 @@ class DevicePolicy:
             self._state[_BENCH_BATCH_SIZE].fill_(benchmark_batch_size)
             self._benchmark_pending = False
         self._rounds += 1
+
+    def set_verify_cap(self, batch_size: int, cap: int) -> None:
+        """Cap the verify of the rounds whose cap batch size is ``batch_size``
+        at ``cap`` (at most the verify window) from the next publish on: a
+        write (on change) enqueued on the current stream, which every later
+        round's publish follows (the e4p policy's per-round cap)."""
+        cap = max(1, min(cap, self.verify_num_limit))
+        if self._verify_cap_host[batch_size] != cap:
+            self._verify_cap[batch_size : batch_size + 1].fill_(cap)
+            self._verify_cap_host[batch_size] = cap
 
     def _benchmark_batch_size(self) -> int:
         if not os.path.exists(self.benchmark_config):
