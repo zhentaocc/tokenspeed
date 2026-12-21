@@ -810,17 +810,21 @@ def test_chain_cost_widths_the_stop_test_does_not_price_are_refused(tmp_path) ->
         )
 
 
-def _chain_policy_at(model_ratio: float) -> DevicePolicy:
-    ratio = [1.0, 1.0, 1.0, 1.2, 1.3, 1.35, 1.4, 1.45, 1.5]
-    target = IntervalCost(value=[1.0] * 9, ratio=ratio, index=_CHAIN_LLM_WIDTHS)
-    draft = IntervalCost(value=[1.0], ratio=[1.0], index=[0])
+def _chain_policy_at(
+    model_ratio: float,
+    depth: int = 6,
+    ratio: tuple[float, ...] = (1.0, 1.0, 1.0, 1.2, 1.3, 1.35, 1.4, 1.45, 1.5),
+    draft_ratio: tuple[float, ...] = (1.0,),
+) -> DevicePolicy:
+    target = IntervalCost(value=[1.0] * 9, ratio=list(ratio), index=_CHAIN_LLM_WIDTHS)
+    draft = IntervalCost(value=[1.0], ratio=list(draft_ratio), index=[0])
     batch = BatchCost(
         intervals=[(target, draft)], cache_length_step=1000, model_ratio=[model_ratio]
     )
     return _policy(
         dict.fromkeys((1, 2, 4), batch),
         topk=1,
-        depth=6,
+        depth=depth,
         verify=16,
         intensity="chain_intensity",
     )
@@ -838,14 +842,42 @@ def test_chain_model_cost_ratios_need_no_tree_bound(model_ratio: float) -> None:
     assert step_cost == 1.0 / model_ratio * 2 + (1.2 - 1.0)
 
 
+@pytest.mark.parametrize("depth", [3, 6])
 @pytest.mark.parametrize("model_ratio", [0.0, -1.0, math.inf, math.nan])
 def test_chain_model_cost_ratios_not_finite_and_positive_are_refused(
-    model_ratio: float,
+    model_ratio: float, depth: int
 ) -> None:
     """No draft cost (-1.0, ``load_cost_data``'s marker) or a broken
-    measurement (0.0, inf, NaN)."""
-    with pytest.raises(ValueError, match="not finite and positive"):
-        _chain_policy_at(model_ratio)
+    measurement (0.0, inf, NaN), refused with the cost data whatever the
+    depth: a chain of depth 3 has no stop test to price."""
+    with pytest.raises(
+        ValueError, match="interval 0: model cost ratio .* not finite and positive"
+    ):
+        _chain_policy_at(model_ratio, depth)
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0, math.inf, math.nan])
+@pytest.mark.parametrize("name", ["target", "draft"])
+@pytest.mark.parametrize("chain", [True, False])
+def test_cost_ratios_not_finite_and_positive_are_refused(
+    chain: bool, name: str, bad: float
+) -> None:
+    """A broken measurement: a target cost ratio (width 2's, which the chain
+    tier and the tree cost deltas read) or a draft cost ratio (the widest
+    width's, a tree's draft cost) that is not finite and positive."""
+    if chain:
+        ratio, draft_ratio = [1.0, 1.0, 1.0, 1.2, 1.3, 1.35, 1.4, 1.45, 1.5], [1.0]
+    else:
+        ratio, draft_ratio = [1.0, 1.05, 1.1, 1.2], [1.0, 1.2]
+    if name == "target":
+        ratio[1] = bad
+    else:
+        draft_ratio[-1] = bad
+    at = _chain_policy_at if chain else _tree_policy_at
+    with pytest.raises(
+        ValueError, match=f"interval 0: {name} cost ratios .* not finite and positive"
+    ):
+        at(20.0, ratio=tuple(ratio), draft_ratio=tuple(draft_ratio))
 
 
 def _ratio_13_model_ratio() -> float:
@@ -1042,9 +1074,13 @@ def test_rounds_at_exact_boundaries(name: str) -> None:
     assert got == _BOUNDARY_EXPECTED[name]
 
 
-def _tree_policy_at(model_ratio: float) -> DevicePolicy:
-    target = IntervalCost(value=[1.0] * 4, ratio=[1.0, 1.05, 1.1, 1.2], index=_W4)
-    draft = IntervalCost(value=[1.0, 1.0], ratio=[1.0, 1.2], index=[0, 1])
+def _tree_policy_at(
+    model_ratio: float,
+    ratio: tuple[float, ...] = (1.0, 1.05, 1.1, 1.2),
+    draft_ratio: tuple[float, ...] = (1.0, 1.2),
+) -> DevicePolicy:
+    target = IntervalCost(value=[1.0] * 4, ratio=list(ratio), index=_W4)
+    draft = IntervalCost(value=[1.0, 1.0], ratio=list(draft_ratio), index=[0, 1])
     batch = BatchCost(
         intervals=[(target, draft)], cache_length_step=1000, model_ratio=[model_ratio]
     )
@@ -1080,13 +1116,24 @@ def test_model_cost_ratios_above_100_decide_with_their_value(name: str) -> None:
     assert device.outcome().recorded() == expected
 
 
-@pytest.mark.parametrize("model_ratio", [4.99, -1.0, math.inf, math.nan])
+@pytest.mark.parametrize(
+    "model_ratio, match",
+    [
+        (4.99, "below 5"),
+        (0.0, "not finite and positive"),
+        (-1.0, "not finite and positive"),
+        (math.inf, "not finite and positive"),
+        (math.nan, "not finite and positive"),
+    ],
+)
 def test_model_cost_ratios_below_5_or_not_finite_are_refused(
-    model_ratio: float,
+    model_ratio: float, match: str
 ) -> None:
-    """A draft too costly for speculation (4.99), no draft cost (-1.0,
-    ``load_cost_data``'s marker), or a broken measurement (inf, NaN)."""
-    with pytest.raises(ValueError, match="below 5 or not finite"):
+    """A draft too costly for speculation (4.99, a tree-only bound), no draft
+    cost (-1.0, ``load_cost_data``'s marker), or a broken measurement (0.0,
+    inf, NaN); the cost data check refuses all but 4.99 for chains and trees
+    alike."""
+    with pytest.raises(ValueError, match=f"model cost ratio .* {match}"):
         _tree_policy_at(model_ratio)
 
 

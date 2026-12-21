@@ -286,8 +286,8 @@ def _tree_interval_rows(
 ) -> tuple[list[int], list[float]]:
     """One (cost data, interval)'s int32 row (measured widths) and float64 row
     (draft_cost[-1], model cost ratio, stop thresholds per cost variant and
-    depth, cost deltas); refuses a model cost ratio below 5 or not finite, or
-    a draft cost EAGLE-4's decisions reject."""
+    depth, cost deltas) from cost data ``_check_cost_data`` accepted; refuses
+    a model cost ratio below 5, or no draft cost."""
     target, draft = cost.intervals[interval]
     model_cost_ratio = cost.model_ratio[interval]
     # No upper bound: EAGLE-4's 100 is a sanity bound without a derivation,
@@ -295,13 +295,13 @@ def _tree_interval_rows(
     # reach about 120). The decisions are continuous in the ratio:
     # _adjust_cost_ratio is constant from 64, and the stop thresholds and the
     # gain scale with it.
-    if not (math.isfinite(model_cost_ratio) and model_cost_ratio >= 5):
+    if model_cost_ratio < 5:
         raise ValueError(
-            f"{where}: model cost ratio {model_cost_ratio} below 5 or not finite "
-            "(a draft too costly for speculation, or a broken measurement)"
+            f"{where}: model cost ratio {model_cost_ratio} below 5 (a draft too "
+            "costly for speculation)"
         )
-    if not draft.ratio or draft.ratio[-1] == 0:
-        raise ValueError(f"{where}: no nonzero draft cost at the widest draft width")
+    if not draft.ratio:
+        raise ValueError(f"{where}: no draft cost at the widest draft width")
     adjust_cost_ratio = _adjust_cost_ratio(model_cost_ratio)
     thresholds = [0.0] * _VARIANTS * depth
     for variant in range(_VARIANTS):
@@ -353,44 +353,29 @@ def _verify_row(
 
 
 def _chain_terms(
-    cost: BatchCost, interval: int, small_batch: bool, depth: int, where: str
+    cost: BatchCost, interval: int, small_batch: bool, depth: int
 ) -> list[float]:
     """A chain's stop test at an even depth without the work deltas: gain
     denominator, step cost, threshold, and when a verify cost cliff makes it
-    look two depths ahead, that gain denominator and cost (0.0 else); refuses
-    a model cost ratio not finite and positive, as EAGLE-4 does for chains
-    (its tree bounds do not apply), and terms EAGLE-4's stop test divides by
-    zero on or turns into a complex threshold."""
+    look two depths ahead, that gain denominator and cost (0.0 else). Its
+    ratios are finite and positive (``_check_cost_data``), so no term divides
+    by zero or turns into a complex threshold; EAGLE-4's tree bounds on the
+    model cost ratio do not apply to chains."""
     verify_ratio = cost.intervals[interval][0].ratio
-    model_cost_ratio = cost.model_ratio[interval]
-    if not (math.isfinite(model_cost_ratio) and model_cost_ratio > 0):
-        raise ValueError(
-            f"{where}: model cost ratio {model_cost_ratio} not finite and "
-            "positive (no draft cost, or a broken measurement)"
-        )
     cost_llm = verify_ratio[1:]
     terms = [0.0] * _CHAIN_F64
-    zero_division = ValueError(
-        f"{where}: the chain stop test at depth {depth} divides by zero"
-    )
-    if verify_ratio[0] == 0:
-        raise zero_division
     threshold, depth_loss, cost_power = _CHAIN_COEFS[
         _chain_tier(small_batch, verify_ratio)
     ]
     curr_step = depth // 2
     next_step = min(curr_step + 1, len(cost_llm) - 1)
-    draft_step_cost = 1.0 / model_cost_ratio
+    draft_step_cost = 1.0 / cost.model_ratio[interval]
     curr_cost = draft_step_cost * 2 + max(0, cost_llm[next_step] - cost_llm[curr_step])
     ref_iter_cost = 0.0
     for i, verify_cost in enumerate(cost_llm):
         ref_iter_cost += verify_cost + draft_step_cost * (2 * i + 1)
     ref_iter_cost /= len(cost_llm)
-    if ref_iter_cost == 0 or curr_cost == 0:
-        raise zero_division
     curr_threshold = threshold * (_CHAIN_REF_COST / ref_iter_cost) ** cost_power
-    if isinstance(curr_threshold, complex):
-        raise ValueError(f"{where}: complex chain stop threshold at depth {depth}")
     terms[_GAIN_DENOM] = 1.0 + depth * depth_loss
     terms[_STEP_COST] = curr_cost
     terms[_CHAIN_THRESHOLD] = curr_threshold
@@ -403,8 +388,6 @@ def _chain_terms(
             cost_two_steps = draft_step_cost * 4 + max(
                 0, cost_llm[next_step + 1] - cost_llm[curr_step]
             )
-            if cost_two_steps == 0:
-                raise zero_division
             terms[_CLIFF_GAIN_DENOM] = 1.0 + (depth + 2) * depth_loss
             terms[_CLIFF_COST] = cost_two_steps
     return terms
@@ -419,7 +402,9 @@ def _check_cost_data(
     strictly increasing integers in [0, 2**31 - 1); a chain's widths other
     than 1, 2, 4, ..., 16; a tree's widths without width 1, or (exec mode 1)
     without a second width within the verify budget ``verify_num``, the width
-    its batch cut verifies."""
+    its batch cut verifies; a model, target or draft cost ratio that is not
+    finite and positive, as EAGLE-4 refuses for chains and trees (a tree's
+    model cost ratio must also be at least 5, ``_tree_interval_rows``)."""
     if not cost.intervals:
         raise ValueError(f"{where}: no context interval")
     if not isinstance(cost.cache_length_step, int) or cost.cache_length_step == 0:
@@ -427,7 +412,7 @@ def _check_cost_data(
             f"{where}: cache_length_step {cost.cache_length_step!r} is not a "
             "nonzero integer"
         )
-    for interval, (target, _) in enumerate(cost.intervals):
+    for interval, (target, draft) in enumerate(cost.intervals):
         index = target.index
         if (
             len(target.ratio) < len(index)
@@ -454,6 +439,18 @@ def _check_cost_data(
                 f"(index 0), and exec mode 1 a second width within the verify "
                 f"budget {verify_num}, got {index}"
             )
+        model_cost_ratio = cost.model_ratio[interval]
+        if not (math.isfinite(model_cost_ratio) and model_cost_ratio > 0):
+            raise ValueError(
+                f"{where} interval {interval}: model cost ratio {model_cost_ratio} "
+                "not finite and positive (no draft cost, or a broken measurement)"
+            )
+        for name, ratio in (("target", target.ratio), ("draft", draft.ratio)):
+            if not all(math.isfinite(r) and r > 0 for r in ratio):
+                raise ValueError(
+                    f"{where} interval {interval}: {name} cost ratios {ratio} not "
+                    "finite and positive (a broken measurement)"
+                )
 
 
 def _tree_tables(
@@ -510,9 +507,7 @@ def _tree_tables(
     }
 
 
-def _chain_tables(
-    costs: list[BatchCost], names: list[str], depth: int
-) -> dict[str, torch.Tensor]:
+def _chain_tables(costs: list[BatchCost], depth: int) -> dict[str, torch.Tensor]:
     """A chain's stop terms per (cost data, interval, tier row, depth)."""
     num_intervals = max(len(cost.intervals) for cost in costs)
     chain_f64 = torch.zeros(
@@ -522,13 +517,7 @@ def _chain_tables(
         for interval in range(len(cost.intervals)):
             for small_batch in (0, 1):
                 for d in range(2, depth - 1, 2):
-                    terms = _chain_terms(
-                        cost,
-                        interval,
-                        bool(small_batch),
-                        d,
-                        f"{names[cost_id]} interval {interval}",
-                    )
+                    terms = _chain_terms(cost, interval, bool(small_batch), d)
                     chain_f64[cost_id, interval, small_batch, d] = torch.tensor(
                         terms, dtype=torch.float64
                     )
@@ -599,7 +588,7 @@ def _build_tables(
         "chain_f64": torch.zeros(0, dtype=torch.float64),
     }
     if policy.chain:
-        tables.update(_chain_tables(costs, names, policy.tree_depth))
+        tables.update(_chain_tables(costs, policy.tree_depth))
     else:
         tables.update(_tree_tables(policy, costs, names, cost_ids))
     return _Tables(**{name: t.to(policy.device) for name, t in tables.items()})
