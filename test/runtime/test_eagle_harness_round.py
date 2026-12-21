@@ -2773,7 +2773,9 @@ def test_acceptance_curves_book_each_verify_at_the_width_it_forwarded(
         drafter.finish_round(rounds.decode_ctx(1), 1 if graph else None)
         drafter.complete_round()
 
-    # A round's open books the verify of the forward before it.
+    # A round's open books the verify of the forward before it, once a clean
+    # round settled the batch.
+    round_(graph=True)
     round_(graph=True)
     booked = []
     for kind in ("graph", "graph", "single", "eager", "graph", "eager"):
