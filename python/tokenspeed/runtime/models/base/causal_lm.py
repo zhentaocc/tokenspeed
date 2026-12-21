@@ -410,6 +410,14 @@ class BaseCausalLM(nn.Module):
         them as the forward produces them."""
         return False
 
+    def set_aux_hidden_state(self, source: str) -> None:
+        """Select the state a capture layer taps, as the draft config's
+        ``aux_hidden_state`` names it. Models with a single tap refuse."""
+        raise NotImplementedError(
+            f"{type(self).__name__} has a single aux hidden-state tap; the draft "
+            f"config's aux_hidden_state={source!r} does not apply"
+        )
+
     def set_eagle3_layers_to_capture(self, layer_ids: list[int] | None = None) -> None:
 
         self.require_aux_capture()
