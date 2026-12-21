@@ -621,8 +621,13 @@ class BaseDrafter:
     def finish_idle_forward(self, ctx: ForwardContext) -> None:
         """Participate in draft collectives after an eager idle model forward."""
 
-    def complete_round(self) -> None:
-        """Finish a round left pending after replay or ``finish_round``."""
+    def complete_round(
+        self, next_bs: int | None = None, next_num_extends: int = 0
+    ) -> None:
+        """Finish a round left pending after replay or ``finish_round``,
+        before the forward of ``next_bs`` requests (``next_num_extends``
+        extends; None: no forward) reads its outputs."""
+        del next_bs, next_num_extends
         if self.decode_overlap is not None:
             self.decode_overlap.settle()
 

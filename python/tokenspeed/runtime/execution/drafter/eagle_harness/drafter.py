@@ -1045,6 +1045,21 @@ class EagleHarness(Eagle4):
             return bs
         return max(bs, len(self._round_slots))
 
+    def _launch_cap_batch_size(self, next_bs: int, next_num_extends: int) -> int:
+        """The batch size whose verify width cap the pending round's trees
+        take, from the forward about to launch (its requests staged in the
+        input buffers): a decode (or mixed) forward's own requests, which
+        verify them (fewer than the round's when requests that ended before
+        it was scheduled dropped out); a prefill-only forward's requests join
+        the round's batch, whose next verify reads its trees with theirs
+        (``_cap_batch_size``)."""
+        if next_num_extends < next_bs or next_bs == 0:
+            return next_bs
+        joined = self._round_slots.union(
+            self.input_buffers.req_pool_indices_host[:next_bs]
+        )
+        return len(joined)
+
     def _check_round_graphs(self, bs: int, graph_bs: int) -> None:
         """Refuse a round of ``bs`` requests on padded batch ``graph_bs`` that
         could reach a depth the batch did not capture."""
@@ -1079,7 +1094,9 @@ class EagleHarness(Eagle4):
 
     @override
     @maybe_inference_mode()
-    def complete_round(self) -> None:
+    def complete_round(
+        self, next_bs: int | None = None, next_num_extends: int = 0
+    ) -> None:
         """Draft the rest of the pending round, then rank its pool and write
         its verify tree into the next round's inputs (a device-chained round
         does all this on the GPU), and order the forward's stream after it.
@@ -1087,6 +1104,12 @@ class EagleHarness(Eagle4):
         The rest runs on the round stream, so the inputs and attention
         metadata the next forward queued on the forward's stream since
         ``finish_round`` run beside the depths instead of between them.
+
+        ``next_bs`` (None: unknown) and ``next_num_extends`` are the requests
+        and extends of the forward this completes the round for, staged in
+        the input buffers: its verify width cap takes the batch that forward
+        launches (``_launch_cap_batch_size``), not the one the round opened
+        on, with no wait (the verify size is decided in the finalize).
         """
         pending = self._pending
         if pending is None:
@@ -1100,6 +1123,12 @@ class EagleHarness(Eagle4):
                 self._write_root_tree(pending.bs)
             elif not pending.chained:
                 self._advance(pending, pause_before_wait=False)
+                if next_bs is not None and self.measurement is None:
+                    # Ordered before the finalize's select_verify.
+                    self.policy.set_cap_batch_size(
+                        pending.bs,
+                        self._launch_cap_batch_size(next_bs, next_num_extends),
+                    )
                 if pending.graph_bs is not None:
                     self._finalize_graphs[(pending.graph_bs, pending.sampled)].replay()
                 else:

@@ -3115,10 +3115,14 @@ class ModelExecutor:
         done.record(self.default_stream)
         return done
 
-    def complete_pending_drafting(self) -> None:
-        """Finish a draft round the last forward left pending."""
+    def complete_pending_drafting(
+        self, next_bs: int | None = None, next_num_extends: int = 0
+    ) -> None:
+        """Finish a draft round the last forward left pending (before the
+        forward of ``next_bs`` requests, ``next_num_extends`` of them
+        extends; None: no forward)."""
         if self.drafter is not None:
-            self.drafter.complete_round()
+            self.drafter.complete_round(next_bs, next_num_extends)
 
     @nvtx_range("reset_valid_cache_length", color="orange")
     def _reset_valid_cache_length(self, forward_op) -> None:
@@ -3374,7 +3378,7 @@ class ModelExecutor:
                 """What reads the pending round's outputs (see ForwardStepRunner)."""
                 nonlocal grammar_completion, mrope_ms, invalid_drafts
                 # The previous round's drafts are this forward's inputs.
-                self.complete_pending_drafting()
+                self.complete_pending_drafting(bs, num_extends)
                 invalid_drafts = self.input_buffers.load_round_inputs(
                     forward_op,
                     self.runtime_states,

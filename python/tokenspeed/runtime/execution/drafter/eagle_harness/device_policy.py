@@ -915,12 +915,7 @@ class DevicePolicy:
         Raises:
             FileNotFoundError: Exec mode 1's benchmark config is missing then.
         """
-        cap_bs = 0
-        if cap_batch_size is not None and cap_batch_size != batch_size:
-            cap_bs = min(cap_batch_size, self.max_bs)
-        if cap_bs != self._cap_batch_size_host:
-            self._cap_batch_size.fill_(cap_bs)
-            self._cap_batch_size_host = cap_bs
+        self.set_cap_batch_size(batch_size, cap_batch_size)
         if self._benchmark_pending and batch_size > 1:
             benchmark_batch_size = first_rank_value(
                 self._benchmark_batch_size, self.file_group
@@ -928,6 +923,20 @@ class DevicePolicy:
             self._state[_BENCH_BATCH_SIZE].fill_(benchmark_batch_size)
             self._benchmark_pending = False
         self._rounds += 1
+
+    def set_cap_batch_size(self, batch_size: int, cap_batch_size: int | None) -> None:
+        """The batch size whose caps the verify of the round of
+        ``batch_size`` requests takes (None: its own): ``next_round`` sets the
+        round's, and the next forward's launch may set it again before the
+        round's ``select_verify`` (its live requests, known only then). A
+        write (on change) is enqueued on the current stream, which the
+        round's ``select_verify`` must follow."""
+        cap_bs = 0
+        if cap_batch_size is not None and cap_batch_size != batch_size:
+            cap_bs = min(cap_batch_size, self.max_bs)
+        if cap_bs != self._cap_batch_size_host:
+            self._cap_batch_size.fill_(cap_bs)
+            self._cap_batch_size_host = cap_bs
 
     def _benchmark_batch_size(self) -> int:
         if not os.path.exists(self.benchmark_config):
