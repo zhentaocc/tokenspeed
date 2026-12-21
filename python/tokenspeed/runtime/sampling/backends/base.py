@@ -524,6 +524,11 @@ class SamplingBackend(ABC):
         tree verify, as agreed across TP ranks."""
         return self._accept_index_buf[: bs * num_nodes].view(bs, num_nodes)
 
+    def accept_lengths(self, bs: int) -> torch.Tensor:
+        """``[bs]`` tokens each request emitted in the last verify (its
+        accepted drafts and the target's token), as agreed across TP ranks."""
+        return self._accept_length_buf[:bs]
+
     def vocab_shard_top_k(self) -> int | None:
         """Most candidates per row this backend selects from vocabulary shards.
 

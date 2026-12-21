@@ -177,7 +177,8 @@ Verify CAP matrix): caps per (live batch size, mean cached length bucket),
 `{"step": 1024, "caps": {"BS": [W_0, W_1, ...]}}`. A batch reads the row of
 the largest `BS` not above it (no cap below the first row) and the entry of
 its mean cached length `// step` (the last one for longer contexts). The
-table is built offline; there is no online tuning.
+table is built offline; online, the server only gates its W=0 entries by the
+acceptance (below).
 
 An entry of 0 is W=0: rounds of that batch size and context draft nothing
 and each request verifies its root alone (plain decode, one token per
@@ -191,6 +192,22 @@ the round from the KV-cache pages its requests hold (whole pages, with the
 slot reserved for the next decode). Large batches of short contexts gain from it when the target's
 verify, not acceptance, bounds the throughput; the root verify's attention
 grows with the context, so at long contexts drafting wins again.
+
+Whether W=0 wins also depends on how many tokens a drafting round accepts,
+which the workload sets: the table built on chat (about 3.5 tokens per
+request and round at width 8 on Qwen3.8-27B) is W=0 where a math workload
+accepting 5.5 drafts faster. A table can give each W=0 entry its break-even
+accepted length, `"break_even": {"BS": [AL_0, AL_1, ...]}` (0 where the
+entry is not W=0): the accepted tokens per request at which the entry's
+drafting round and a W=0 round accept as many tokens per millisecond. The
+server then runs the entry W=0 only while its batches accept less: it keeps
+an average accepted length (EMA, weight 1/8) over the drafting rounds from
+the table's first W=0 row, starts drafting, enters W=0 after 8 such rounds
+when the average is 5% below the entry's break-even, and leaves it when 5%
+above. W=0 rounds accept nothing to average, so one W=0 round in 32 drafts
+(a probe, weighted 1/2), the interval doubling to 256 while probes confirm
+W=0. It logs each switch on rank 0. A W=0 entry without a break-even is W=0
+whatever the acceptance.
 
 Build it before serving, once per (target, draft, GPU, draft shape), into the
 run directory that serving reads (`--speculative-data-path RUN`):
@@ -248,7 +265,9 @@ run directory that serving reads (`--speculative-data-path RUN`):
    and contexts (W=0 accepts the root alone in its logged round time). Each
    context bucket is W=0 from the smallest batch size from which W=0 wins
    it in every row whose cost data times a root verify, graphed or eager;
-   no other batch size bounds it. Batch sizes the cost
+   no other batch size bounds it, and each W=0 entry gets its break-even
+   accepted length (its drafting round's time over the W=0 round's, at the
+   width it drafts at: the nearest lower row's entry). Batch sizes the cost
    data records as verifying the full window cap nothing and are never W=0
    (in cost data from before the record: those past 80, which its engine ran
    eagerly):
@@ -264,7 +283,10 @@ run directory that serving reads (`--speculative-data-path RUN`):
    curves at the default capture size of 80. At H16 they are W=0 from 192
    requests below 6k tokens of context and from 256 below 7k; at H32 from
    192 below 7k (192 and 256 requests measured to 8k). At 96 and 128
-   requests W=0 loses at every context (21-42% at H16, 7-28% at H32).
+   requests W=0 loses at every context (21-42% at H16, 7-28% at H32). At
+   H16 the break-even accepted lengths fall from 4.16 (no context) to 3.48
+   at 192 requests and from 4.62 to 3.65 at 256, so chat stays W=0 there and
+   GSM8K (5.5) drafts.
    Batches that large need `--max-num-seqs` above its default of 80.
 
 Serving then reads, the first that applies:
@@ -280,11 +302,15 @@ Serving then reads, the first that applies:
 
   ```json
   {"step": 1024, "caps": {"7": [16, 16, 16, 16, 16, 16, 16, 16, 8], "8": [16], "24": [8],
-   "192": [0, 0, 0, 0, 0, 0, 8], "256": [0, 0, 0, 0, 0, 0, 0, 8]}, "window": 16}
+   "192": [0, 0, 0, 0, 0, 0, 8], "256": [0, 0, 0, 0, 0, 0, 0, 8]}, "window": 16,
+   "break_even": {"192": [4.158, 3.988, 3.843, 3.711, 3.59, 3.48, 0.0],
+   "256": [4.62, 4.433, 4.25, 4.075, 3.92, 3.78, 3.652, 0.0]}}
   {"step": 1024, "caps": {"3": [32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 8],
    "4": [16], "5": [32], "6": [16], "12": [16, 8], "16": [16],
    "24": [16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 8], "32": [8],
-   "192": [0, 0, 0, 0, 0, 0, 0, 8]}, "window": 32}
+   "192": [0, 0, 0, 0, 0, 0, 0, 8], "256": [0, 0, 0, 0, 0, 0, 0, 8]}, "window": 32,
+   "break_even": {"192": [6.182, 5.935, 5.721, 5.529, 5.351, 5.188, 5.034, 0.0],
+   "256": [4.487, 4.332, 4.164, 4.01, 3.87, 3.743, 3.625, 0.0]}}
   ```
 
 - `RUN/w_table_h<W'>.json` of another window `W'` (the nearest wider one,

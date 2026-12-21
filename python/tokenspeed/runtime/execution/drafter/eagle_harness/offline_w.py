@@ -77,7 +77,13 @@ data without the record was measured when eager batches, past speculative
 serving's default capture size of 80, verified the full window: the build
 takes those so.
 
-Without W=0 logs no entry is W=0.
+Without W=0 logs no entry is W=0. Each W=0 entry also gets its break-even
+accepted length (``WTable.break_even``): the accepted length per request at
+which the round drafting there, at the width it drafts at (the nearest lower
+row's entry), and a W=0 round accept as many tokens per millisecond. The
+server runs the entry W=0 only while its batches accept less
+(:class:`~.w0_gate.W0Gate`), so a table built on one workload's acceptance
+serves a workload accepting more.
 
 Batch sizes the logs or the cost data miss get no row (a batch reads its
 nearest lower row); rows equal to the one below them, leading uncapped rows
@@ -329,29 +335,57 @@ def build_w_table(
             if not rows[i][2][k]:
                 break
             table_rows[i][1][k] = 0
+    # A W=0 entry's break-even AL: the accepted length per request at which
+    # its drafting round, at the width it drafts at (the nearest lower row's
+    # entry, else the window), accepts as many tokens per millisecond as a
+    # W=0 round, AL(0) = 1 (0: that width unscored).
+    break_even = []
+    for i, (bs, row) in enumerate(table_rows):
+        levels = [0.0] * buckets
+        for k in range(buckets):
+            if row[k]:
+                continue
+            width = next(
+                (r[k] for _, r in reversed(table_rows[:i]) if r[k] > 0), verify_num
+            )
+            entry = report[bs][k]
+            if width in entry:
+                levels[k] = round(entry[width][1] / entry[0][1], 3)
+        if any(levels):
+            break_even.append((bs, tuple(levels)))
     return (
-        WTable(step=step, rows=tuple((bs, tuple(row)) for bs, row in table_rows)),
+        WTable(
+            step=step,
+            rows=tuple((bs, tuple(row)) for bs, row in table_rows),
+            break_even=tuple(break_even),
+        ),
         report,
     )
 
 
 def compact_w_table(table: WTable, verify_num: int) -> WTable:
     """``table`` with its trailing equal buckets, rows equal to the row
-    below them and leading uncapped rows dropped: the same caps for every
-    batch size and context."""
-    rows, previous = [], None
+    below them and leading uncapped rows dropped: the same caps (and W=0
+    break-even ALs) for every batch size and context."""
+    rows, break_even, previous = [], [], None
+    levels_of = dict(table.break_even)
     for bs, widths in table.rows:
         widths = tuple(min(w, verify_num) for w in widths)
-        while len(widths) > 1 and widths[-1] == widths[-2]:
-            widths = widths[:-1]
-        if widths == previous or (previous is None and widths == (verify_num,)):
+        levels = levels_of.get(bs, (0.0,) * len(widths))
+        while len(widths) > 1 and (widths[-1], levels[-1]) == (widths[-2], levels[-2]):
+            widths, levels = widths[:-1], levels[:-1]
+        if (widths, levels) == previous or (
+            previous is None and widths == (verify_num,)
+        ):
             continue
         rows.append((bs, widths))
-        previous = widths
+        if any(levels):
+            break_even.append((bs, levels))
+        previous = widths, levels
     if not rows:
         # Uncapped throughout.
         rows = [(table.rows[0][0], (verify_num,))]
-    return WTable(step=table.step, rows=tuple(rows))
+    return WTable(step=table.step, rows=tuple(rows), break_even=tuple(break_even))
 
 
 def _report(report: dict, out) -> None:

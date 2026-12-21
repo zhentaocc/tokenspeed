@@ -1241,6 +1241,65 @@ def test_w0_rounds_follow_the_batchs_context(tmp_path, graphs) -> None:
 @needs_host_chain
 @pytest.mark.parametrize("graphs", [False, True])
 @torch.inference_mode()
+def test_w0_rounds_follow_the_batchs_acceptance(tmp_path, graphs) -> None:
+    """A W=0 entry with a break-even AL (``{"2": [3.0]}``) gates its rounds
+    by the batch's acceptance, read ``AcceptSamples.LAG`` rounds late: two
+    requests accepting 2 tokens each draft through the warm-up (here 2
+    rounds counted), then run W=0 with a drafting probe every 3, then 6
+    rounds. Once they accept 4, the first probe's verify brings the EMA to
+    the margin, the next one past it: the batch drafts again. A W=0 round's
+    verify reads no acceptance; a probe's verify is counted as one."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        '{"step": 1024, "caps": {"1": [16], "2": [0]}, "break_even": {"2": [3.0]}}'
+    ):
+        rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter, buffers = rounds.drafter, rounds.buffers
+    gate = drafter._w0_gate
+    assert drafter._w0_from == 2 and gate is not None
+    gate.WARMUP, gate.PROBE_FIRST, gate.PROBE_MAX = 2, 3, 6
+    lengths = torch.full((MAX_BS,), 2, dtype=torch.int32, device="cuda")
+    drafter._sampling_backend = SimpleNamespace(accept_lengths=lambda bs: lengths[:bs])
+    if graphs:
+        rounds.capture((MAX_BS,))
+    # W=0 rounds, P drafting probes, D drafting rounds.
+    want = "DDDD" + "WWP" + "WWWWWP" * 2 + "WWW" + "D" * 8
+    assert drafter._skip_round(2, 0) is False and drafter._skip_round(1, 0) is False
+    runner = drafter.draft_model_runner
+    rng = random.Random(5)
+    slots = rng.sample(range(POOL), 2)
+    buffers.mean_context_len = 500
+    for i, cur in enumerate(want):
+        rows = 2 * NODES
+        if i > 0:
+            rows = rounds.verify_rows(2)
+            if want[i - 1] == "W" and cur == "W":
+                assert rows == 2 and drafter._kv_only_round
+            elif want[i - 1] == "W":
+                # Out of W=0: the roots verify on the next width up.
+                assert rows == drafter.decode_graph_query_capacities(2)[1]
+                assert not drafter._kv_only_round
+            else:
+                assert rows > 2 and not drafter._kv_only_round
+        drafter.set_decode_graph_query_extent(rows)
+        kv_only = runner.kv_only_forwards
+        rounds.draft(2, rng, slots)
+        assert runner.kv_only_forwards == kv_only + (rows == 2)
+        if i == 13:
+            lengths.fill_(4)
+        rounds.finish_round(2)
+        assert drafter._skip_inputs == (cur == "W"), (i, want[: i + 1])
+        assert drafter._probe_inputs == (cur == "P")
+        drafter.complete_round()
+    assert gate.probes == 3 and not gate.w0 and gate.al > 3.5
+    drafter.set_decode_graph_query_extent(None)
+
+
+@needs_host_chain
+@pytest.mark.parametrize("graphs", [False, True])
+@torch.inference_mode()
 def test_served_sampled_trees_take_w0_rounds(tmp_path, graphs) -> None:
     """A server's exec mode 0 config (``from_server_args``) samples its
     trees and takes the table's W=0 rounds as greedy trees do (``{"3": [0]}``:

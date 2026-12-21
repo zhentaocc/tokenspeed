@@ -101,14 +101,25 @@ class WTable:
 
     ``window`` is the verify window it was built for (None: any).
 
+    ``break_even`` gates W=0 entries by acceptance: per row (batch size, as
+    in ``rows``), one accepted length per entry, the accepted length per
+    request at which the entry's drafting round (at its :meth:`cap`) and a
+    W=0 round accept as many tokens per millisecond (``offline_w build``);
+    0 where the entry is not W=0. A W=0 entry with a break-even AL is W=0
+    only while the batch's accepted length is below it (the drafter's
+    :class:`~.w0_gate.W0Gate`); one without (no row, or 0) is W=0 whatever
+    the acceptance.
+
     Its JSON (``TOKENSPEED_EAGLE_HARNESS_W_TABLE``, ``w_table_h<W>.json``):
     ``{"step": 1024, "caps": {"BS": [W_0, W_1, ...], ...}}``, optionally
-    with ``"window": W`` and a ``"meta"`` object (provenance, ignored).
+    with ``"window": W``, ``"break_even": {"BS": [AL_0, AL_1, ...], ...}``
+    and a ``"meta"`` object (provenance, ignored).
     """
 
     step: int
     rows: tuple[tuple[int, tuple[int, ...]], ...]
     window: int | None = None
+    break_even: tuple[tuple[int, tuple[float, ...]], ...] = ()
 
     def __post_init__(self) -> None:
         if self.step < 1:
@@ -126,6 +137,22 @@ class WTable:
                 )
         if self.window is not None and self.window < 1:
             raise ValueError(f"verify width table: window {self.window} is not >= 1")
+        caps = dict(self.rows)
+        gated = [bs for bs, _ in self.break_even]
+        if gated != sorted(set(gated)):
+            raise ValueError(f"verify width table: break-even rows {gated} unsorted")
+        for bs, levels in self.break_even:
+            widths = caps.get(bs)
+            if widths is None or len(levels) != len(widths):
+                raise ValueError(
+                    f"verify width table: break-even row {bs} needs a caps row of "
+                    "as many entries"
+                )
+            if any(a < 0 or (a > 0 and w > 0) for a, w in zip(levels, widths)):
+                raise ValueError(
+                    f"verify width table: batch {bs}: break-even ALs >= 0, and 0 "
+                    "where the entry is not W=0"
+                )
 
     @classmethod
     def from_json(cls, data: dict) -> WTable:
@@ -133,12 +160,15 @@ class WTable:
 
         Raises:
             ValueError: ``data`` is not ``{"step": S, "caps": {"BS": [W,
-                ...]}}`` (plus ``"window"`` and ``"meta"``) with integers
-                ``S, BS >= 1`` (and window) and ``W >= 0``.
+                ...]}}`` (plus ``"window"``, ``"break_even"`` and ``"meta"``)
+                with integers ``S, BS >= 1`` (and window), ``W >= 0`` and
+                break-even ALs (numbers) per caps entry.
         """
-        if not isinstance(data, dict) or set(data) - {"step", "caps", "window", "meta"}:
+        keys = {"step", "caps", "window", "break_even", "meta"}
+        if not isinstance(data, dict) or set(data) - keys:
             raise ValueError(
-                "verify width table: a JSON object of step, caps (window and meta)"
+                "verify width table: a JSON object of step, caps (window, "
+                "break_even and meta)"
             )
         step, caps = data.get("step"), data.get("caps")
         if not _is_int(step) or not isinstance(caps, dict):
@@ -153,13 +183,32 @@ class WTable:
             if not all(_is_int(w) for w in widths):
                 raise ValueError(f"verify width table: batch {bs}: integer caps")
             rows.append((int(bs), tuple(widths)))
-        return cls(step=step, rows=tuple(sorted(rows)), window=window)
+        break_even = data.get("break_even", {})
+        if not isinstance(break_even, dict):
+            raise ValueError("verify width table: break_even: {BS: [AL, ...]}")
+        levels = []
+        for bs, row in break_even.items():
+            if not str(bs).isdigit() or not isinstance(row, list):
+                raise ValueError(
+                    f"verify width table: break_even entry {bs!r}: BS: [AL, ...]"
+                )
+            if not all(_is_number(a) for a in row):
+                raise ValueError(f"verify width table: batch {bs}: break-even ALs")
+            levels.append((int(bs), tuple(float(a) for a in row)))
+        return cls(
+            step=step,
+            rows=tuple(sorted(rows)),
+            window=window,
+            break_even=tuple(sorted(levels)),
+        )
 
     def to_json(self) -> dict:
         """The table's JSON object (no meta)."""
         data = {"step": self.step, "caps": {str(bs): list(w) for bs, w in self.rows}}
         if self.window is not None:
             data["window"] = self.window
+        if self.break_even:
+            data["break_even"] = {str(bs): list(a) for bs, a in self.break_even}
         return data
 
     @property
@@ -192,10 +241,22 @@ class WTable:
         return widths[min(cached_len // self.step, len(widths) - 1)]
 
     def w0(self, bs: int, cached_len: int) -> bool:
-        """Whether rounds of ``bs`` requests at mean cached length
-        ``cached_len`` are W=0."""
+        """Whether the entry of ``bs`` requests at mean cached length
+        ``cached_len`` is W=0 (whose rounds :meth:`w0_break_even` gates)."""
         widths = self.widths(bs)
         return widths is not None and self._entry(widths, cached_len) == 0
+
+    def w0_break_even(self, bs: int, cached_len: int) -> float:
+        """The break-even AL of the W=0 entry of ``bs`` requests at mean
+        cached length ``cached_len``: its rounds are W=0 while the batch's
+        accepted length is below it (0: whatever the acceptance)."""
+        row = None
+        for first_bs, _ in self.rows:
+            if first_bs > bs:
+                break
+            row = first_bs
+        levels = dict(self.break_even).get(row)
+        return 0.0 if levels is None else self._entry(levels, cached_len)
 
     def cap(self, bs: int, cached_len: int, verify_num: int) -> int:
         """The verify width cap of a drafting round of ``bs`` requests at mean
@@ -213,6 +274,10 @@ class WTable:
 
 def _is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value) -> bool:
+    return _is_int(value) or isinstance(value, float)
 
 
 def parse_w_table(spec: str) -> WTable | None:
@@ -275,7 +340,10 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
     # 19-29% shorter rounds; at 7 requests from 8k the two are within 0.2%).
     # W=0 from 192 requests below 6k tokens of context, from 256 below 7k
     # (+21% at 192 and +30% at 256 with no context); at 96 and 128 it loses
-    # 21-42%.
+    # 21-42%. Its rounds are W=0 below a break-even accepted length per
+    # request of 4.16 (no context) to 3.48 (5k) at 192 requests and 4.62 to
+    # 3.65 (6k) at 256, against width 8: chat accepts 3.4-3.6 there, GSM8K
+    # 5.5.
     ("qwen3_5_text", 5120, 64, 16, "gfx950"): WTable.from_json(
         {
             "step": 1024,
@@ -287,6 +355,10 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
                 "256": [0, 0, 0, 0, 0, 0, 0, 8],
             },
             "window": 16,
+            "break_even": {
+                "192": [4.158, 3.988, 3.843, 3.711, 3.59, 3.48, 0.0],
+                "256": [4.62, 4.433, 4.25, 4.075, 3.92, 3.78, 3.652, 0.0],
+            },
         }
     ),
     # The same with H32, the same benchmarks: width 32 below 4 requests and
@@ -294,7 +366,9 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
     # at every context (8 also at 3 requests from 14k, 12 from 1k and 24 from
     # 11k, within 2.3% of 16). W=0 from 192 requests below 7k tokens of
     # context (+79% at 192 and +26% at 256 with no context); at 96 and 128
-    # it loses 7-28%.
+    # it loses 7-28%. Its rounds are W=0 below a break-even accepted length
+    # per request of 6.18 (no context) to 5.03 (6k) at 192 requests and 4.49
+    # to 3.63 at 256, against width 8.
     ("qwen3_5_text", 5120, 64, 32, "gfx950"): WTable.from_json(
         {
             "step": 1024,
@@ -308,8 +382,13 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
                 "24": [16] * 11 + [8],
                 "32": [8],
                 "192": [0, 0, 0, 0, 0, 0, 0, 8],
+                "256": [0, 0, 0, 0, 0, 0, 0, 8],
             },
             "window": 32,
+            "break_even": {
+                "192": [6.182, 5.935, 5.721, 5.529, 5.351, 5.188, 5.034, 0.0],
+                "256": [4.487, 4.332, 4.164, 4.01, 3.87, 3.743, 3.625, 0.0],
+            },
         }
     ),
 }
@@ -362,7 +441,9 @@ def _fit_window(table: WTable | None, window: int, where: str) -> WTable | None:
         f"{table.window}, the server verifies {window} "
         f"(--speculative-num-draft-tokens): rounds verify at most {limit}"
     )
-    return WTable(step=table.step, rows=tuple(rows), window=window)
+    return WTable(
+        step=table.step, rows=tuple(rows), window=window, break_even=table.break_even
+    )
 
 
 def _other_window_tables(run_dir: str, window: int) -> list[tuple[int, str]]:

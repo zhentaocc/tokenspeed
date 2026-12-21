@@ -109,6 +109,10 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (
     verify_graph_widths,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.w0_gate import (
+    AcceptSamples,
+    W0Gate,
+)
 from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
@@ -298,8 +302,15 @@ class EagleHarness(Eagle4):
         # where the verify width table's entry for the context is W=0.
         self._w0_from = 0
         self._w0_table: WTable | None = None
+        # The gate on the W=0 entries' break-even acceptance and the drafting
+        # rounds' accepted lengths it reads (None: the table has no break-even
+        # AL, so its W=0 entries are W=0 whatever the acceptance).
+        self._w0_gate: W0Gate | None = None
+        self._accept_samples: AcceptSamples | None = None
         # The next forward's inputs are a W=0 round's root-only trees.
         self._skip_inputs = False
+        # The next forward's inputs are a probe's trees (W0Gate.open).
+        self._probe_inputs = False
         # The graph the forward replays drafted K/V only: its round is W=0.
         self._kv_only_round = False
         # The mean context length of the batch a prefill's requests join (the
@@ -325,6 +336,10 @@ class EagleHarness(Eagle4):
         self._verify_caps = None
         self.policy = self._make_policy(config.num_nodes, topk, depth)
         self._w0_from, self._w0_table = self._make_w0_from()
+        self._w0_gate = self._accept_samples = None
+        if self._w0_table is not None and self._w0_table.break_even:
+            self._w0_gate = W0Gate()
+            self._accept_samples = AcceptSamples(self.device)
         if envs.TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS.get():
             if (
                 self._round_stats is not None
@@ -619,11 +634,13 @@ class EagleHarness(Eagle4):
         device policy whose rounds ``_verify_full_only`` does not name, not
         in exec mode 2), greedy or sampled trees alike (``_write_root_tree``).
         A round is W=0 where its batch's entry for the batch's mean context
-        length is (``_skip_round``), on decode graphs and eager decodes
-        alike. The forwards that may verify one (``_serves_w0``) add a
-        one-row verify, which drafts K/V only, so a round from it reads no
-        draft output and the next round is W=0 too; a round that drafts
-        verifies at a wider width (``prepare_decode_graph_token_layout``)."""
+        length is and, where the entry has a break-even AL, the batch's
+        accepted length is below it (``_skip_round``, ``W0Gate``), on
+        decode graphs and eager decodes alike. The forwards that may verify
+        one (``_serves_w0``) add a one-row verify, which drafts K/V only, so
+        a round from it reads no draft output and the next round is W=0 too;
+        a round that drafts verifies at a wider width
+        (``prepare_decode_graph_token_layout``)."""
         caps = self._verify_caps
         table = caps.w_table if caps is not None else None
         w0_from = table.w0_from if table is not None else 0
@@ -950,7 +967,10 @@ class EagleHarness(Eagle4):
             self._decode_ctx = ctx_len
             # Graph-replayed or eager, the next forward verifies the roots
             # alone (prepare_decode_graph_token_layout).
-            skip = kv_only or self._skip_round(joined, ctx_len)
+            skip, probe = self._open_w0(joined, ctx_len, kv_only)
+            if self._accept_samples is not None:
+                self._sample_acceptance(bs, num_extends)
+                self._probe_inputs = probe
             if self._accept_stats is not None:
                 self._accept_stats.accepted(
                     bs, num_extends, self.policy.ranked, self.policy.flat
@@ -980,14 +1000,64 @@ class EagleHarness(Eagle4):
         return skip
 
     def _skip_round(self, bs: int, ctx_len: int) -> bool:
-        """Whether a round of ``bs`` requests is a W=0 round: the table's
-        entry for ``bs`` and the batch's mean context length ``ctx_len`` is
-        W=0. The host's estimate (``InputBuffers.mean_context_len``, from the
-        block tables' pages) rounds the device's mean cached length, the
-        table's context axis, up to whole pages (the cost grows with the
-        batch's K/V; one long request does not make a short batch draft)."""
+        """Whether the next round of ``bs`` requests is a W=0 round, without
+        deciding it (``_open_w0`` does): the table's entry for ``bs`` and the
+        batch's mean context length ``ctx_len`` is W=0, and the gate runs it
+        W=0 at the batch's acceptance."""
+        break_even = self._w0_break_even(bs, ctx_len)
+        if break_even is None:
+            return False
+        return self._w0_gate is None or self._w0_gate.skips(break_even)
+
+    def _w0_break_even(self, bs: int, ctx_len: int) -> float | None:
+        """The break-even AL of the W=0 entry a round of ``bs`` requests at
+        mean context length ``ctx_len`` reads (0: W=0 whatever the
+        acceptance; None: its entry drafts). The host's estimate
+        (``InputBuffers.mean_context_len``, from the block tables' pages)
+        rounds the device's mean cached length, the table's context axis, up
+        to whole pages (the cost grows with the batch's K/V; one long request
+        does not make a short batch draft)."""
         table = self._w0_table
-        return 0 < self._w0_from <= bs and table is not None and table.w0(bs, ctx_len)
+        if not (
+            0 < self._w0_from <= bs and table is not None and table.w0(bs, ctx_len)
+        ):
+            return None
+        return table.w0_break_even(bs, ctx_len)
+
+    def _open_w0(self, bs: int, ctx_len: int, kv_only: bool) -> tuple[bool, bool]:
+        """Decide whether a round of ``bs`` requests at ``ctx_len`` is W=0,
+        and whether it is a probe (``W0Gate.open``). A K/V-only draft step
+        left no children: its round is W=0 whatever the gate (which counts it
+        where it would run it W=0 too)."""
+        break_even = self._w0_break_even(bs, ctx_len)
+        gate = self._w0_gate
+        if break_even is None or gate is None:
+            return kv_only or break_even is not None, False
+        if kv_only and not gate.skips(break_even):
+            return True, False
+        was_w0 = gate.w0
+        skip, probe = gate.open(break_even)
+        if gate.w0 != was_w0 and self.draft_model_runner.mapping.rank == 0:
+            logger.info(
+                f"EAGLE-Harness W=0 rounds {'on' if gate.w0 else 'off'} at "
+                f"{bs} requests, mean context {ctx_len}: accepted length "
+                f"{gate.al:.2f} per request, break-even {break_even:.2f} "
+                f"({gate.probes} probes so far)"
+            )
+        return skip, probe
+
+    def _sample_acceptance(self, bs: int, num_extends: int) -> None:
+        """At a round's open, behind the verify of the last round's trees:
+        sample its accepted lengths where it drafted from the W=0 batch
+        sizes (no prefill: an extend accepts its prompt), and count the
+        samples ``AcceptSamples.LAG`` rounds old in the gate. Counting them
+        after ``_open_w0`` leaves the gate as ``_skip_round`` read it when
+        the forward was laid out."""
+        samples = self._accept_samples
+        if num_extends == 0 and not self._skip_inputs and self._w0_from <= bs:
+            samples.push(self._sampling_backend.accept_lengths(bs), self._probe_inputs)
+        for accepted, probe in samples.advance():
+            self._w0_gate.accepted(accepted, probe)
 
     def _join_round_slots(self, bs: int, num_extends: int) -> None:
         """Before the round opens (its policy round not counted yet): the

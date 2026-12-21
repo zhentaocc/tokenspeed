@@ -87,6 +87,15 @@ def test_w_table_parses_inline_and_file(tmp_path) -> None:
         '{"step": 64, "caps": {"1": [true]}}',
         '{"step": 64, "caps": {"1": 8}}',
         '{"step": 64, "caps": {"1": [8]}, "stpe": 1}',  # an unknown key
+        '{"step": 64, "caps": {"1": [0]}, "break_even": [[1, 3.0]]}',
+        '{"step": 64, "caps": {"1": [0]}, "break_even": {"x": [3.0]}}',
+        '{"step": 64, "caps": {"1": [0]}, "break_even": {"1": 3.0}}',
+        '{"step": 64, "caps": {"1": [0]}, "break_even": {"2": [3.0]}}',  # no row 2
+        '{"step": 64, "caps": {"1": [0, 8]}, "break_even": {"1": [3.0]}}',
+        '{"step": 64, "caps": {"1": [0, 8]}, "break_even": {"1": [3.0, 2.0]}}',
+        '{"step": 64, "caps": {"1": [0]}, "break_even": {"1": [-1.0]}}',
+        '{"step": 64, "caps": {"1": [0]}, "break_even": {"1": [true]}}',
+        '{"step": 64, "caps": {"1": [0]}, "break_even": {"1": ["3"]}}',
     ],
 )
 def test_w_table_rejects_malformed(bad) -> None:
@@ -147,6 +156,38 @@ def test_w_table_w0_entries_per_batch_size_and_context() -> None:
     assert caps[3] == [16, 16] and caps[4] == caps[100] == [16, 8]
 
 
+def test_w_table_break_even_per_w0_entry() -> None:
+    """A W=0 entry's break-even AL is its row's (the nearest lower batch
+    size's) at the context's bucket, the last for longer contexts; 0 (W=0
+    whatever the acceptance) for a row without break-even ALs."""
+    spec = (
+        '{"step": 1024, "caps": {"24": [8], "96": [0, 0, 8], "192": [0], '
+        '"256": [0, 8]}, "break_even": {"96": [4.5, 4, 0], "256": [3.5, 0.0]}}'
+    )
+    table = parse_w_table(spec)
+    assert table.break_even == ((96, (4.5, 4.0, 0.0)), (256, (3.5, 0.0)))
+    assert WTable.from_json(table.to_json()) == table
+    assert table.to_json()["break_even"] == {"96": [4.5, 4.0, 0.0], "256": [3.5, 0.0]}
+    assert "break_even" not in parse_w_table(_TABLE).to_json()
+    assert table.w0_break_even(96, 0) == table.w0_break_even(191, 1023) == 4.5
+    assert table.w0_break_even(150, 1024) == 4.0
+    # Not a W=0 entry: 0.
+    assert table.w0_break_even(150, 100_000) == 0.0 and not table.w0(150, 100_000)
+    # Row 192 has none: W=0 whatever the acceptance.
+    assert table.w0(200, 50_000) and table.w0_break_even(200, 50_000) == 0.0
+    assert table.w0_break_even(300, 0) == 3.5 and table.w0_break_even(300, 1024) == 0.0
+    # Below the first row and on tables without break-even ALs: 0.
+    assert table.w0_break_even(8, 0) == 0.0
+    assert parse_w_table(_TABLE).w0_break_even(16, 0) == 0.0
+    # Rows in batch size order.
+    with pytest.raises(ValueError):
+        WTable(
+            step=64,
+            rows=((1, (0,)), (2, (0,))),
+            break_even=((2, (3.0,)), (1, (3.0,))),
+        )
+
+
 def test_w_table_w0_rows_a_batch_range_reads() -> None:
     # Row 2 serves 2 and 3, row 4 serves 4 to 15, row 16 every batch above.
     table = parse_w_table('{"step": 1024, "caps": {"2": [0], "4": [8], "16": [8, 0]}}')
@@ -167,6 +208,12 @@ def test_measured_target_runs_its_table() -> None:
     assert not table.w0(192, 6 * 1024) and not table.w0(256, 7 * 1024)
     assert not table.w0(191, 0) and not table.w0(128, 0)
     assert table.cap(192, 6 * 1024, 16) == table.cap(128, 0, 16) == 8
+    # Its W=0 rounds' break-even ALs against width 8, falling with the context.
+    assert table.w0_break_even(192, 0) == 4.158 and table.w0_break_even(255, 0) == 4.158
+    assert table.w0_break_even(192, 6 * 1024 - 1) == 3.48
+    assert table.w0_break_even(256, 0) == 4.62
+    assert table.w0_break_even(256, 7 * 1024 - 1) == 3.652
+    assert table.w0_break_even(256, 7 * 1024) == 0.0
     assert resolve_verify_caps(QWEN, 16, "gfx950") == VerifyCaps(table, "measured")
 
 
@@ -180,6 +227,9 @@ def test_measured_h32_table() -> None:
     assert table.w0(192, 7 * 1024 - 1) and table.w0(256, 0)
     assert not table.w0(192, 7 * 1024) and not table.w0(191, 0) and not table.w0(128, 0)
     assert table.cap(192, 7 * 1024, 32) == 8
+    assert table.w0_break_even(192, 0) == 6.182 and table.w0_break_even(255, 0) == 6.182
+    assert table.w0_break_even(256, 0) == 4.487
+    assert table.w0_break_even(256, 7 * 1024 - 1) == 3.625
     assert resolve_verify_caps(QWEN, 32, "gfx950") == VerifyCaps(table, "measured")
 
 
@@ -257,12 +307,16 @@ def test_narrower_window_table_verifies_at_most_its_window(tmp_path) -> None:
 def test_environment_table_of_another_window_clamps(monkeypatch) -> None:
     monkeypatch.setenv(
         "TOKENSPEED_EAGLE_HARNESS_W_TABLE",
-        '{"step": 1, "caps": {"1": [32], "8": [8]}, "window": 32}',
+        '{"step": 1, "caps": {"1": [32], "8": [8], "64": [0]}, "window": 32, '
+        '"break_even": {"64": [3.5]}}',
     )
     assert resolve_verify_caps(QWEN, 32, "gfx950").w_table.rows[0] == (1, (32,))
-    # The user limits the window to 16: the 32s clamp to 16, no error.
+    # The user limits the window to 16: the 32s clamp to 16, no error; the
+    # W=0 entries keep their break-even ALs.
     caps = resolve_verify_caps(QWEN, 16, "gfx950")
-    assert caps == VerifyCaps(WTable(1, ((1, (16,)), (8, (8,))), window=16), "env")
+    rows = ((1, (16,)), (8, (8,)), (64, (0,)))
+    want = WTable(1, rows, window=16, break_even=((64, (3.5,)),))
+    assert caps == VerifyCaps(want, "env")
     monkeypatch.setenv(
         "TOKENSPEED_EAGLE_HARNESS_W_TABLE",
         '{"step": 1, "caps": {"1": [8]}, "window": 0}',

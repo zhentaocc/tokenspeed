@@ -25,6 +25,7 @@ build CLI (host only)."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import subprocess
@@ -287,9 +288,34 @@ def test_build_scores_w0_and_makes_each_bucket_w0_from_its_first_win() -> None:
     assert table.rows == ((8, short), (64, short), (96, short), (128, (0,) * 5))
     assert table.w0_from == 8 and table.w0(96, 2047) and not table.w0(96, 2048)
     assert report[128][2][0] == (1.0, 9.0, round(1000 * 128 / 9.0, 1))
+    # Each W=0 entry's break-even AL against the width it drafts at, the
+    # window's (16, 32 ms) for buckets 0 and 1, row 8's (8, 31 ms) beyond.
+    assert table.break_even == (
+        (8, (3.368, 3.368, 0.0, 0.0, 0.0)),
+        (64, (3.765, 3.765, 0.0, 0.0, 0.0)),
+        (96, (3.404, 3.404, 0.0, 0.0, 0.0)),
+        (128, (4.0, 4.0, 3.444, 3.444, 3.444)),
+    )
     accept[96] = logs(96, 8.9)
     table, _ = build_w_table(data, accept, **kw)
-    assert compact_w_table(table, 16) == WTable(
+    compact = compact_w_table(table, 16)
+    # Rows of equal caps but other break-even ALs stay.
+    assert compact == WTable(
+        step=1024,
+        rows=((8, (0, 0, 8)), (64, (0, 0, 0)), (96, (0, 0, 0)), (128, (0, 0, 0))),
+        break_even=(
+            (8, (3.368, 3.368, 0.0)),
+            (64, (3.765, 3.765, 3.263)),
+            (96, (3.596, 3.596, 3.131)),
+            (128, (4.0, 4.0, 3.444)),
+        ),
+    )
+    for bs in (8, 63, 64, 96, 127, 128, 500):
+        for ctx in (0, 1024, 2047, 2048, 4095, 9000):
+            assert compact.w0(bs, ctx) == table.w0(bs, ctx)
+            assert compact.w0_break_even(bs, ctx) == table.w0_break_even(bs, ctx)
+    plain = dataclasses.replace(table, break_even=())
+    assert compact_w_table(plain, 16) == WTable(
         step=1024, rows=((8, (0, 0, 8)), (64, (0,)))
     )
     # Without W=0 logs (or too few rounds) no entry is W=0.
@@ -333,6 +359,8 @@ def test_build_prices_w0_at_every_batch_size_graphed_or_eager() -> None:
     assert report[16][0][0] == (1.0, 12.0, round(1000 * 16 / 12.0, 1))
     assert report[256][0][0] == (1.0, 9.5, round(1000 * 256 / 9.5, 1))
     assert table.w0_from == 96 and not table.w0(95, 0)
+    # Break-even ALs against row 16's width 8 (30 ms).
+    assert table.break_even == ((96, (3.333, 3.333)), (256, (3.158, 3.158)))
     # An eager W=0 round dearer than drafting at 256 (10.5 ms) leaves the
     # bucket W=0 from no batch size: no entry is W=0.
     accept[256] = _w0_logs(256, 10.5)
@@ -507,6 +535,8 @@ def test_build_cli_prices_w0_past_the_capture_size(tmp_path, monkeypatch) -> Non
     offline_w.main(["build", "--run-dir", str(run), "--accept-log", *logs])
     written = json.loads((run / run_dir_w_table(16)).read_text())
     assert written["caps"] == {"16": [8], "128": [0]}
+    # Against row 16's width 8: 30 ms / 9 ms.
+    assert written["break_even"] == {"128": [3.333]}
     assert written["meta"]["full_window_batch_sizes"] == []
 
 
