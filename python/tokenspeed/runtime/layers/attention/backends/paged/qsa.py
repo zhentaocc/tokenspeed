@@ -229,9 +229,15 @@ class QSAAttnBackend(MHAAttnBackend):
         )
 
     def tree_support(self) -> TreeSupport:
-        # The sparse layers do not read the tree mask; keep the base blockers
-        # instead of the MHA tree cascade.
-        return PagedAttentionBackend.tree_support(self)
+        # Layers without a selection verify through the MHA tree cascade. The
+        # sparse layers do not read the tree mask: they attend causally, which
+        # is a chain's mask but not a branching tree's. No sparse lane path.
+        return TreeSupport(
+            verify_blocker=super().tree_support().verify_blocker,
+            draft_blocker=PagedAttentionBackend.tree_support(self).draft_blocker,
+            branch_verify_blocker=f"{type(self).__name__}'s sparse layers do not "
+            "read the tree mask",
+        )
 
     def reads_fp8_kv_scales(self, layer: PagedAttention) -> bool:
         # The sparse kernel reads an FP8 cache at unit scale.

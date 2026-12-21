@@ -106,23 +106,30 @@ def resolve_cuda_graph_support(*backends) -> CudaGraphSupport:
 
 @dataclass(frozen=True)
 class TreeSupport:
-    """One backend node's draft-tree capability (--speculative-eagle-topk > 1).
+    """One backend node's draft-tree capability (--speculative-eagle-topk > 1,
+    or an EAGLE-Harness chain, which runs on the draft-tree path).
 
     Each field is ``None`` when this node can take part, otherwise the reason
-    it cannot. A node answers for itself only; ``resolve_tree_support`` walks
-    ``child_backends()`` so a composite never has to forward the question.
+    it cannot. ``branch_verify_blocker`` refuses only branching trees: the node
+    verifies a one-child tree (a chain), whose mask is causal and whose
+    accepted path is a window prefix. A node answers for itself only;
+    ``resolve_tree_support`` walks ``child_backends()`` so a composite never
+    has to forward the question.
     """
 
     verify_blocker: str | None
     draft_blocker: str | None
+    branch_verify_blocker: str | None = None
 
 
-def resolve_tree_support(verify_root, draft_root) -> None:
-    """Refuse draft trees unless every node under both roots supports its part.
+def resolve_tree_support(verify_root, draft_root, *, branching: bool) -> None:
+    """Refuse the draft-tree path unless every node under both roots supports its part.
 
     Args:
         verify_root: The target's attention backend; every node must verify trees.
         draft_root: The drafter's attention backend; every node must draft trees.
+        branching: Whether the trees branch (top-k above 1). A chain skips the
+            nodes' ``branch_verify_blocker``.
 
     Raises:
         NotImplementedError: Listing every blocking node and its reason.
@@ -133,14 +140,20 @@ def resolve_tree_support(verify_root, draft_root) -> None:
         while stack:
             backend = stack.pop()
             support = backend.tree_support()
-            blocker = (
-                support.verify_blocker if part == "verify" else support.draft_blocker
-            )
-            if blocker is not None:
-                blockers.append(f"{part}: {blocker}")
+            if part == "verify":
+                reasons = (support.verify_blocker,)
+                if branching:
+                    reasons += (support.branch_verify_blocker,)
+            else:
+                reasons = (support.draft_blocker,)
+            blockers.extend(f"{part}: {r}" for r in reasons if r is not None)
             stack.extend(backend.child_backends())
     if blockers:
+        what = (
+            "draft trees (--speculative-eagle-topk > 1)"
+            if branching
+            else "draft-tree chains (EAGLE-Harness --speculative-eagle-topk 1)"
+        )
         raise NotImplementedError(
-            "draft trees (--speculative-eagle-topk > 1) are not supported here: "
-            + "; ".join(blockers)
+            f"{what} are not supported here: " + "; ".join(blockers)
         )
