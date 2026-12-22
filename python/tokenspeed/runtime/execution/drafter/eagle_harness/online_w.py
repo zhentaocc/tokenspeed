@@ -33,8 +33,11 @@ over the batch's verify graph widths. The device policy still decides each
 round's depth and ``verify_num`` (at most ``C``) as EAGLE-4 does; ``D_C`` and
 ``mix_C`` (the verify graph widths its rounds land on) are what the rounds at
 ``C`` did (the measured rounds' before any ran). ``AL(C)``, the accepted
-tokens per request (the root included), is an EMA (weight ``alpha`` per
-round) of each round's batch mean:
+tokens per request (the root included), is an EMA of each round's batch
+mean, weighted per request: a round of ``bs`` requests weighs
+``1 - (1 - alpha) ** (bs / full_bs)``, ``alpha`` from ``full_bs`` requests on
+(one request's accepted length is too noisy to move the estimate by
+``alpha``: at batch 1 that switched caps every few dozen rounds):
 
 - at the cap a round ran: its accepted lengths;
 - below it: the accepted nodes within each tree's first ``C`` ranks (a
@@ -83,7 +86,9 @@ class OnlineVerifyWidth:
             order.
         caps_of: A key's caps (its verify graph widths).
         w0: Whether a key's forwards can run W=0 rounds.
-        alpha: An accepted length's EMA weight per round.
+        alpha: An accepted length's EMA weight per round of ``full_bs`` or
+            more requests (and per round for the depths and widths).
+        full_bs: The requests a round needs for the full ``alpha``.
         hysteresis: The rate gain a switch needs.
         dwell: Rounds between switches.
         probe_rounds: Rounds a probe of the widest cap runs.
@@ -99,6 +104,7 @@ class OnlineVerifyWidth:
         caps_of: Callable[[int], Sequence[int]],
         w0: Callable[[int], bool],
         alpha: float = 0.3,
+        full_bs: int = 16,
         hysteresis: float = 0.02,
         dwell: int = 8,
         probe_rounds: int = 4,
@@ -111,6 +117,7 @@ class OnlineVerifyWidth:
         self._caps_of = caps_of
         self._w0 = w0
         self.alpha = alpha
+        self.full_bs = full_bs
         self.hysteresis = hysteresis
         self.dwell = dwell
         self.probe_rounds = probe_rounds
@@ -291,7 +298,7 @@ class OnlineVerifyWidth:
         their first ``caps[i]`` ranks, summed over the batch."""
         if cap <= 0 or bs <= 0 or cap not in self._index:
             return
-        a = self.alpha
+        a = 1.0 - (1.0 - self.alpha) ** min(bs / self.full_bs, 1.0)
         cf = self.costs.cf
         narrower = None
         for i, c in enumerate(self.caps):

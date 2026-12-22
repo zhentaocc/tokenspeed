@@ -389,12 +389,14 @@ rate(C) = AL(C) / (F(C, ctx) + D_C * dep(ctx))      rate(W=0) = 1 / F_1(ctx)
 ```
 
 - `AL(C)`: the accepted tokens per request (the root included) of rounds
-  at `C`, an exponential moving average (weight 0.3) of each verify's batch
-  mean, every round counted. Narrower caps learn from the same verifies:
-  a tree puts its nodes in rank order, so a request's accepted nodes within
-  its first `C'` ranks are what a cap `C'` would have accepted (times the
-  round pass's measured ratio for trees drafted for `C'` alone). A wider
-  cap is credited at least a narrower one's estimate.
+  at `C`, an exponential moving average of each verify's batch mean, every
+  round counted, weighted per request (0.3 for a round of 16 or more
+  requests, `1 - 0.7 ** (bs / 16)` below). Narrower caps learn from the
+  same verifies: a tree puts its nodes in rank order, so a request's
+  accepted nodes within its first `C'` ranks are what a cap `C'` would have
+  accepted (times the round pass's measured ratio for trees drafted for
+  `C'` alone). A wider cap's estimate is the running cap's times the gains
+  (at least 1) between them as they last ran.
 - `F(C, ctx)` and `D_C`: the verify widths and depths the device policy's
   rounds at `C` ran (it still decides each round's depth and verify width
   within `C`), as the round pass measured them before any did.
@@ -406,9 +408,8 @@ rate(C) = AL(C) / (F(C, ctx) + D_C * dep(ctx))      rate(W=0) = 1 / F_1(ctx)
   prefill do not count.
 
 The acceptance counts and context lengths come back from the decode graph a
-round late, read
-once the next forward has waited for that round anyway; the decisions are
-host arithmetic, identical on every TP rank. Round stats
+round late, read once the next forward has waited for that round anyway;
+the decisions are host arithmetic, identical on every TP rank. Round stats
 (`TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=N`) add the running cap, `AL` per cap,
 the rounds per cap, switches and probes. Where the run directory holds no
 round costs, or the rounds verify the full window only (see above), the

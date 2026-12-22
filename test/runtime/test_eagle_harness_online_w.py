@@ -262,7 +262,7 @@ def test_online_estimates_a_wider_cap_at_least_a_narrower_one() -> None:
 
 
 def test_online_scales_a_wider_cap_with_the_running_one() -> None:
-    ctrl = _controller()
+    ctrl = _controller(full_bs=10)
     # At 16: 4 accepts 2.0 (2.25 with cf), 8 3.0, 16 4.0: gains 4/3, 4/3.
     ctrl.observe(16, 10, [20, 30, 40])
     assert ctrl.gain[8] == pytest.approx(3.0 / 2.25)
@@ -277,6 +277,19 @@ def test_online_scales_a_wider_cap_with_the_running_one() -> None:
     # W=0 runs nothing: the estimates as last seen.
     ctrl.cur = 0
     assert ctrl.estimate(16) == pytest.approx(4.0)
+
+
+def test_online_weighs_a_round_by_its_requests() -> None:
+    ctrl = _controller(alpha=0.3, full_bs=16)
+    ctrl.observe(16, 16, [32, 48, 64])
+    # One request moves the estimate by 1 - 0.7 ** (1 / 16), 16 or more by 0.3.
+    ctrl.observe(16, 1, [3, 5, 8])
+    a = 1 - 0.7 ** (1 / 16)
+    assert ctrl.estimate(16) == pytest.approx(4.0 + a * (8.0 - 4.0))
+    ctrl = _controller(alpha=0.3, full_bs=16)
+    ctrl.observe(16, 16, [32, 48, 64])
+    ctrl.observe(16, 64, [64 * 3, 64 * 5, 64 * 8])
+    assert ctrl.estimate(16) == pytest.approx(4.0 + 0.3 * (8.0 - 4.0))
 
 
 def test_sweep_runs_every_cap_in_blocks() -> None:
