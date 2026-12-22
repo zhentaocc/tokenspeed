@@ -1138,20 +1138,23 @@ class EagleHarness(Eagle4):
         online, counts = self._online, self._accept_counts
         # Read before this round's copy queues: every rank learns the same.
         for meta, sums, ctx in counts.harvest():
-            online.observe(meta["cap"], meta["bs"], sums)
             self._served_ctx = ctx
+            if meta["cap"] == 0:
+                continue
+            online.observe(meta["cap"], meta["bs"], sums)
             if self._round_timer is not None:
                 self._round_timer.accepted({**meta, "sums": sums})
-        if self._verify_clean and num_extends == 0 and self._tree_cap > 0:
+        # A W=0 round's verify (the roots alone) accepts nothing to learn
+        # from, but its copy keeps the context current: a batch at W=0 for
+        # long leaves it when its context has grown past W=0's range.
+        if num_extends == 0 and (self._verify_clean or self._tree_cap == 0):
             counts.enqueue(
                 bs,
                 {"cap": self._tree_cap, "bs": bs},
                 self.input_buffers.seq_lens_buf,
             )
         self._verify_clean = False
-        # The round costs' context: the device's (a decode round late; the
-        # host's counts the pages reserved for the max new tokens too).
-        est, ctx_len = ctx_len, self._served_ctx or ctx_len
+        est, ctx_len = ctx_len, self._online_ctx(ctx_len)
         key = graph_bs if graph_bs is not None else joined
         graph = graph_bs is not None
         if kv_only:
@@ -1181,6 +1184,13 @@ class EagleHarness(Eagle4):
                 cap=cap,
             )
         return cap == 0
+
+    def _online_ctx(self, ctx_len: int) -> int:
+        """The online caps' context for a round whose host estimate is
+        ``ctx_len``: the round costs' context, the device's (a decode round
+        late; the host's counts the pages reserved for the max new tokens
+        too)."""
+        return self._served_ctx or ctx_len
 
     def _skip_round(self, bs: int, ctx_len: int) -> bool:
         """Whether a round of ``bs`` requests is a W=0 round: the table's
@@ -1436,11 +1446,14 @@ class EagleHarness(Eagle4):
 
     def _stays_w0(self, bs: int, padded_bs: int) -> bool:
         """Whether a W=0 round's batch drafts K/V only again: the table's
-        entry for its context is still W=0, or the online caps keep it."""
+        entry for its context is still W=0, or the online caps keep it (the
+        plan ``_online_round`` makes next: else a batch the caps keep at W=0
+        verifies its roots on the next width every round)."""
         ctx_len = self.input_buffers.mean_context_len
         if self._online is not None:
             graph = padded_bs in self._graph_floors
-            return self._online.plan(padded_bs if graph else bs, graph, ctx_len) == 0
+            key = padded_bs if graph else bs
+            return self._online.plan(key, graph, self._online_ctx(ctx_len)) == 0
         return self._skip_round(bs, ctx_len)
 
     def _last_verify_num(self) -> int:

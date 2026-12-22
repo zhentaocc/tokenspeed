@@ -405,7 +405,9 @@ class AcceptCounts:
     The same copy carries the batch's context lengths (``seq_lens``): the
     round costs' context. The host's estimate
     (``InputBuffers.mean_context_len``) counts the pages a request holds,
-    which include the ones reserved for its max new tokens."""
+    which include the ones reserved for its max new tokens. A W=0 round's
+    copy (cap 0: the roots alone, nothing to learn) carries the context
+    only."""
 
     def __init__(self, caps: Sequence[int], window: int, max_bs: int, device) -> None:
         self.window = window

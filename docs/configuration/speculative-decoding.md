@@ -416,8 +416,10 @@ rate(C) = AL(C) / (F(C, ctx) + D_C * dep(ctx))      rate(W=0) = 1 / F_1(ctx)
   prefill do not count.
 
 The acceptance counts and context lengths come back from the decode graph a
-round late, read once the next forward has waited for that round anyway;
-the decisions are host arithmetic, identical on every TP rank. Round stats
+round late (a W=0 round's, of the roots alone, bring the context only), read
+when the next round opens, behind its queued forward: a drafting round's
+forward has waited for that round anyway. The decisions are host
+arithmetic, identical on every TP rank. Round stats
 (`TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=N`) add the running cap, `AL` per cap,
 the rounds per cap, switches and probes. Where the run directory holds no
 round costs, or the rounds verify the full window only (see above), the

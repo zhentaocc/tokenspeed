@@ -1294,6 +1294,63 @@ def test_w0_rounds_follow_the_batchs_context(tmp_path, graphs) -> None:
     drafter.set_decode_graph_query_extent(None)
 
 
+@torch.inference_mode()
+def test_online_w0_rounds_verify_at_the_context_the_caps_plan(tmp_path) -> None:
+    """Online caps plan a round at the device's context (read back with the
+    acceptance counts), which a W=0 round's next verify width repeats: a
+    batch the caps keep at W=0 there verifies its roots on one row though
+    the host's estimate (which counts the pages reserved for the max new
+    tokens) is past W=0's range. A W=0 round's copy brings its context alone
+    (nothing to learn), so a batch at W=0 for long tracks its growth."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    drafter = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE).drafter
+    plans, learned, queued, device = [], [], [], {"ctx": 0}
+
+    class _Caps:
+        """W=0 below 1024 tokens of context, else the full window."""
+
+        def plan(self, key: int, graph: bool, ctx_len: int) -> int:
+            plans.append((key, graph, ctx_len))
+            return 0 if ctx_len < 1024 else NODES
+
+        def observe(self, cap: int, bs: int, sums: list[int]) -> None:
+            learned.append(cap)
+
+        def start_round(self, cap: int) -> None:
+            pass
+
+    class _Counts:
+        def harvest(self) -> list[tuple[dict, list[int], int]]:
+            out = [(meta, [1], ctx) for meta, ctx in queued]
+            queued.clear()
+            return out
+
+        def enqueue(self, bs: int, meta: dict, seq_lens: torch.Tensor) -> None:
+            queued.append((meta, device["ctx"]))
+
+    drafter._online, drafter._accept_counts = _Caps(), _Counts()
+    drafter._tree_cap, drafter._served_ctx = 0, 500
+    drafter.input_buffers.mean_context_len = 3000
+    # The W=0 roots' verify, at the caps' context, stays one row.
+    assert drafter._stays_w0(2, 2)
+    assert plans == [(2, False, 500)]
+    for ctx_len in (600, 1100):
+        # The roots' verify ran at ctx_len; the round it opens is W=0 (its
+        # one-row verify drafted K/V only) and queues the context alone.
+        device["ctx"] = ctx_len
+        assert drafter._online_round(2, None, 0, 2, 3000, kv_only=True)
+        assert len(queued) == 1 and queued[0][0]["cap"] == 0
+    assert not learned and drafter._served_ctx == 600
+    # The next round reads 1100 tokens, past W=0's range: the roots verify
+    # on the next width up and draft.
+    device["ctx"] = 1100
+    drafter._online_round(2, None, 0, 2, 3000, kv_only=True)
+    assert not learned and drafter._served_ctx == 1100
+    assert not drafter._stays_w0(2, 2) and plans[-1] == (2, False, 1100)
+
+
 @needs_host_chain
 @pytest.mark.parametrize("graphs", [False, True])
 @torch.inference_mode()
