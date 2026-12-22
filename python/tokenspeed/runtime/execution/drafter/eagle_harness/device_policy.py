@@ -818,6 +818,8 @@ class DevicePolicy:
             verify_cap = [max(row) for row in w_caps]
             if all(min(row) == max(row) for row in w_caps):
                 w_caps = None
+        # A verify width table caps some batch size (set_verify_cap refuses).
+        self._caps_vary_table = w_table is not None
         self.w_table_buckets = len(w_caps[0]) if w_caps else 0
         self.w_table_step = w_table.step if w_caps else 1
         # Whether some batch size is capped at some context: each round then
@@ -929,6 +931,36 @@ class DevicePolicy:
             self._state[_BENCH_BATCH_SIZE].fill_(benchmark_batch_size)
             self._benchmark_pending = False
         self._rounds += 1
+
+    def set_verify_cap(self, cap: int) -> None:
+        """Cap every batch size's tree rounds at ``cap`` verified nodes from
+        the next ``begin_round`` on (the online verify width, ``online_w``;
+        no verify width table): enqueued on the current stream, on change
+        only. A narrower cap clamps the verify history, which sizes the
+        draft budgets, to it; a wider one restarts it at the cap, as a capped
+        batch size starts.
+
+        Raises:
+            ValueError: A chain, a round that publishes no ``verify_num``, or
+                a verify width table that caps the rounds already.
+        """
+        if self.chain or not self.publishes_verify_num or self._caps_vary_table:
+            raise ValueError(
+                "EAGLE-Harness online verify caps need host-launched tree "
+                "rounds without a verify width table"
+            )
+        cap = min(max(cap, 1), self.verify_num_limit)
+        current = self.verify_cap[1]
+        if cap == current:
+            return
+        entry = cap if cap < self.verify_num_limit else 0
+        self._tables.batch_table[:, _TABLE_WIDTH_COL].fill_(entry)
+        self._verify_cap.fill_(cap)
+        if cap < current:
+            self._hist.clamp_(max=cap)
+        else:
+            self._hist.fill_(cap)
+        self.verify_cap = [cap] * len(self.verify_cap)
 
     def _benchmark_batch_size(self) -> int:
         if not os.path.exists(self.benchmark_config):

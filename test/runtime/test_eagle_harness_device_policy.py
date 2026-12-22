@@ -633,6 +633,49 @@ def test_verify_cap_bounds_the_verify_floor(tmp_path) -> None:
     assert step(1).past_verify_num == s.verify
 
 
+@pytest.mark.skipif(
+    not current_platform().is_amd,
+    reason="the verify cap bounds the verify floor in the Triton policy build (AMD)",
+)
+def test_set_verify_cap_caps_every_batch_size(tmp_path) -> None:
+    """The online verify width's cap (set_verify_cap, no table) caps every
+    batch size's next rounds and their verify history; a wider cap restarts
+    the history at it. A table's policy refuses it."""
+    s = _HIGH
+    _write_cost_dir(
+        str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
+    )
+    cost_data = load_cost_data(str(tmp_path / "cost"))
+    policy = _policy(cost_data, topk=s.topk, depth=s.depth, verify=s.verify)
+    device = _DeviceDrafter(policy, 8)
+    rounds = iter(_rounds(12, 8, s.topk, s.depth, s.verify, s.max_count))
+
+    def step(bs: int) -> _Outcome:
+        cache_len, deltas, _, scores = next(rounds)
+        top = torch.tensor([scores] * bs)
+        device.load(_Round(bs, cache_len * bs, False, torch.tensor(deltas), top))
+        device.step()
+        outcome = device.outcome()
+        _assert_round(policy, outcome)
+        return outcome
+
+    assert step(2).past_verify_num == s.verify
+    policy.set_verify_cap(4)
+    assert policy.verify_cap[1:3] == [4, 4]
+    for bs in (1, 2, 4):
+        outcome = step(bs)
+        assert outcome.past_verify_num == 4 and outcome.verify_num <= 4
+        assert max(outcome.work_sizes) <= 4
+    policy.set_verify_cap(s.verify)
+    assert step(1).past_verify_num == s.verify
+    table = parse_w_table('{"step": 1024, "caps": {"2": [4]}}')
+    tabled = _policy(
+        cost_data, topk=s.topk, depth=s.depth, verify=s.verify, w_table=table
+    )
+    with pytest.raises(ValueError):
+        tabled.set_verify_cap(4)
+
+
 def test_device_chained_rounds_ignore_the_w_table(tmp_path, caplog) -> None:
     """Device-chained tree rounds (CUDA) never publish their verify_num, so
     they verify the full window: a verify width table leaves their caps,

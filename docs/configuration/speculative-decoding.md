@@ -184,7 +184,8 @@ Verify CAP matrix): caps per (live batch size, mean cached length bucket),
 `{"step": 1024, "caps": {"BS": [W_0, W_1, ...]}}`. A batch reads the row of
 the largest `BS` not above it (no cap below the first row) and the entry of
 its mean cached length `// step` (the last one for longer contexts). The
-table is built offline; there is no online tuning.
+table is built offline; `TOKENSPEED_EAGLE_HARNESS_W_POLICY=online` picks the
+caps while serving instead ([Online verify width](#online-verify-width)).
 
 An entry of 0 is W=0: rounds of that batch size and context draft nothing
 and each request verifies its root alone (plain decode, one token per
@@ -341,6 +342,72 @@ drafts, and the entry reads as the nearest lower row's entry. Sampled trees take
 W=0 rounds as greedy ones do: a root alone has no draft token to accept, so
 its verify samples the root's token from the target's distribution, as a
 plain decode does.
+
+### Online verify width
+
+`TOKENSPEED_EAGLE_HARNESS_W_POLICY=online` caps each tree round's verify
+width while serving, from the acceptance its rounds just reached, with no
+acceptance calibration and no table (`table`, the default, runs the table
+above). It needs a cost directory's round costs, which `measure_run`'s round
+pass measures on an exec-mode-0 engine of the served configuration (same
+graphs, capture size, attention and sampling backends), after the cost data
+or into a run directory that holds it:
+
+```bash
+python -m tokenspeed.runtime.execution.drafter.eagle_harness.measure_run \
+    --model TARGET --draft-model DRAFT --run-dir RUN --tp-size 1 \
+    --attention-backend mha --kv-cache-dtype auto \
+    --compute-intensity high_intensity --topk 4 --num-steps 12 \
+    --num-draft-tokens 16 --max-bs 256 --mamba-ssm-dtype float32 \
+    --max-cudagraph-capture-size 256 --gpu-memory-utilization 0.85 --pass round
+```
+
+The round pass serves each decode graph's batch size (then the cost batch
+sizes past the capture size, which decode eagerly) at prompt lengths of 256
+to 7552 tokens (`--round-contexts`), with every verify cap in turn
+(`TOKENSPEED_EAGLE_HARNESS_W_POLICY=sweep`, W=0 included), times each round
+on the GPU, and fits `RUN/cost/round_costs.json`: per batch, a round of
+verify graph width `w` that drafts `D` depths at mean context `ctx` takes
+`F_w(ctx) + D * dep(ctx)`, each term linear in `ctx`. `F_w` holds the whole
+cycle but the depths (the verify, the draft's first step, the sampler, the
+copies, the host's gap); a W=0 round costs `F_1`. Serving's own rounds are
+what it times: per-stage microbenchmarks miss the cycle's fixed part and
+price a draft depth's attention too steeply at long contexts. Measure it per
+(target, draft, GPU, draft shape, capture size); `--round-batch-sizes`
+splits a run across GPUs (into copies of `RUN`, merged by writing each
+copy's fit into the same file).
+
+Before each drafting round the host picks the cap `C` maximizing accepted
+tokens per millisecond over the batch's verify graph widths and W=0:
+
+```text
+rate(C) = AL(C) / (F(C, ctx) + D_C * dep(ctx))      rate(W=0) = 1 / F_1(ctx)
+```
+
+- `AL(C)`: the accepted tokens per request (the root included) of rounds
+  at `C`, an exponential moving average (weight 0.3) of each verify's batch
+  mean, every round counted. Narrower caps learn from the same verifies:
+  a tree puts its nodes in rank order, so a request's accepted nodes within
+  its first `C'` ranks are what a cap `C'` would have accepted (times the
+  round pass's measured ratio for trees drafted for `C'` alone). A wider
+  cap is credited at least a narrower one's estimate.
+- `F(C, ctx)` and `D_C`: the verify widths and depths the device policy's
+  rounds at `C` ran (it still decides each round's depth and verify width
+  within `C`), as the round pass measured them before any did.
+- A switch needs a 2% gain and 8 rounds since the last one. Since narrower
+  rounds learn nothing about wider ones, the widest cap runs a few rounds
+  now and then (64 rounds after a switch, the interval doubling to 1024
+  while it changes nothing, and back to 64 when the acceptance drifts).
+- Rounds that verify trees of other caps (a request joining, W=0 roots) or
+  prefill do not count.
+
+The acceptance counts come back from the decode graph a round late, read
+once the next forward has waited for that round anyway; the decisions are
+host arithmetic, identical on every TP rank. Round stats
+(`TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=N`) add the running cap, `AL` per cap,
+the rounds per cap, switches and probes. Where the run directory holds no
+round costs, or the rounds verify the full window only (see above), the
+server warns and runs the table.
 
 ## Draft-prob rejection sampling
 

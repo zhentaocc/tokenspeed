@@ -364,6 +364,11 @@ class Envs:
     # EAGLE-Harness acceptance curves per verify width, logged with the round stats (0: off).
     # On, the drafter runs no verify width table unless TOKENSPEED_EAGLE_HARNESS_W_TABLE is set.
     TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS = EnvInt(0)
+    # EAGLE-Harness tree rounds' verify width caps: "table" (the verify width table
+    # above), "online" (chosen while serving from the accepted lengths and the cost
+    # directory's round_costs.json, eagle_harness/online_w.py; no table), or
+    # "sweep" (every cap in turn, timed: measure_run's round pass).
+    TOKENSPEED_EAGLE_HARNESS_W_POLICY = EnvStr("table")
     TOKENSPEED_PROFILER_DIR = EnvStr("/tmp")
     # torch.cuda sync-debug mode, always armed once serving starts (after
     # capture and tuning, which synchronize legitimately): "warn" reports

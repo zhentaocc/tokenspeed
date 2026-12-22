@@ -43,6 +43,16 @@ the one-row root decode an EAGLE-Harness W=0 round verifies with
 ``offline_w`` prices W=0 rounds' context cost from. A batch whose averages
 do not converge is measured again (three retries).
 
+The round pass (``--pass round``; ``all`` runs both) then serves on an
+exec-mode-0 engine of serving's configuration (same graphs, attention and
+sampling backends) with ``TOKENSPEED_EAGLE_HARNESS_W_POLICY=sweep``, which
+runs every verify cap in turn (W=0 too) and times each round on the GPU:
+for each batch size (every decode graph's, then the cost batch sizes past
+them, which decode eagerly) and prompt length, that many requests of fresh
+tokens. The rounds' fit (:func:`round_costs.fit_round_costs`) goes to
+``cost/round_costs.json``, which the online verify width
+(``TOKENSPEED_EAGLE_HARNESS_W_POLICY=online``) prices each cap with.
+
 Serving reads the run directory as its ``--speculative-data-path``, with the
 same draft shape, TP size, attention backends, KV-cache dtype and state dtype.
 """
@@ -83,6 +93,11 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
     draft_widths,
     verify_widths,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.round_costs import (
+    fit_round_costs,
+    read_round_samples,
+    write_round_costs,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (
     keep_full_window,
@@ -539,6 +554,91 @@ def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) ->
     return all(rates)
 
 
+def round_batch_sizes(args: argparse.Namespace) -> list[int]:
+    """The round pass's batch sizes: ``--round-batch-sizes``, else every
+    decode graph's padded batch (the cost batch sizes when the capture size
+    is the server's default) and the cost batch sizes past the graphs."""
+    if args.round_batch_sizes:
+        sizes = [int(bs) for bs in args.round_batch_sizes.split(",")]
+    elif args.max_cudagraph_capture_size is None:
+        sizes = list(COST_BATCH_SIZES)
+    else:
+        from tokenspeed.runtime.execution.forward_step import (
+            DecodeLadderArgs,
+            get_batch_sizes_to_capture,
+        )
+
+        capture = args.max_cudagraph_capture_size
+        ladder = get_batch_sizes_to_capture(
+            DecodeLadderArgs(
+                cudagraph_capture_sizes=None,
+                max_num_seqs=args.max_bs,
+                data_parallel_size=1,
+                disable_cuda_graph_padding=False,
+                max_cudagraph_capture_size=capture,
+            )
+        )
+        sizes = ladder + [bs for bs in COST_BATCH_SIZES if bs > max(ladder)]
+    return sorted({bs for bs in sizes if args.start_bs <= bs <= args.max_bs})
+
+
+def measure_rounds(args: argparse.Namespace, input_ids: list[int]) -> str:
+    """The round pass (see the module): serve each batch size at each prompt
+    length on a sweeping exec-mode-0 engine, then fit its rounds into
+    ``cost/round_costs.json``; returns its path."""
+    from tokenspeed.runtime.entrypoints.wire_driver import WireDriver, generate_request
+
+    contexts = [int(c) for c in args.round_contexts.split(",")]
+    new_tokens = args.round_new_tokens
+    sample_dir = os.path.join(args.run_dir, "test", "round")
+    if os.path.isdir(sample_dir):
+        for name in os.listdir(sample_dir):
+            if name.startswith("samples_") and name.endswith(".jsonl"):
+                os.remove(os.path.join(sample_dir, name))
+    max_model_len = max(contexts) + new_tokens + 4 * args.num_draft_tokens
+    # Each request's prompt starts at its own token of the repeated text, so
+    # the batch's trees (and their verify widths) differ as a served batch's.
+    reps = -(-max(contexts) // max(len(input_ids), 1)) + 1
+    tokens = input_ids * reps
+    engine = WireDriver(
+        engine_argv(args, max_model_len, exec_mode=0) + ["--disable-prefix-caching"],
+        num_engines=1,
+        routing="round_robin",
+        startup_timeout_s=3600,
+        env={"TOKENSPEED_EAGLE_HARNESS_W_POLICY": "sweep"},
+    )
+    try:
+        for batch_size in round_batch_sizes(args):
+            for context in contexts:
+                if batch_size * (context + new_tokens) > args.round_token_budget:
+                    continue
+                params = {
+                    "temperature": 0.0,
+                    "max_new_tokens": new_tokens,
+                    "ignore_eos": True,
+                }
+                starts = [i % len(input_ids) for i in range(batch_size)]
+                engine.generate(
+                    [generate_request(tokens[s : s + context], params) for s in starts]
+                )
+                print(
+                    f"[measure] rounds: batch {batch_size}, context {context}",
+                    flush=True,
+                )
+    finally:
+        engine.shutdown()
+    paths = sorted(
+        os.path.join(sample_dir, name)
+        for name in os.listdir(sample_dir)
+        if name.startswith("samples_")
+    )
+    fitted = fit_round_costs(read_round_samples(paths))
+    path = write_round_costs(os.path.join(args.run_dir, "cost"), fitted)
+    keys = {kind: sorted(int(k) for k in fitted[kind]) for kind in ("graph", "eager")}
+    print(f"[measure] rounds: wrote {path} {keys}", flush=True)
+    return path
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """measure_run's command line, checked against the measured shapes."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -609,6 +709,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--context-step", type=int, default=64)
     parser.add_argument("--context-stop", type=int, default=8192)
     parser.add_argument(
+        "--pass",
+        dest="passes",
+        default="all",
+        choices=["all", "model", "round"],
+        help="model: the cost data (cost/bs_<n>); round: the round costs "
+        "(cost/round_costs.json, on that cost data); all: both",
+    )
+    parser.add_argument(
+        "--round-batch-sizes",
+        default="",
+        help="the round pass's batch sizes, comma-separated (default: every "
+        "decode graph's, then the cost batch sizes past them)",
+    )
+    parser.add_argument(
+        "--round-contexts",
+        default="256,2048,4096,7552",
+        help="the round pass's prompt lengths, comma-separated",
+    )
+    parser.add_argument("--round-new-tokens", type=int, default=512)
+    parser.add_argument(
+        "--round-token-budget",
+        type=int,
+        default=1 << 21,
+        help="skip a round pass batch whose tokens (batch size times prompt "
+        "and new tokens) exceed this",
+    )
+    parser.add_argument(
         "--fast",
         action="store_true",
         help="fewer attention repetitions and context points, checked against "
@@ -627,9 +754,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def engine_argv(args: argparse.Namespace, max_model_len: int) -> list[str]:
-    """The exec-mode-2 engine's command line: serving's draft shape, TP size,
-    attention backend, sampling backend, KV-cache and state dtypes."""
+def engine_argv(
+    args: argparse.Namespace, max_model_len: int, exec_mode: int = 2
+) -> list[str]:
+    """The measuring engine's command line (exec mode 2; the round pass's
+    0): serving's draft shape, TP size, attention backend, sampling
+    backend, KV-cache and state dtypes."""
     return [
         "--model", args.model, "--attn-tp-size", str(args.tp_size),
         "--dtype", "bfloat16", "--max-model-len", str(max_model_len),
@@ -641,7 +771,7 @@ def engine_argv(args: argparse.Namespace, max_model_len: int) -> list[str]:
         "--speculative-eagle-topk", str(args.topk),
         "--speculative-num-steps", str(args.num_steps),
         "--speculative-num-draft-tokens", str(args.num_draft_tokens),
-        "--speculative-exec-mode", "2", "--speculative-data-path", args.run_dir,
+        "--speculative-exec-mode", str(exec_mode), "--speculative-data-path", args.run_dir,
         "--speculative-compute-intensity", args.compute_intensity,
         "--log-level", "warning", "--mamba-ssm-dtype", args.mamba_ssm_dtype,
         "--gpu-memory-utilization", str(args.gpu_memory_utilization),
@@ -658,7 +788,6 @@ def main(argv: list[str] | None = None) -> None:
     from transformers import AutoConfig, AutoTokenizer
 
     from tokenspeed.runtime.configs.model_config import get_hf_text_config
-    from tokenspeed.runtime.entrypoints.wire_driver import WireDriver
     from tokenspeed.runtime.utils.hf_transformers_utils import get_config
 
     # Read as serving does: a multimodal checkpoint's config class may not load without remote code.
@@ -666,6 +795,16 @@ def main(argv: list[str] | None = None) -> None:
     draft_cfg = AutoConfig.from_pretrained(args.draft_model, trust_remote_code=True)
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     input_ids = list(tokenizer(_PROMPT, add_special_tokens=False)["input_ids"])
+    if args.passes in ("all", "model"):
+        measure_models(args, input_ids, target_cfg, draft_cfg)
+    if args.passes in ("all", "round"):
+        measure_rounds(args, input_ids)
+
+
+def measure_models(args, input_ids, target_cfg, draft_cfg) -> None:
+    """The cost data: every batch size on an exec-mode-2 engine."""
+    from tokenspeed.runtime.entrypoints.wire_driver import WireDriver
+
     max_model_len = max(
         4096, len(input_ids) + _MAX_NEW_TOKENS + 2 * args.num_draft_tokens
     )
