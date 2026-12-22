@@ -804,8 +804,9 @@ class EagleHarness(Eagle4):
     @override
     def reads_mean_context_len(self) -> bool:
         """W=0 rounds read the table's entry for the batch's mean context
-        length (``_skip_round``), online caps their round costs at it;
-        nothing else reads the host estimate."""
+        length (``_skip_round``); online caps price rounds at it until the
+        device's context lengths arrive (:class:`AcceptCounts`); nothing
+        else reads the host estimate."""
         return self._w0_from > 0 or self._w_policy != "table"
 
     def _allocate(
