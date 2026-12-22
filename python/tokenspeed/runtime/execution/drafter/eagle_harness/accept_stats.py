@@ -32,7 +32,9 @@ requests of clean rounds (same batch as the round that drafted the tree, no
 prefill; not ranked flat across requests, unless there is only one), the
 actual accepted length at each width ``w <= W`` next to the policy's
 prediction (its ranked scores' prefix sums, which size the verify), and the
-settled rounds' host time (:meth:`AcceptStats.open_round`).
+settled rounds' host time (:meth:`AcceptStats.open_round`). W=0 rounds (the
+root alone) book their host time at width 1 (``bs<B> w1``), which
+``offline_w build`` reads as the W=0 round cost.
 """
 
 from __future__ import annotations
@@ -102,10 +104,12 @@ class AcceptStats:
         # clean too, may book its time.
         self._settled = False
 
-    def open_round(self, bs: int, extends: bool) -> None:
+    def open_round(self, bs: int, extends: bool, skip: bool) -> None:
         """At a round's start (the tree it drafts is verified by the next
         forward); books the last round's host time at its verify width and
-        clears the pending width.
+        clears the pending width. A W=0 round (``skip``) drafts no tree: the
+        next verify forwards its roots alone, at whatever width, so it books
+        its time but no curve.
 
         A round books its time when it is settled: it and the round before it
         are clean (their open and the next at the same batch size, no
@@ -127,7 +131,7 @@ class AcceptStats:
                 t[0] += 1
                 t[1] += now - last[0]
         self._settled = clean
-        self._tree_bs = None if extends else bs
+        self._tree_bs = None if extends or skip else bs
 
     def interrupt(self) -> None:
         """Host work the round's time must not hold ran since its open: a
@@ -151,7 +155,8 @@ class AcceptStats:
         tree's ranked scores, ``flat`` its flat flag. A flat round's scores
         rank the flattened batch, not each request's nodes: it is only
         counted, unless it has one request, whose flattened scores are its
-        own."""
+        own. A W=0 round's verify (the roots alone) has no tree to book
+        (:meth:`open_round`)."""
         width = self._verify_width
         if num_extends > 0 or width is None or self._tree_bs != bs or bs <= 0:
             return

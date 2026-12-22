@@ -80,6 +80,8 @@ def test_native_drafter_query_capacity(bs, width):
         output_layout=ForwardOutputLayout(0, 0, bs, width),
     )
     assert drafter.decode_graph_query_capacities(bs) == (bs * width,)
+    # Even a one-row window verifies no root alone (EAGLE-Harness W=0 rounds).
+    assert not drafter.verifies_roots_alone(bs)
     assert (
         drafter.prepare_decode_graph_token_layout(ctx, actual_bs=bs, padded_bs=bs * 2)
         == bs * 2 * width
@@ -107,6 +109,8 @@ def test_oversized_adaptive_buckets_keep_native_capture(width):
 
     supported = drafter.decode_graph_query_capacities(largest_supported)
     assert supported[0] == largest_supported
+    # Its one-row capacity is an adaptive width, not a W=0 round's root verify.
+    assert not drafter.verifies_roots_alone(largest_supported)
     assert supported[-1] == largest_supported * width
     assert len(supported) > 1
     for bs in [largest_supported + 1, largest_supported * 2]:

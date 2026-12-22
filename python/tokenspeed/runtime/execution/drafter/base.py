@@ -135,7 +135,8 @@ class BaseDrafter:
     def reads_mean_context_len(self) -> bool:
         """Whether the drafter reads the batch's mean cached length on the
         host (``InputBuffers.mean_context_len``), which the input buffers
-        track only for a drafter that does (EAGLE-Harness verify caps)."""
+        track only for a drafter that does (EAGLE-Harness W=0 rounds and
+        verify caps)."""
         return False
 
     # Whether the recorded q is DFlash2's sparse ``RuntimeStates.future_draft_q``
@@ -399,6 +400,11 @@ class BaseDrafter:
     def decode_graph_query_capacities(self, bs: int) -> tuple[int, ...]:
         """Physical target row capacities for one request-capacity bucket."""
         return (bs * self.spec_num_tokens,)
+
+    def verifies_roots_alone(self, bs: int) -> bool:
+        """Whether a decode of padded batch ``bs`` may verify each request's
+        root alone, one row each (EAGLE-Harness W=0 rounds)."""
+        return False
 
     def decode_graph_query_variant_supported(self, variant: str) -> bool:
         """Whether reduced query capacities support this sampler replay variant."""
