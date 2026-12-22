@@ -384,6 +384,37 @@ def test_measure_run_refuses_sampled_rows_past_the_limit_up_front(
     assert len(engines) == 2
 
 
+def test_measure_run_round_pass_serves_at_exec_mode_0(monkeypatch) -> None:
+    """The round pass (``--pass round``) times served rounds: its engine
+    runs exec mode 0 at the cost batch sizes within --start-bs and
+    --max-bs, or the ones --round-batch-sizes names."""
+    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
+    from tokenspeed.runtime.utils.server_args import prepare_server_args
+
+    argv = [
+        "--model", "test/model", "--draft-model", "test/draft", "--run-dir", "/run",
+        "--tp-size", "1", "--attention-backend", "mha", "--kv-cache-dtype", "auto",
+        "--compute-intensity", "high_intensity", "--topk", "4", "--num-steps", "12",
+        "--num-draft-tokens", "16", "--max-bs", "32", "--mamba-ssm-dtype", "float32",
+        "--pass", "round",
+    ]  # fmt: skip
+    rounds = []
+    monkeypatch.setattr(
+        measure_run, "measure_rounds", lambda args, _: rounds.append(args)
+    )
+    # No cost data pass: no exec-mode-2 engine.
+    assert not _measure_run_engines(
+        monkeypatch, argv, argv + ["--round-batch-sizes", "1,4,64"]
+    )
+    args, named = rounds
+    server_args = prepare_server_args(measure_run.engine_argv(args, 4096, exec_mode=0))
+    assert server_args.speculative_exec_mode == 0
+    assert measure_run.round_batch_sizes(args) == [
+        bs for bs in measure_run.COST_BATCH_SIZES if bs <= 32
+    ]
+    assert measure_run.round_batch_sizes(named) == [1, 4]
+
+
 @pytest.mark.parametrize(
     ("gpu_memory_mib", "capture_size"),
     [(192_000, DEFAULT_SPECULATIVE_CAPTURE_SIZE), (16_000, 8)],
