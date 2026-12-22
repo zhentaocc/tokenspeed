@@ -393,7 +393,12 @@ class AcceptCounts:
     precedes has finalized (the next forward's ``verify_num`` wait), so
     the event wait returns at once; after a W=0 round, whose forward waits
     for nothing, it waits for that verify alone, behind which the host has
-    queued the next forward already."""
+    queued the next forward already.
+
+    The same copy carries the batch's context lengths (``seq_lens``): the
+    round costs' context. The host's estimate
+    (``InputBuffers.mean_context_len``) counts the pages a request holds,
+    which include the ones reserved for its max new tokens."""
 
     def __init__(self, caps: Sequence[int], window: int, max_bs: int, device) -> None:
         self.window = window
@@ -402,6 +407,7 @@ class AcceptCounts:
         self._free = [
             (
                 torch.zeros((max_bs, len(caps)), dtype=torch.int32, pin_memory=True),
+                torch.zeros((max_bs,), dtype=torch.int32, pin_memory=True),
                 torch.cuda.Event(),
             )
             for _ in range(2)
@@ -415,22 +421,26 @@ class AcceptCounts:
         ranks = torch.where(path >= 0, path % self.window, self.window)
         self.counts[:bs].copy_((ranks[:, :, None] < self.caps).sum(dim=1))
 
-    def enqueue(self, bs: int, meta: dict) -> None:
-        """Copy the first ``bs`` requests' counts behind the current stream's
-        work, for the next :meth:`harvest`."""
+    def enqueue(self, bs: int, meta: dict, seq_lens: torch.Tensor) -> None:
+        """Copy the first ``bs`` requests' counts and context lengths
+        (``seq_lens``) behind the current stream's work, for the next
+        :meth:`harvest`."""
         if not self._free:
             raise RuntimeError("EAGLE-Harness accepted counts queued unharvested")
-        host, event = self._free.pop()
-        host[:bs].copy_(self.counts[:bs], non_blocking=True)
+        counts, lens, event = self._free.pop()
+        counts[:bs].copy_(self.counts[:bs], non_blocking=True)
+        lens[:bs].copy_(seq_lens[:bs], non_blocking=True)
         event.record()
-        self._pending.append((host, event, bs, meta))
+        self._pending.append((counts, lens, event, bs, meta))
 
-    def harvest(self) -> list[tuple[dict, list[int]]]:
-        """Every copy queued so far, oldest first: (meta, per-cap sums)."""
+    def harvest(self) -> list[tuple[dict, list[int], int]]:
+        """Every copy queued so far, oldest first: (meta, per-cap sums, mean
+        context length)."""
         out = []
         while self._pending:
-            host, event, bs, meta = self._pending.popleft()
+            counts, lens, event, bs, meta = self._pending.popleft()
             event.synchronize()
-            out.append((meta, host[:bs].sum(dim=0).tolist()))
-            self._free.append((host, event))
+            ctx = int(lens[:bs].sum(dtype=torch.int64)) // bs
+            out.append((meta, counts[:bs].sum(dim=0).tolist(), ctx))
+            self._free.append((counts, lens, event))
         return out

@@ -309,9 +309,12 @@ def test_accept_counts_per_cap_from_the_accepted_path() -> None:
         device=device,
     )
     counts.count(path)
-    counts.enqueue(3, {"cap": 16})
-    (meta, sums), *rest = counts.harvest()
+    seq_lens = torch.tensor([100, 201, 302, 1], dtype=torch.int32, device=device)
+    counts.enqueue(3, {"cap": 16}, seq_lens)
+    (meta, sums, ctx), *rest = counts.harvest()
     assert not rest and meta == {"cap": 16}
     # Ranks < 4: 2 + 2 + 4; < 8: 3 + 2 + 4; < 16: 4 + 2 + 6.
     assert sums == [8, 9, 12]
+    # The first 3 requests' mean context length.
+    assert ctx == 201
     assert counts.harvest() == []

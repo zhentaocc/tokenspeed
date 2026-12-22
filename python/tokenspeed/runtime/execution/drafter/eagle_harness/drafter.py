@@ -326,6 +326,9 @@ class EagleHarness(Eagle4):
         self._online: OnlineVerifyWidth | SweepVerifyWidth | None = None
         self._accept_counts: AcceptCounts | None = None
         self._round_timer: RoundTimer | None = None
+        # The decode batch's mean context length, read back with the counts
+        # (None: none yet, the host's estimate).
+        self._served_ctx: int | None = None
         # The online cap the next forward's trees were drafted under (0: a
         # W=0 round's roots).
         self._tree_cap = 0
@@ -1133,13 +1136,21 @@ class EagleHarness(Eagle4):
         and set this round's cap. Returns whether it is a W=0 round."""
         online, counts = self._online, self._accept_counts
         # Read before this round's copy queues: every rank learns the same.
-        for meta, sums in counts.harvest():
+        for meta, sums, ctx in counts.harvest():
             online.observe(meta["cap"], meta["bs"], sums)
+            self._served_ctx = ctx
             if self._round_timer is not None:
                 self._round_timer.accepted({**meta, "sums": sums})
         if self._verify_clean and num_extends == 0 and self._tree_cap > 0:
-            counts.enqueue(bs, {"cap": self._tree_cap, "bs": bs})
+            counts.enqueue(
+                bs,
+                {"cap": self._tree_cap, "bs": bs},
+                self.input_buffers.seq_lens_buf,
+            )
         self._verify_clean = False
+        # The round costs' context: the device's (a decode round late; the
+        # host's counts the pages reserved for the max new tokens too).
+        est, ctx_len = ctx_len, self._served_ctx or ctx_len
         key = graph_bs if graph_bs is not None else joined
         graph = graph_bs is not None
         if kv_only:
@@ -1162,6 +1173,7 @@ class EagleHarness(Eagle4):
                 key=key,
                 graph=graph,
                 ctx=ctx_len,
+                est=est,
                 joined=joined,
                 skip=int(cap == 0),
                 kv=int(kv_only),

@@ -370,9 +370,13 @@ on the GPU, and fits `RUN/cost/round_costs.json`: per batch, a round of
 verify graph width `w` that drafts `D` depths at mean context `ctx` takes
 `F_w(ctx) + D * dep(ctx)`, each term linear in `ctx`. `F_w` holds the whole
 cycle but the depths (the verify, the draft's first step, the sampler, the
-copies, the host's gap); a W=0 round costs `F_1`. Serving's own rounds are
-what it times: per-stage microbenchmarks miss the cycle's fixed part and
-price a draft depth's attention too steeply at long contexts. Measure it per
+copies, the host's gap); a W=0 round costs `F_1`. `ctx` is the decode
+batch's mean `seq_lens`, read back from the device with the acceptance
+counts: the host's estimate (whole pages held) also counts the pages
+reserved for each request's max new tokens, so it tracks the request's
+`max_tokens` rather than its length. Serving's own rounds are what it times:
+per-stage microbenchmarks miss the cycle's fixed part and price a draft
+depth's attention too steeply at long contexts. Measure it per
 (target, draft, GPU, draft shape, capture size); `--round-batch-sizes`
 splits a run across GPUs (into copies of `RUN`, merged by writing each
 copy's fit into the same file).
@@ -401,7 +405,8 @@ rate(C) = AL(C) / (F(C, ctx) + D_C * dep(ctx))      rate(W=0) = 1 / F_1(ctx)
 - Rounds that verify trees of other caps (a request joining, W=0 roots) or
   prefill do not count.
 
-The acceptance counts come back from the decode graph a round late, read
+The acceptance counts and context lengths come back from the decode graph a
+round late, read
 once the next forward has waited for that round anyway; the decisions are
 host arithmetic, identical on every TP rank. Round stats
 (`TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=N`) add the running cap, `AL` per cap,
