@@ -796,6 +796,9 @@ class DevicePolicy:
         if all(min(row) == max(row) for row in w_caps):
             w_caps = [row[:1] for row in w_caps]
         self._w_caps = w_caps
+        # Whether the table caps some batch size (next_round then refuses an
+        # online cap).
+        self._w_capped = any(min(row) < verify_num for row in w_caps)
         self.w_table_buckets = len(w_caps[0]) if len(w_caps[0]) > 1 else 0
         self.w_table_step = w_table.step if self.w_table_buckets else 1
         # Each live batch size's widest verify width cap (index 0..max_bs).
@@ -809,6 +812,7 @@ class DevicePolicy:
         batch_size: int,
         cap_batch_size: int | None = None,
         context_len: int | None = None,
+        verify_cap: int | None = None,
     ) -> None:
         """On the host before each round (its ``begin_round``) of
         ``batch_size`` requests (0: none): counts it, and in exec mode 1 reads
@@ -821,14 +825,37 @@ class DevicePolicy:
         A load or cap write (on change) is enqueued on the current stream,
         which each later ``begin_round`` follows.
 
+        ``verify_cap`` (the online verify width, ``online_w``; no verify width
+        table) replaces the entry. Its rounds switch caps often, so a change
+        also moves the verify history, which sizes the draft budgets: a
+        narrower cap clamps it, a wider one restarts it at the cap, as a
+        capped batch size starts (a few rounds at a wider cap otherwise draft
+        for the narrower one's history).
+
         Raises:
             FileNotFoundError: Exec mode 1's benchmark config is missing then.
+            ValueError: ``verify_cap`` under a verify width table, or for
+                rounds that publish no ``verify_num``.
         """
-        caps = self._w_caps[min(cap_batch_size or batch_size, self.max_bs)]
-        bucket = 0
-        if context_len is not None:
-            bucket = min(context_len // self.w_table_step, len(caps) - 1)
-        cap = caps[bucket] if caps[bucket] < self.verify_num_limit else 0
+        if verify_cap is None:
+            caps = self._w_caps[min(cap_batch_size or batch_size, self.max_bs)]
+            bucket = 0
+            if context_len is not None:
+                bucket = min(context_len // self.w_table_step, len(caps) - 1)
+            cap = caps[bucket] if caps[bucket] < self.verify_num_limit else 0
+        else:
+            if self.chain or not self.publishes_verify_num or self._w_capped:
+                raise ValueError(
+                    "EAGLE-Harness online verify caps need host-launched tree "
+                    "rounds without a verify width table"
+                )
+            cap = min(max(verify_cap, 1), self.verify_num_limit)
+            if cap != (self._verify_cap_host or self.verify_num_limit):
+                if cap < (self._verify_cap_host or self.verify_num_limit):
+                    self._hist.clamp_(max=cap)
+                else:
+                    self._hist.fill_(cap)
+            cap = cap if cap < self.verify_num_limit else 0
         if cap != self._verify_cap_host:
             self._state[_VERIFY_CAP].fill_(cap)
             self._verify_cap_host = cap

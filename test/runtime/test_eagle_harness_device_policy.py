@@ -401,6 +401,8 @@ class _DeviceDrafter:
         self.bs = 0
         # The round's mean cached length (the drafter's host estimate).
         self.context_len = 0
+        # The round's online verify cap (None: the table's).
+        self.verify_cap: int | None = None
         self.live_rows = torch.zeros((1,), dtype=torch.int32, device=_DEVICE)
         # Column 0 of a [rows, 2] buffer: a strided frontier, padded as the drafter's.
         rows = torch.zeros((_FRONTIER_ROWS, 2), dtype=torch.int64, device=_DEVICE)
@@ -450,7 +452,9 @@ class _DeviceDrafter:
 
     def step(self) -> None:
         """A whole round."""
-        self.policy.next_round(self.bs, context_len=self.context_len)
+        self.policy.next_round(
+            self.bs, context_len=self.context_len, verify_cap=self.verify_cap
+        )
         if self.graph is None:
             self._launch()
         else:
@@ -746,6 +750,52 @@ def test_w_table_caps_per_context_bucket(tmp_path) -> None:
     assert capped(1, 0, 1000) == 8  # past the policy's batches: its largest
     assert capped(2, None) == 4  # no context given: the first bucket
     assert capped(1, 0) == s.verify
+
+
+@pytest.mark.skipif(
+    not current_platform().is_amd,
+    reason="only a published verify_num (the Triton policy build, AMD) is capped",
+)
+def test_online_verify_cap_caps_every_batch_size(tmp_path) -> None:
+    """An online verify cap (next_round's ``verify_cap``, no table) caps
+    any batch size's round, its verify floor and the verify history, which a
+    narrower cap clamps and a wider one restarts at it; without one the
+    round is uncapped again. A table's policy refuses one."""
+    s = _HIGH
+    _write_cost_dir(
+        str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
+    )
+    cost_data = load_cost_data(str(tmp_path / "cost"))
+    policy = _policy(cost_data, topk=s.topk, depth=s.depth, verify=s.verify)
+    device = _DeviceDrafter(policy, 8)
+    rounds = iter(_rounds(8, 12, s.topk, s.depth, s.verify, s.max_count))
+
+    def step(bs: int, cap: int | None) -> _Outcome:
+        cache_len, deltas, _, scores = next(rounds)
+        top = torch.tensor([scores] * bs)
+        device.verify_cap = cap
+        device.load(_Round(bs, cache_len * bs, False, torch.tensor(deltas), top))
+        device.step()
+        outcome = device.outcome()
+        _assert_round(policy, outcome)
+        return outcome
+
+    assert step(2, s.verify).past_verify_num == s.verify
+    for bs in (1, 2, 4):
+        outcome = step(bs, 4)
+        assert outcome.past_verify_num == 4 and outcome.verify_num <= 4
+        assert max(outcome.work_sizes) <= 4
+    assert int(policy._hist.max()) <= 4
+    outcome = step(1, s.verify)
+    assert outcome.past_verify_num == s.verify
+    assert int(policy._hist[:, :-1].min()) == s.verify
+    assert _round_cap(policy, 2, 0) == s.verify
+    table = parse_w_table('{"step": 1024, "caps": {"2": [4]}}')
+    tabled = _policy(
+        cost_data, topk=s.topk, depth=s.depth, verify=s.verify, w_table=table
+    )
+    with pytest.raises(ValueError, match="online verify caps"):
+        tabled.next_round(2, verify_cap=4)
 
 
 @pytest.mark.skipif(
