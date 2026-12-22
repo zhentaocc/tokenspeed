@@ -1869,8 +1869,6 @@ def test_a_prefill_joining_a_long_batch_takes_its_context_cap(tmp_path) -> None:
         _prefill_round(rounds, rng, [2])
         assert drafter._decode_ctx == 2700
         assert drafter.policy._join_bucket_host == 1
-        state = drafter.policy._state
-        assert int(state[device_policy_module._VERIFY_CAP].item()) == 4
         assert int(drafter.policy.verify_num.item()) <= 4
 
 
