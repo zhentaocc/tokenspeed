@@ -41,7 +41,10 @@ which ``measure_run``'s round pass runs: every verify cap in turn, same
 backends, graphs and sampler as serving), not from per-stage
 microbenchmarks: those miss the cycle's fixed part (the first draft step,
 sampler and copies, 1 to 11 ms on MI355X) and price a draft step's
-attention two to ten times too steep at long contexts.
+attention two to ten times too steep at long contexts. On a shared host
+another job slows stretches of rounds two to five times: the fit leaves out
+a round whose depths' times spread (its W=0 neighbours too), and a key's
+line far off its neighbours'.
 
 ``<speculative-data-path>/cost/round_costs.json``::
 
@@ -49,7 +52,7 @@ attention two to ten times too steep at long contexts.
      "graph": {"<bs>": entry, ...}, "eager": {"<bs>": entry, ...},
      "cf": {"<C>": ratio, ...}}
 
-    entry: {"verify": {"<w>": [a, b], ...}, "depth": [a, b],
+    entry: {"verify": {"<w>": [a, b], ...}, "depth": [a, b] or null,
             "caps": {"<C>": {"depth": mean depth, "mix": {"<w>": share}}},
             "samples": rounds fitted}
 
@@ -91,6 +94,14 @@ _MIN_DEPTH_SAMPLES = 20
 _MIN_WIDTH_SAMPLES = 10
 # Rounds whose host gap exceeds this (ms) stalled on something else.
 _MAX_GAP_MS = 5.0
+# A round whose slowest depth exceeds its median depth by this factor was
+# disturbed (another job on the host or device): its depths run the same
+# kernels at one context.
+_DISTURBED_DEPTH = 1.3
+# A key's line further than this off the line between its held neighbours
+# (at the anchor contexts) was measured while disturbed: dropped.
+_OFF_NEIGHBOURS = 0.15
+_ANCHOR_CTX = (1000.0, 4000.0)
 
 
 def _line(xs: list[float], ys: list[float]) -> tuple[float, float]:
@@ -262,13 +273,38 @@ def read_round_samples(paths: Iterable[str]) -> list[dict]:
     return records
 
 
+def _disturbed(rounds: list[dict]) -> list[bool]:
+    """Per round in timing order: was it disturbed? A round of two or more
+    depths by their spread (``_DISTURBED_DEPTH``); another (W=0, one depth)
+    if the nearest such round on either side was."""
+    own = [
+        (
+            max(r["ds"]) > _DISTURBED_DEPTH * statistics.median(r["ds"])
+            if not r["skip"] and len(r["ds"]) > 1
+            else None
+        )
+        for r in rounds
+    ]
+    out = list(own)
+    for order in (range(len(own)), range(len(own) - 1, -1, -1)):
+        last = False
+        for i in order:
+            if own[i] is not None:
+                last = own[i]
+            elif last:
+                out[i] = True
+    return [bool(x) for x in out]
+
+
 def round_samples(records: Iterable[dict]) -> list[dict]:
     """The timed rounds a cycle fit reads: decode rounds (no prefill, no
-    joined request) whose host gap is short, of their padded batch's live
-    size on a graph; a W=0 round's own one-row verify (K/V only) as width 1."""
+    joined request) whose host gap is short and that were not disturbed
+    (:func:`_disturbed`), of their padded batch's live size on a graph; a
+    W=0 round's own one-row verify (K/V only) as width 1."""
+    rounds = [r for r in records if r.get("t") == "r"]
     out = []
-    for r in records:
-        if r.get("t") != "r" or r["ext"] or r["joined"] != r["bs"] or r["bs"] == 0:
+    for r, disturbed in zip(rounds, _disturbed(rounds)):
+        if disturbed or r["ext"] or r["joined"] != r["bs"] or r["bs"] == 0:
             continue
         if r["gap"] > _MAX_GAP_MS or (r["graph"] and r["bs"] != r["key"]):
             continue
@@ -299,7 +335,8 @@ def round_samples(records: Iterable[dict]) -> list[dict]:
 def fit_round_costs(records: list[dict]) -> dict:
     """Fit round costs (the ``round_costs.json`` layout, see the module) from
     :class:`RoundTimer` records: per key, ``dep`` from every per-depth time,
-    and ``F_w`` from each round's cycle less its depths."""
+    and ``F_w`` from each round's cycle less its depths; a key's line far off
+    its neighbours' (:func:`_drop_off_neighbours`) is dropped."""
     samples = round_samples(records)
     by_key = collections.defaultdict(list)
     for s in samples:
@@ -341,8 +378,41 @@ def fit_round_costs(records: list[dict]) -> dict:
             }
         entry["samples"] = len(rows)
         fitted["graph" if graph else "eager"][str(key)] = entry
+    for kind in ("graph", "eager"):
+        _drop_off_neighbours({int(k): e for k, e in fitted[kind].items()})
     fitted["cf"] = _fit_cf(records)
     return fitted
+
+
+def _drop_off_neighbours(entries: dict[int, dict]) -> None:
+    """Drop, worst first, each key's line (a width's, the depth's) further
+    than ``_OFF_NEIGHBOURS`` off the line between its held neighbours at an
+    anchor context: the key then reads between them. A dropped depth is
+    ``None``."""
+
+    def at(line, ctx):
+        return line[0] + line[1] * ctx / 1000.0
+
+    terms = [
+        (lambda e, w=w: e["verify"].get(w), lambda e, w=w: e["verify"].pop(w))
+        for w in sorted({w for e in entries.values() for w in e["verify"]}, key=int)
+    ]
+    terms.append((lambda e: e["depth"], lambda e: e.update(depth=None)))
+    for pick, drop in terms:
+        while True:
+            held = sorted(k for k, e in entries.items() if pick(e))
+            worst, key = _OFF_NEIGHBOURS, None
+            for lo, k, hi in zip(held, held[1:], held[2:]):
+                t = (k - lo) / (hi - lo)
+                for ctx in _ANCHOR_CTX:
+                    ref = (1 - t) * at(pick(entries[lo]), ctx)
+                    ref += t * at(pick(entries[hi]), ctx)
+                    off = abs(at(pick(entries[k]), ctx) / ref - 1) if ref > 0 else 0
+                    if off > worst:
+                        worst, key = off, k
+            if key is None:
+                break
+            drop(entries[key])
 
 
 def _fit_cf(records: list[dict]) -> dict[str, float]:

@@ -48,6 +48,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.round_costs import (  # 
     fit_round_costs,
     load_round_costs,
     read_round_samples,
+    round_samples,
     write_round_costs,
 )
 
@@ -133,6 +134,36 @@ def test_fit_round_costs_recovers_the_cycle_terms() -> None:
     assert costs.cycle(8, True, 3000, 8, 5) == pytest.approx(
         _f(8, 3000) + 5 * _dep(3000)
     )
+
+
+def test_round_samples_leave_out_disturbed_rounds() -> None:
+    # A stretch another job slowed threefold: its depths spread (one thrice
+    # the others), and the W=0 rounds among them.
+    slow = []
+    for i in range(40):
+        r = _round(8, 1024, 8, 5, cap=8, vcap=8)
+        r["ds"][2] *= 3
+        slow.append({**r, "cycle": 3 * r["cycle"]})
+        if i % 8 == 4:
+            w0 = _round(8, 1024, 1, 0, cap=0, vcap=0, skip=1, kv=1)
+            slow.append({**w0, "cycle": 3 * w0["cycle"]})
+    assert round_samples(_records() + slow) == round_samples(_records())
+
+
+def test_fit_round_costs_drops_a_key_off_its_neighbours() -> None:
+    # Batch 16's rounds all ran twice as slow (no spread to tell by): its
+    # widths' lines read between batches 8 and 24 instead.
+    slow = [
+        {**r, "cycle": r["cycle"] + _f(r["vw"] if not r["skip"] else 1, r["ctx"])}
+        for r in _records(16)
+        if r.get("t") == "r"
+    ]
+    fitted = fit_round_costs(_records(8) + slow + _records(24))
+    assert fitted["graph"]["16"]["verify"] == {}
+    assert fitted["graph"]["16"]["depth"] == pytest.approx([0.5, 0.1])
+    costs = RoundCosts({"version": 1, **fitted})
+    assert costs.verify(16, True, 2000, 8) == pytest.approx(_f(8, 2000))
+    assert sorted(fitted["graph"]["8"]["verify"]) == ["1", "16", "4", "8"]
 
 
 def test_round_costs_interpolate_between_keys_and_fall_back_by_kind() -> None:

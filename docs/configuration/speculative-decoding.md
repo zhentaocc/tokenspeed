@@ -370,7 +370,12 @@ on the GPU, and fits `RUN/cost/round_costs.json`: per batch, a round of
 verify graph width `w` that drafts `D` depths at mean context `ctx` takes
 `F_w(ctx) + D * dep(ctx)`, each term linear in `ctx`. `F_w` holds the whole
 cycle but the depths (the verify, the draft's first step, the sampler, the
-copies, the host's gap); a W=0 round costs `F_1`. A large batch's rounds
+copies, the host's gap); a W=0 round costs `F_1`. Another job on a shared
+host slows stretches of rounds two to five times: the fit leaves out a round
+whose slowest depth takes over 1.3 times its median depth (and the W=0
+rounds next to one), and drops a batch's line more than 15% off the line
+between its neighbouring batches in the same fit, which it then reads
+between. A large batch's rounds
 rarely verify the full window (its device policy verifies narrower), so a
 batch past the ones that measured a width reads it as its own nearest
 width times the two widths' ratio at the last batch holding both. `ctx` is
