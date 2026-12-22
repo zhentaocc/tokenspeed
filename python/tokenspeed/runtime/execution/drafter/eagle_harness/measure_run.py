@@ -43,7 +43,8 @@ the one-row root decode an EAGLE-Harness W=0 round verifies with
 ``offline_w`` prices W=0 rounds' context cost from. A batch whose averages
 do not converge is measured again (three retries).
 
-The round pass (``--pass round``; ``all`` runs both) then serves on an
+The round pass (``--pass round``; ``all`` runs both, the default only the
+cost data) serves on an
 exec-mode-0 engine of serving's configuration (same graphs, attention and
 sampling backends) with ``TOKENSPEED_EAGLE_HARNESS_W_POLICY=sweep``, which
 runs every verify cap in turn (W=0 too) and times each round on the GPU:
@@ -711,10 +712,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--pass",
         dest="passes",
-        default="all",
+        default="model",
         choices=["all", "model", "round"],
-        help="model: the cost data (cost/bs_<n>); round: the round costs "
-        "(cost/round_costs.json, on that cost data); all: both",
+        help="model (the default): the cost data (cost/bs_<n>); round: the "
+        "round costs (cost/round_costs.json, on that cost data), which only "
+        "TOKENSPEED_EAGLE_HARNESS_W_POLICY=online reads; all: both",
     )
     parser.add_argument(
         "--round-batch-sizes",
