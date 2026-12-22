@@ -50,9 +50,9 @@ mean, weighted per request: a round of ``bs`` requests weighs
   a few rounds now and then (an interval doubling while probes change
   nothing, reset when the accepted length drifts or the cap moves).
 
-Every round counts, a fully accepted or fully rejected one too: the user's
-filter ``1 < AL < verify`` biases the mean (by +10 % to -28 % in measured
-serving) toward the middle. A switch needs a ``hysteresis`` gain and
+Every round counts, a fully accepted or fully rejected one too: keeping only
+rounds with ``1 < AL < verify`` biases the mean (by +10 % to -28 % in
+measured serving) toward the middle. A switch needs a ``hysteresis`` gain and
 ``dwell`` rounds since the last one. The counts come back from the device
 a round late (``AcceptCounts``, in the decode graph, read once the next
 forward waited for its tree anyway); every decision is host arithmetic on a
