@@ -370,10 +370,13 @@ on the GPU, and fits `RUN/cost/round_costs.json`: per batch, a round of
 verify graph width `w` that drafts `D` depths at mean context `ctx` takes
 `F_w(ctx) + D * dep(ctx)`, each term linear in `ctx`. `F_w` holds the whole
 cycle but the depths (the verify, the draft's first step, the sampler, the
-copies, the host's gap); a W=0 round costs `F_1`. `ctx` is the decode
-batch's mean `seq_lens`, read back from the device with the acceptance
-counts: the host's estimate (whole pages held) also counts the pages
-reserved for each request's max new tokens, so it tracks the request's
+copies, the host's gap); a W=0 round costs `F_1`. A large batch's rounds
+rarely verify the full window (its device policy verifies narrower), so a
+batch past the ones that measured a width reads it as its own nearest
+width times the two widths' ratio at the last batch holding both. `ctx` is
+the decode batch's mean `seq_lens`, read back from the device with the
+acceptance counts: the host's estimate (whole pages held) also counts the
+pages reserved for each request's max new tokens, so it tracks the request's
 `max_tokens` rather than its length. Serving's own rounds are what it times:
 per-stage microbenchmarks miss the cycle's fixed part and price a draft
 depth's attention too steeply at long contexts. Measure it per

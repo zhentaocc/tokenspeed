@@ -124,8 +124,11 @@ def _line(xs: list[float], ys: list[float]) -> tuple[float, float]:
 class RoundCosts:
     """Fitted round costs (``round_costs.json``), read per key: a key the
     file does not hold reads the line between its nearest held keys of its
-    kind (graph or eager) and the nearest one outside them; a kind with no
-    entry reads the other kind's."""
+    kind (graph or eager); a kind with no entry reads the other kind's.
+    Past the keys holding a width (a large batch's measured rounds rarely
+    verify the window: its device policy verifies narrower), the width
+    reads the key's own nearest width scaled by the two widths' ratio at the
+    last key holding both, else the nearest key's line."""
 
     def __init__(self, data: dict) -> None:
         if data.get("version") != _VERSION:
@@ -161,10 +164,32 @@ class RoundCosts:
         (a0, b0), (a1, b1) = pick(entries[lo]), pick(entries[hi])
         return a0 + t * (a1 - a0), b0 + t * (b1 - b0)
 
+    def _held(self, graph: bool, width: int) -> list[int]:
+        entries = self._entries(graph)
+        return sorted(k for k, e in entries.items() if str(width) in e["verify"])
+
+    def _verify_line(self, key: int, graph: bool, ctx: float, width: int) -> float:
+        line = self._term(key, graph, lambda e: e["verify"].get(str(width)))
+        return line[0] + line[1] * ctx / 1000.0
+
     def verify(self, key: int, graph: bool, ctx: float, width: int) -> float | None:
         """``F_width`` (ms) at mean context ``ctx`` (None: never measured)."""
-        line = self._term(key, graph, lambda e: e["verify"].get(str(width)))
-        return None if line is None else line[0] + line[1] * ctx / 1000.0
+        held = self._held(graph, width)
+        if not held:
+            return None
+        if held[0] <= key <= held[-1]:
+            return self._verify_line(key, graph, ctx, width)
+        edge = held[-1] if key > held[-1] else held[0]
+        widths = self._entries(graph)[edge]["verify"]
+        for ref in sorted((int(w) for w in widths), key=lambda w: abs(w - width)):
+            ref_held = self._held(graph, ref)
+            if ref == width or not ref_held[0] <= key <= ref_held[-1]:
+                continue
+            base = self._verify_line(edge, graph, ctx, ref)
+            if base > 0:
+                ratio = self._verify_line(edge, graph, ctx, width) / base
+                return self._verify_line(key, graph, ctx, ref) * ratio
+        return self._verify_line(key, graph, ctx, width)
 
     def depth(self, key: int, graph: bool, ctx: float) -> float | None:
         """One draft depth (ms) at mean context ``ctx``."""

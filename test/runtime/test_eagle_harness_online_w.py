@@ -152,6 +152,24 @@ def test_round_costs_interpolate_between_keys_and_fall_back_by_kind() -> None:
         RoundCosts({"version": 99})
 
 
+def test_round_costs_scale_a_width_past_the_keys_holding_it() -> None:
+    # Batch 256's measured rounds never verified 16: its 8 scaled by 16/8 at
+    # 128, the last key holding both.
+    costs = RoundCosts(
+        {
+            "version": 1,
+            "graph": {
+                "128": {"verify": {"8": [70.0, 0.0], "16": [112.0, 0.0]}},
+                "256": {"verify": {"8": [130.0, 0.0]}},
+            },
+            "eager": {},
+        }
+    )
+    assert costs.verify(256, True, 0, 16) == pytest.approx(130.0 * 112.0 / 70.0)
+    assert costs.verify(192, True, 0, 16) == pytest.approx(100.0 * 112.0 / 70.0)
+    assert costs.verify(128, True, 0, 16) == pytest.approx(112.0)
+
+
 def test_write_round_costs_merges_and_loads(tmp_path) -> None:
     cost_dir = str(tmp_path / "cost")
     assert load_round_costs(cost_dir) is None
