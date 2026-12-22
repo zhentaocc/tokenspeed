@@ -1056,13 +1056,13 @@ class ModelExecutor:
             device=torch.device(self.device),
         )
         self.runtime_states.init_draft_trees(config.spec_num_tokens)
-        verify_inputs = TreeVerifyInputs(
-            self.tree_spec.mask_buf,
-            config.spec_num_tokens,
-            parent=self.tree_spec.parent_buf,
+        self.attn_backend.bind_tree_verify(
+            TreeVerifyInputs(
+                self.tree_spec.mask_buf,
+                config.spec_num_tokens,
+                parent=self.tree_spec.parent_buf,
+            )
         )
-        self.attn_backend.bind_tree_verify(verify_inputs)
-        self.tree_spec.verify_inputs = verify_inputs
         self.tree_spec.root_verify_supported = (
             self.attn_backend.root_verify_decode_supported()
         )
