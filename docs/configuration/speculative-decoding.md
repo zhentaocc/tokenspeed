@@ -162,6 +162,66 @@ run on the draft-tree path and share its requirements, with these limits:
   conditional distribution and records the probabilities for recursive tree
   rejection sampling. Mode 2 measures execution costs.
 
+### W=0 rounds (verify width table)
+
+At a large batch of short contexts the target's verify, not acceptance, can
+bound the throughput: there a round that drafts nothing and verifies each
+request's root alone (W=0) beats drafting a tree. On ROCm, EAGLE-Harness reads
+where from a verify width table, per (live batch size, mean cached length
+bucket): `{"step": 1024, "caps": {"BS": [W_0, W_1, ...]}}`, optionally with
+`"window"` (the verify window it was built for) and `"capture_size"` (the
+`--max-cudagraph-capture-size` its W=0 rounds were timed at). A batch reads
+the row of the largest `BS` not above it (below the first row every round
+drafts) and the entry of its mean cached length `// step` (the last one for
+longer contexts). An entry of 0 makes the round W=0; any other entry drafts it
+as without a table. For example, `{"step": 1024, "caps": {"96": [0, 0, 0,
+16]}}` is W=0 from 96 requests below 3072 tokens of context (`[0]`: at every
+context).
+
+A W=0 round drafts no depth: the next forward verifies each request's root
+alone (a plain decode, one token per request) on a one-row decode graph, or
+eagerly for a batch past `--max-cudagraph-capture-size`, and its draft step
+writes only the draft's K/V, so the round after it is W=0 too and the next
+drafting round resumes from the verified state. The host reads each round's entry from the batch size and the
+batch's mean cached length before the round, without waiting for the device
+(a decode batch's from two forwards before); a prefill's requests count with
+the decode batch they join. Sampled trees take W=0 rounds as greedy ones do:
+a root alone has no draft token to accept, so its verify samples the root's
+token from the target's distribution, as a plain decode does.
+
+Serving reads, the first that applies:
+
+- `TOKENSPEED_EAGLE_HARNESS_W_TABLE`, when set: inline JSON or a JSON file's
+  path (empty: no table);
+- `RUN/w_table_h<W>.json` in the run directory (`--speculative-data-path
+  RUN`) for the server's verify window `W` (`--speculative-num-draft-tokens`);
+- the table shipped for the (target, verify window, GPU) in
+  `eagle_harness/verify_caps.py` (`MEASURED_W_TABLES`), for Qwen3.8-27B +
+  EAGLE-4 on MI355X at window 16 and 32:
+
+  ```json
+  {"step": 1024, "caps": {"192": [0, 0, 16]}, "window": 16, "capture_size": 256}
+  {"step": 1024, "caps": {"192": [0, 0, 0, 0, 0, 0, 0, 32]}, "window": 32, "capture_size": 80}
+  ```
+
+  Window 16: W=0 from 192 requests below 2k tokens of context, timed with
+  every batch on decode graphs (serve it with `--max-num-seqs 256
+  --max-cudagraph-capture-size 256`). Window 32: W=0 from 192 requests below
+  7k, timed at the default capture size of 80 (window 32 runs out of memory
+  capturing at 256); batches that large need `--max-num-seqs` above its
+  default;
+- none: every round drafts.
+
+The server logs where W=0 rounds start and which table it runs, and warns at
+startup when its capture size runs eagerly W=0 batches the table timed on
+decode graphs, or when the table names another verify window. W=0 rounds need
+host-launched device-policy tree rounds whose verify may narrow (not chains,
+rounds chained on the device as on CUDA, exec mode 2, attention DP or
+vocabulary-sharded or DP-sampled logits) and a target attention backend that
+decodes a root over the committed prefix alone (`--attention-backend mha`);
+elsewhere the server warns and every round drafts. `--enforce-eager` runs W=0
+rounds eagerly; one request's eager verify still forwards the full window.
+
 ## Draft-prob rejection sampling
 
 A real chain records the distribution `q` used to draw each candidate `x`.

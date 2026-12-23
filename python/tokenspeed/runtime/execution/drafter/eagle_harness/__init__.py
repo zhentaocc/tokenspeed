@@ -48,8 +48,20 @@ waits on the finalize's event, which the depths' launches already waited
 behind, and reads it. ``pad_verify_rows`` pads the target's outputs back to
 ``N`` rows. A request whose tree the last round did not draft (another
 request's round ran since, or its slot was reset: ``on_slots_reset``),
-batches, chains, attention DP and vocabulary-sharded logits verify the full
-window.
+batches (but a W=0 round's, below), chains, attention DP and
+vocabulary-sharded logits verify the full window.
+
+There too, the verify width table (``verify_caps``) makes a round W=0 where
+its entry for the live batch size and the batch's mean cached length
+(``InputBuffers.mean_context_len``) is 0: the round drafts no depth, and its
+settle writes each request's root alone as its tree (``_write_root_tree``).
+The next forward verifies the roots, one row per request, on a one-row decode
+graph or, for a batch no decode graph serves, eagerly
+(``target_forward_context``); its draft step keeps the draft's K/V and drops
+its outputs, so that round is W=0 too, and the first round that drafts again
+verifies the roots at the next width. A prefill-only round's requests join
+the decode batch they will verify with, so a small prefill does not make the
+whole batch draft (``_open_round``).
 Exec mode 2 drains the GPU around each round's depths to time them; it
 measures, it does not serve.
 

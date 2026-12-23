@@ -232,6 +232,15 @@ settle, and the drafter pads the target's outputs back to `N` rows. Only
 EAGLE-Harness does, for one request where its rounds do not chain on the GPU
 (ROCm); it describes this in `drafter/eagle_harness/__init__.py`.
 
+There, its verify width table can also make a round W=0: where the table's
+entry for the batch size and the batch's mean cached length (read on the host
+without waiting for the device) is 0, the round drafts no depth and its
+settle writes a root-only tree. The next forward verifies each request's root
+alone, one row per request (`BaseDrafter.verifies_roots_alone`), on a one-row
+decode graph or eagerly when no decode graph serves the batch, and its draft
+step keeps the draft's K/V and drops its outputs, so the next drafting round
+resumes from the verified state.
+
 ### The drafter scores, the tree selects
 
 `Eagle._score_candidates` is the one place a drafter decides how to score

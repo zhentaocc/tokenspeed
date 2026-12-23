@@ -80,6 +80,7 @@ def test_native_drafter_query_capacity(bs, width):
         output_layout=ForwardOutputLayout(0, 0, bs, width),
     )
     assert drafter.decode_graph_query_capacities(bs) == (bs * width,)
+    assert not drafter.verifies_roots_alone(bs)
     assert (
         drafter.prepare_decode_graph_token_layout(ctx, actual_bs=bs, padded_bs=bs * 2)
         == bs * 2 * width

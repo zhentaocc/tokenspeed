@@ -25,6 +25,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -41,6 +42,7 @@ from tokenspeed_kernel.ops.sampling.eagle_harness import eagle_harness_sampled_m
 
 import tokenspeed.runtime.execution.drafter.eagle_harness.config as harness_config
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
+    EagleHarnessConfig,
     _routes_experts,
     chain_table_width,
     chain_width_table,
@@ -267,6 +269,34 @@ class TestEagleHarnessConfig:
         # A ladder above --max-num-seqs ends at it.
         ladder = floors(cudagraph_capture_sizes=[1, 32, 128])
         assert ladder == {1: 0, 32: 1, 63: 32, 64: 63}
+
+    def test_target_and_eager_decodes(self):
+        """The harness config keys the shipped verify width table by the
+        target's (model_type, hidden size, layers), and carries no graph
+        mode: under --enforce-eager it is the graphed server's, so its rounds
+        read the same table and its eager decodes verify roots alone where a
+        graph would replay one row each (``EagleHarness.target_forward_context``)."""
+        model_config = SimpleNamespace(
+            hf_eos_token_id=None,
+            hf_text_config=PretrainedConfig(
+                model_type="qwen3_5", hidden_size=8, num_hidden_layers=2
+            ),
+        )
+        harness = {
+            "speculative_exec_mode": 0,
+            "speculative_data_path": "/cost/data",
+            "max_num_seqs": 4,
+            "seed": 0,
+        }
+        graphed, eager = (
+            EagleHarnessConfig.from_server_args(
+                self._resolve_tree("EAGLE4", 4, 12, 16, **harness, enforce_eager=e),
+                model_config,
+            )
+            for e in (False, True)
+        )
+        assert graphed.target == ("qwen3_5", 8, 2)
+        assert eager == graphed
 
     def test_moe_targets(self):
         # Dense variants of some configs set the expert counts to None.

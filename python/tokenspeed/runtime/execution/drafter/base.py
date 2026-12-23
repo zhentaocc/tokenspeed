@@ -400,6 +400,11 @@ class BaseDrafter:
         """Physical target row capacities for one request-capacity bucket."""
         return (bs * self.spec_num_tokens,)
 
+    def verifies_roots_alone(self, bs: int) -> bool:
+        """Whether a decode of padded batch ``bs`` may verify each request's
+        root alone, one row each (EAGLE-Harness W=0 rounds)."""
+        return False
+
     def decode_graph_query_variant_supported(self, variant: str) -> bool:
         """Whether reduced query capacities support this sampler replay variant."""
         return True
