@@ -61,7 +61,9 @@ graph or, for a batch no decode graph serves, eagerly
 its outputs, so that round is W=0 too, and the first round that drafts again
 verifies the roots at the next width. A prefill-only round's requests join
 the decode batch they will verify with, so a small prefill does not make the
-whole batch draft (``_open_round``).
+whole batch draft (``_open_round``). ``offline_w`` builds the table from
+``measure_run``'s cost data and the round times and accepted lengths that
+``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` logs (``accept_stats``).
 Exec mode 2 drains the GPU around each round's depths to time them; it
 measures, it does not serve.
 

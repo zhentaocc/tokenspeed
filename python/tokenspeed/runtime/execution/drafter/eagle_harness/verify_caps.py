@@ -26,17 +26,25 @@ verifying a full tree (the target's verify of a full window dominates a
 round). Whether it does depends on the target, the draft head, the GPU, the
 verify window and the batch's context. A verify width table (:class:`WTable`)
 records it per (live batch size, mean cached length bucket): an entry of 0
-is W=0, any other entry a drafting round.
+is W=0, any other entry a drafting round. It is built offline:
+``measure_run`` measures the cost data (with the one-row root decode under
+``--attention-backend mha``), serving runs with
+``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` log the round times and accepted
+lengths with every round drafting and with every round W=0, and
+``offline_w build`` writes ``<speculative-data-path>/w_table_h<W>.json`` for
+verify window ``W`` (``--speculative-num-draft-tokens``).
 
 A drafter's table, the first that applies:
 
 1. ``TOKENSPEED_EAGLE_HARNESS_W_TABLE`` when set: inline JSON or a JSON
    file's path; empty for none (every round drafts).
-2. The run directory's table of the verify window
+2. None while ``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` calibrates: the
+   drafting rounds are measured without W=0 rounds.
+3. The run directory's table of the verify window
    (``<speculative-data-path>/w_table_h<W>.json``, :func:`run_dir_w_table`).
-3. The shipped table of the (target, verify window, GPU)
+4. The shipped table of the (target, verify window, GPU)
    (:data:`MEASURED_W_TABLES`).
-4. None: every round drafts.
+5. None: every round drafts.
 """
 
 from __future__ import annotations
@@ -148,6 +156,15 @@ class WTable:
             capture_size=capture_size,
         )
 
+    def to_json(self) -> dict:
+        """The table's JSON object (no meta)."""
+        data = {"step": self.step, "caps": {str(bs): list(w) for bs, w in self.rows}}
+        if self.window is not None:
+            data["window"] = self.window
+        if self.capture_size is not None:
+            data["capture_size"] = self.capture_size
+        return data
+
     @property
     def w0_from(self) -> int:
         """The smallest batch size with a W=0 entry (0: none)."""
@@ -247,7 +264,8 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
 @dataclasses.dataclass(frozen=True)
 class VerifyCaps:
     """A drafter's verify width table ``w_table`` (None: none) and where it
-    came from (``env``, ``run_dir``, ``measured`` or ``none``)."""
+    came from (``env``, ``accept_stats``, ``run_dir``, ``measured`` or
+    ``none``)."""
 
     w_table: WTable | None
     source: str
@@ -297,6 +315,8 @@ def resolve_verify_caps(
     path = os.path.join(run_dir, run_dir_w_table(window)) if run_dir else ""
     if table_env.is_set():
         caps = VerifyCaps(parse_w_table(table_env.get()), "env")
+    elif envs.TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS.get():
+        return VerifyCaps(None, "accept_stats")
     elif path and os.path.isfile(path):
         caps = VerifyCaps(parse_w_table(path), "run_dir")
     else:

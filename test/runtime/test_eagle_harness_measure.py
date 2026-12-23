@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 
 import pytest
@@ -40,6 +41,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     process_cache,
     process_model,
     process_query,
+    process_root_decode,
     robust_mean,
     save_records,
 )
@@ -70,10 +72,16 @@ def test_pipeline_estimates_stage_cost_per_interval(tmp_path) -> None:
     """Attention costs 2 us per layer below 128 tokens and 3 us from there; a
     draft step costs 100 us plus its one attention layer, a verify step 1000 us
     plus 4 layers (twice the cost at width 8). The estimates add the query cost
-    back to each interval's attention."""
+    back to each interval's attention. The one-row root decode costs each
+    verify forward its 4 layers' attention at width 1."""
     test, cost = tmp_path / "test" / f"bs_{BS}", tmp_path / "cost" / f"bs_{BS}"
     records = []
-    for kind, widths in (("cache_slm", [1]), ("cache_llm", [1, 8])):
+    for kind, widths in (
+        ("cache_slm", [1]),
+        ("cache_llm", [1, 8]),
+        # The one-row root decode (one layer, width 1).
+        ("cache_root", [1]),
+    ):
         for q in widths:
             # Timing jitter of +-1 us that averages out.
             records += [
@@ -110,6 +118,16 @@ def test_pipeline_estimates_stage_cost_per_interval(tmp_path) -> None:
             batch_size=BS, window_layers=0, window=0,
         )  # fmt: skip
 
+    assert process_cache(
+        str(test / "cache_root"), str(cost / "cache_root"), widths=[1],
+        max_query_length=1, cache_length_step=STEP, cache_length_stop=STOP,
+        batch_size=BS, fast=True,
+    ) == 0.0  # fmt: skip
+    process_root_decode(
+        str(cost / "cache_root"), str(cost / "root_llm"), attention_layers=4,
+        batch_size=BS,
+    )  # fmt: skip
+
     with open(cost / "query_llm" / "query_8.json") as f:
         assert json.load(f)["mean"] == 8000.0
     # Intervals 0 ([64, 128)) and 1 ([128, 192)): 2 and 3 us per attention layer.
@@ -122,6 +140,15 @@ def test_pipeline_estimates_stage_cost_per_interval(tmp_path) -> None:
     target, draft = loaded.intervals[0]
     assert target.value == [1008.0, 8064.0] and draft.value == [102.0]
     assert loaded.model_ratio[0] == round(1008.0 / 102.0, 4)
+    # The root decode: 2 and 3 us per layer, 4 layers.
+    assert loaded.root_decode == [8.0, 12.0, 12.0]
+    # A root decode missing an interval the target has.
+    os.remove(cost / "root_llm" / "root_interval_2.json")
+    with pytest.raises(ValueError, match="root decode"):
+        load_cost_data(str(tmp_path / "cost"))
+    shutil.rmtree(cost / "root_llm")
+    # None timed (measure_run times it under mha alone).
+    assert load_cost_data(str(tmp_path / "cost"))[BS].root_decode is None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

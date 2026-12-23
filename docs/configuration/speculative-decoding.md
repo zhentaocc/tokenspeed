@@ -189,10 +189,42 @@ the decode batch they join. Sampled trees take W=0 rounds as greedy ones do:
 a root alone has no draft token to accept, so its verify samples the root's
 token from the target's distribution, as a plain decode does.
 
+Build a table once per (target, draft, GPU, verify window) into the run
+directory that serving reads (`--speculative-data-path RUN`):
+
+1. Measure the cost data with `measure_run` (above) under
+   `--attention-backend mha`, which also times the one-row root decode a W=0
+   round verifies with (`cost/bs_<n>/root_llm`).
+2. Serve on `RUN` with `TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1` and run a
+   representative benchmark at the concurrencies you serve, one log per run,
+   with the other flags you serve with (such as `--max-num-seqs` and
+   `--max-cudagraph-capture-size`). It logs, with the round stats every 200
+   rounds, each batch size's settled round time and accepted length per
+   request (`EAGLE-Harness accept curves: bs<B> w<W> ...`). While it logs,
+   the server runs no table, so every round drafts. Then the same runs with
+   every round W=0 (adding
+   `TOKENSPEED_EAGLE_HARNESS_W_TABLE='{"step": 1024, "caps": {"1": [0]}}'`),
+   which log the W=0 rounds' time (`w1`).
+3. Build `RUN/w_table_h<W>.json`:
+
+   ```bash
+   python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \
+       build --run-dir RUN --accept-log acc_*.log --capture-size 256
+   ```
+
+   Per batch size and context bucket it scores a drafting round by its
+   accepted length over its logged round time, and a W=0 round by one token
+   over its logged round time; `measure_run`'s costs add each one's verify
+   cost difference to the bucket's context (W=0's from the root decode, else
+   the verify at width 1). Each bucket is W=0 from the smallest batch size
+   from which W=0 wins it at every larger logged batch size. `--capture-size`
+   records the capture size the logs were served at.
+
 Serving reads, the first that applies:
 
 - `TOKENSPEED_EAGLE_HARNESS_W_TABLE`, when set: inline JSON or a JSON file's
   path (empty: no table);
+- no table while `TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS` calibrates;
 - `RUN/w_table_h<W>.json` in the run directory (`--speculative-data-path
   RUN`) for the server's verify window `W` (`--speculative-num-draft-tokens`);
 - the table shipped for the (target, verify window, GPU) in

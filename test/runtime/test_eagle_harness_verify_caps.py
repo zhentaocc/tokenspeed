@@ -19,8 +19,8 @@
 # SOFTWARE.
 
 """EAGLE-Harness verify width tables: parsing, where W=0 rounds run, the
-shipped and run directory tables and the environment's override (host
-only)."""
+shipped and run directory tables, the environment's override and the
+calibration's none (host only)."""
 
 import os
 import sys
@@ -52,7 +52,8 @@ _TABLE = '{"step": 1024, "caps": {"16": [8, 0], "4": [16, 4]}}'
 
 @pytest.fixture(autouse=True)
 def _no_env(monkeypatch) -> None:
-    monkeypatch.delenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE", raising=False)
+    for name in ("W_TABLE", "ACCEPT_STATS"):
+        monkeypatch.delenv(f"TOKENSPEED_EAGLE_HARNESS_{name}", raising=False)
 
 
 def test_w_table_parses_inline_and_file(tmp_path) -> None:
@@ -214,6 +215,33 @@ def test_environment_table(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE", "{bad")
     with pytest.raises(ValueError):
         resolve_verify_caps(QWEN, 16, "gfx950")
+
+
+def test_accept_stats_calibrates_without_a_table(monkeypatch, tmp_path) -> None:
+    (tmp_path / run_dir_w_table(16)).write_text(_TABLE)
+    monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS", "1")
+    # Neither the run directory's table nor the measured one.
+    want = VerifyCaps(None, "accept_stats")
+    assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path)) == want
+    # The environment's table still runs (every round W=0 times W=0 rounds).
+    monkeypatch.setenv(
+        "TOKENSPEED_EAGLE_HARNESS_W_TABLE", '{"step": 1024, "caps": {"1": [0]}}'
+    )
+    caps = resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path))
+    assert caps.source == "env" and caps.w_table.w0_from == 1
+
+
+def test_w_table_json_round_trips() -> None:
+    for text in (
+        _TABLE,
+        '{"step": 512, "caps": {"4": [0]}, "window": 16, "capture_size": 80}',
+    ):
+        table = parse_w_table(text)
+        assert WTable.from_json(table.to_json()) == table
+    assert parse_w_table(_TABLE).to_json() == {
+        "step": 1024,
+        "caps": {"4": [16, 4], "16": [8, 0]},
+    }
 
 
 def test_target_key_and_arch() -> None:

@@ -695,6 +695,8 @@ class DevicePolicy:
         # Rounds begun (next_round), which tags the go mirror's flags.
         self._rounds = 0
         max_bs = max_batch_size(compute_intensity)
+        # The cost data's batch sizes, ascending.
+        self.cost_batch_sizes = tuple(sorted(cost_data))
         self._tables = _build_tables(self, cost_data, max_bs)
         # Loaded here: the first launch may be inside a graph capture.
         eagle_harness_policy_load()
