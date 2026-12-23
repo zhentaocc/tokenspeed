@@ -85,6 +85,12 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.drafter import (  # noqa
     EagleHarness,
     pad_verify_rows,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.online_w import (  # noqa: E402
+    OnlineVerifyWidth,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.round_costs import (  # noqa: E402
+    ROUND_COSTS_FILE,
+)
 from tokenspeed.runtime.execution.drafter.eagle_harness.round_stats import (  # noqa: E402
     RoundStats,
 )
@@ -1637,6 +1643,99 @@ def test_a_narrower_verify_of_a_batch_forwards_each_requests_leading_rows(
         assert not padded[:, width:].any()
     finally:
         drafter.set_decode_graph_query_extent(None)
+
+
+def _write_round_costs(root: str) -> None:
+    """Round costs (measure_run's round pass) of one padded batch: every
+    verify width and depth priced alike."""
+    widths = {str(w): [10.0, 0.0] for w in (4, 8, 16, NODES)}
+    entry = {"verify": widths, "depth": [0.5, 0.0]}
+    with open(os.path.join(root, "cost", ROUND_COSTS_FILE), "w") as f:
+        json.dump({"version": 1, "graph": {"2": entry}, "cf": {}}, f)
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_online_caps_bound_each_rounds_trees_and_learn_a_round_late(
+    tmp_path, monkeypatch
+) -> None:
+    """With ``TOKENSPEED_EAGLE_HARNESS_W_POLICY=online`` the online caps
+    pick each replayed round's cap (a fixed sequence here): its trees hold
+    at most the cap's nodes and its next forward verifies on the matching
+    width bucket. Each verify of one round's trees alone reaches the caps'
+    counts one round later, tagged with the cap those trees were drafted
+    under. An eager decode, whose next verify forwards the full window,
+    takes the widest cap; a round with prefills keeps the running one."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    _write_round_costs(str(tmp_path))
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_POLICY.override("online"):
+        rounds = _rounds(str(tmp_path), late=None, forward_cycles=0, shape=_TREE)
+    rounds.capture((2,))
+    drafter = rounds.drafter
+    online = drafter._online
+    assert isinstance(online, OnlineVerifyWidth)
+    assert online.caps == (4, 8, 16, NODES)
+    assert drafter.reads_mean_context_len
+    # Every verify accepts the root and its first two ranks.
+    path = torch.full((MAX_BS * NODES,), -1, dtype=torch.int32, device="cuda")
+    path.view(MAX_BS, NODES)[:, :3] = torch.tensor([0, 1, 2], dtype=torch.int32)
+    drafter._sampling_backend = SimpleNamespace(
+        accepted_path=lambda bs, n: path[: bs * n].view(bs, n)
+    )
+    plan = iter([8, 8, 4, 4, 16, 16])
+    monkeypatch.setattr(online, "plan", lambda key, ctx, bs: next(plan))
+    observed = []
+    monkeypatch.setattr(
+        online, "observe", lambda cap, bs, sums: observed.append((cap, bs, len(sums)))
+    )
+    rng = random.Random(7)
+    planned = []
+    for _ in range(6):
+        slots = rounds.draft(2, rng)
+        rounds.finish_round(2)
+        drafter.complete_round()
+        cap = drafter._tree_cap
+        planned.append(cap)
+        rows = drafter.prepare_decode_graph_token_layout(
+            rounds.decode_ctx(2), actual_bs=2, padded_bs=2
+        )
+        verify_num = int(drafter.policy.verify_num.item())
+        assert verify_num <= cap
+        assert rows == 2 * next(w for w in (4, 8, 16, NODES) if w >= verify_num)
+        parents = rounds.verify_tree(slots)[:2, NODES:]
+        assert (parents[:, cap:] == -1).all()
+    assert planned == [8, 8, 4, 4, 16, 16]
+    # Rounds 3 to 6 each read the verify of round 1 to 4's trees.
+    assert observed == [(cap, 2, 4) for cap in planned[:4]]
+    rounds.ladder = ()
+    rounds.draft(2, rng)
+    rounds.finish_round(2)
+    drafter.complete_round()
+    assert drafter._tree_cap == NODES
+    drafter._tree_cap = 8
+    assert drafter._online_round(2, None, num_extends=1) == 8
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_online_caps_without_round_costs_run_without_caps(tmp_path, caplog) -> None:
+    """Online caps need measure_run's round costs: without them the drafter
+    warns and runs as without a verify width policy."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    with (
+        caplog.at_level(logging.WARNING),
+        envs.TOKENSPEED_EAGLE_HARNESS_W_POLICY.override("online"),
+    ):
+        rounds = _rounds(str(tmp_path), late=None, forward_cycles=0, shape=_TREE)
+    assert rounds.drafter._online is None
+    assert rounds.drafter._w_policy == ""
+    assert not rounds.drafter.reads_mean_context_len
+    assert rounds.drafter.decode_graph_query_capacities(2) == (2 * NODES,)
+    assert ROUND_COSTS_FILE in caplog.text
 
 
 # The confidence rule below 3 requests, then widths 5, 2 (depth 1 still runs) and the full 16.
