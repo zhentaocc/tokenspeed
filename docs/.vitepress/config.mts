@@ -125,6 +125,10 @@ export default defineConfig({
           },
           { text: "Qwen3.8", link: "/recipes/qwen3-8" },
           {
+            text: "EAGLE-4 with EAGLE-Harness on MI355X",
+            link: "/guides/eagle4-mi355x"
+          },
+          {
             text: "Qwen3.8-Flash-Next",
             link: "/recipes/qwen3-8-flash-next"
           },
