@@ -32,9 +32,67 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import ClassVar
 
+import torch
+
 from tokenspeed.runtime.configs.model_config import ModelConfig
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (
+    BATCH_MIN_VERIFY_WIDTH,
+    w_policy,
+)
 from tokenspeed.runtime.layers.attention.configs.base import AttnComponentSpec
 from tokenspeed.runtime.utils.server_args import ServerArgs
+
+
+def packed_tree_verify(server_args: ServerArgs) -> bool:
+    """Whether a batch's draft-tree verify may run packed at narrower widths:
+    EAGLE-Harness trees other than ``chain_intensity``, without attention DP,
+    under a verify width policy (``TOKENSPEED_EAGLE_HARNESS_W_POLICY``; see
+    ``EagleHarness.decode_graph_query_capacities``). Other draft trees
+    (EAGLE3/MTP with ``topk > 1``) always verify the full window. The drafter
+    resolves the other full-window cases after the cache is sized (a policy
+    without its round costs, vocabulary-sharded or DP-sampled decode logits):
+    those servers still reserve the packed widths' node states, which no
+    verify reads."""
+    return bool(
+        server_args.eagle_harness
+        and server_args.speculative_compute_intensity != "chain_intensity"
+        and not server_args.mapping.has_attn_dp
+        and w_policy()
+    )
+
+
+def tree_node_state_nodes(
+    num_nodes: int,
+    packed_verify: bool,
+    *,
+    state_dtype: torch.dtype,
+    q_dtype: torch.dtype,
+) -> int:
+    """Node states per request a ReplaySSM draft tree of ``num_nodes`` nodes
+    with ``q_dtype`` q/k over a ``state_dtype`` state keeps: the full window's
+    if it verifies step by step (``gdn_tree_verify_needs_node_states``), else
+    the packed width ``BATCH_MIN_VERIFY_WIDTH``'s (4) if it does, 0 if neither
+    does. Every platform verifies 8 nodes or more chunked, so 4 is the widest
+    packed width stepping. Packed widths count only with ``packed_verify``
+    (``packed_tree_verify`` and more than one request per batch) and on
+    platforms without device-side graph launch, which verify the full window
+    only."""
+    from tokenspeed_kernel.ops.attention.gdn import gdn_tree_verify_needs_node_states
+    from tokenspeed_kernel.ops.sampling.eagle_harness import (
+        eagle_harness_device_chain_available,
+    )
+
+    dtypes = dict(state_dtype=state_dtype, q_dtype=q_dtype)
+    if gdn_tree_verify_needs_node_states(num_nodes, **dtypes):
+        return num_nodes
+    if (
+        packed_verify
+        and num_nodes > BATCH_MIN_VERIFY_WIDTH
+        and gdn_tree_verify_needs_node_states(BATCH_MIN_VERIFY_WIDTH, **dtypes)
+        and not eagle_harness_device_chain_available()
+    ):
+        return BATCH_MIN_VERIFY_WIDTH
+    return 0
 
 
 @dataclass(kw_only=True)
@@ -73,6 +131,9 @@ class LinearAttnConfig(AttnComponentSpec):
     replay_ssm: bool = False
     # Draft-tree verify windows (topk > 1); a ReplaySSM tree keeps node states in one shared workspace.
     draft_tree: bool = False
+    # Whether a batch's tree verify may run packed at narrower widths
+    # (``packed_tree_verify``); resolved only where a node-state workspace exists.
+    packed_tree_verify: bool = False
     # Explicit records per history slot and layer, including the verify window.
     # None lets the backend use its default replay behavior.
     history_capacity: int | None = None
