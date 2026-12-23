@@ -387,6 +387,9 @@ class MambaAttnBackend(AttentionBackend):
         # itself (resolved when a pool binds; see GdnAttnBackend).
         self._verify_fuses_output_norm = False
         self._verify_commit_ctx = None
+        # Rows per request of the round's verify graph: 1 for a one-row
+        # verify (EAGLE-Harness W=0 rounds), None for the window.
+        self._verify_payload_width: int | None = None
         self._verify_copy_tables: dict[str, torch.Tensor | int | None] | None = None
 
     @property
@@ -882,6 +885,29 @@ class MambaAttnBackend(AttentionBackend):
             return masks[:bs, :nodes]
         return None
 
+    def set_verify_query_width(self, rows_per_request: int | None) -> None:
+        """The rows per request the round's verify graph forwards (``None``:
+        the window). Cleared by the next verify metadata refresh."""
+        self._verify_payload_width = rows_per_request
+
+    def root_verify_decode_supported(self) -> bool:
+        """A one-row verify runs the plain decode step
+        (``_decodes_root_verify``)."""
+        return True
+
+    def _decodes_root_verify(self, bs: int, q_len_per_req: int) -> bool:
+        """A one-row tree verify (each request's root alone: an EAGLE-Harness
+        W=0 round; every other tree verify forwards two rows or more) runs
+        the plain decode step: it reads the committed state page and writes
+        the live one, exactly what the commit of the root, always accepted,
+        would write."""
+        return (
+            bs > 0
+            and q_len_per_req == 1
+            and self.tree_verify is not None
+            and self.deferred_state_commit
+        )
+
     def _verify_node_states(self, bs: int, nodes: int) -> torch.Tensor | None:
         """Per-node recurrent states a ``nodes``-node tree verify writes, or
         None where its kernel needs none (or the workspace is off)."""
@@ -1008,6 +1034,12 @@ class MambaAttnBackend(AttentionBackend):
         ctx = self._verify_commit_ctx
         if ctx is None:
             return
+        if self._verify_payload_width == 1 and self.tree_verify is not None:
+            # The root-only verify already wrote the live state pages
+            # (_decodes_root_verify).
+            self._verify_commit_ctx = None
+            self._verify_payload_width = None
+            return
         _, draft_token_num, read_pages_by_group = ctx
         bs = accepted_length.shape[0]
         group_ids = self._state_groups()
@@ -1080,6 +1112,7 @@ class MambaAttnBackend(AttentionBackend):
                 dst_row_strides=copy_tables["ssm_comp_stride"],
             )
         self._verify_commit_ctx = None
+        self._verify_payload_width = None
 
     def _cache_contract_state_blocks(
         self,
@@ -1669,6 +1702,8 @@ class MambaAttnBackend(AttentionBackend):
                     draft_token_num,
                     state_in_blocks_by_group,
                 )
+                # The drafter narrows it after this refresh (set_verify_query_width).
+                self._verify_payload_width = None
             else:
                 self._verify_commit_ctx = None
                 for group_id in self._state_groups():
@@ -1881,7 +1916,10 @@ class MambaAttnBackend(AttentionBackend):
         # the multi-token kernel path in forward_extend. `q` is None for
         # hybrid linear-attn layers; the token count comes from mixed_qkv.
         q_len_per_req = kwargs["mixed_qkv"].shape[0] // bs if bs > 0 else 1
-        if q_len_per_req > 1 or self.deferred_state_commit:
+        if q_len_per_req > 1 or (
+            self.deferred_state_commit
+            and not self._decodes_root_verify(bs, q_len_per_req)
+        ):
             kwargs.setdefault("seq_len", kwargs["mixed_qkv"].shape[0])
             return self.forward_extend(
                 q,

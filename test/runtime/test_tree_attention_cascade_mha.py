@@ -124,6 +124,7 @@ def _layer(dim: int, sliding_window_size: int = -1):
         scaling=dim**-0.5,
         logit_cap=0.0,
         sliding_window_size=sliding_window_size,
+        sliding_window_sink=0,
         fp8_kv_scales=None,
     )
 
@@ -434,17 +435,21 @@ def test_tree_cascade_graph_replay_matches_eager(lane_rows, kv_dtype):
         )
 
 
-@pytest.mark.parametrize("rows", [8, 16])
-def test_a_narrower_tree_verify_matches_the_padded_window(rows):
-    """One request verifying the first ``rows`` nodes of a 32-node window
-    (the EAGLE-Harness verify width buckets) attends as those rows of the
+@pytest.mark.parametrize(("rows", "bs"), [(8, 1), (16, 1), (1, 1), (1, 3)])
+def test_a_narrower_tree_verify_matches_the_padded_window(rows, bs):
+    """Requests verifying the first ``rows`` nodes of their 32-node windows
+    (one request's EAGLE-Harness verify width buckets, and a W=0 round's
+    root alone, one row per request) attend as those rows of the
     full-window verify do: each node sees only itself and earlier nodes, so
-    the window keys past ``rows``, unwritten in a narrower round (here NaN),
-    are masked out."""
-    gen = torch.Generator().manual_seed(rows)
+    the window keys past ``rows``, unwritten in a narrower round (here NaN,
+    or large for one row), are masked out. One row decodes over the
+    committed prefix and itself."""
+    gen = torch.Generator().manual_seed(rows + bs)
     nodes, dim = 32, 128
-    seq_lens = [300 + nodes]
+    seq_lens = [300 + 17 * i + nodes for i in range(bs)]
     backend = _backend(nodes, max_bs=8, is_draft=False, dim=dim)
+    # The capability EAGLE-Harness W=0 rounds require of the target.
+    assert backend.root_verify_decode_supported()
     table, q, bits, pool, _ = _problem(
         seq_lens, nodes, nodes, backend.max_num_pages, gen, dim
     )
@@ -456,29 +461,43 @@ def test_a_narrower_tree_verify_matches_the_padded_window(rows):
         [1 << i for i in range(nodes)], dtype=torch.int64, device="cuda"
     )
     mask = torch.zeros(8 * nodes, dtype=torch.int64, device="cuda")
-    mask[:nodes] = (bits & causal) | self_bits
+    mask[: bs * nodes] = (bits & causal.repeat(bs)) | self_bits.repeat(bs)
     backend.bind_tree_verify(
-        TreeVerifyInputs(mask, nodes, torch.zeros(8, nodes, dtype=torch.int32))
+        TreeVerifyInputs(
+            mask, nodes, torch.zeros(8, nodes, dtype=torch.int32, device="cuda")
+        )
     )
     lens = torch.tensor(seq_lens, dtype=torch.int32, device="cuda")
-    backend.refresh_decode_metadata(1, 1, lens, table)
-    padded = backend.forward_decode(q, None, None, _layer(dim), None, pool, 1)
-    padded = padded.view(-1, HQ, dim)[:rows].float().cpu()
+    backend.refresh_decode_metadata(bs, bs, lens, table)
+    padded = backend.forward_decode(q, None, None, _layer(dim), None, pool, bs)
+    padded = padded.view(bs, nodes, HQ, dim)[:, :rows].float().cpu()
 
     values = pool.get_value_buffer(0)
-    prefix = seq_lens[0] - nodes
-    for pos in range(prefix + rows, seq_lens[0]):
-        values[int(table[0, pos // PAGE]) * PAGE + pos % PAGE] = float("nan")
-    backend.refresh_decode_metadata(1, 1, lens, table)
-    narrow = backend.forward_decode(q[:rows], None, None, _layer(dim), None, pool, 1)
+    # One row decodes as a plain decode does: past its length it masks the
+    # keys but reads the values, which are stale there (finite), not NaN.
+    unwritten = float("nan") if rows > 1 else 1e4
+    for b, seq_len in enumerate(seq_lens):
+        for pos in range(seq_len - nodes + rows, seq_len):
+            values[int(table[b, pos // PAGE]) * PAGE + pos % PAGE] = unwritten
+    backend.refresh_decode_metadata(bs, bs, lens, table)
+    # Each request's leading rows, request-major (EagleHarness._narrow_verify).
+    narrow_q = q.view(bs, nodes, HQ, dim)[:, :rows].reshape(bs * rows, HQ, dim)
+    narrow = backend.forward_decode(narrow_q, None, None, _layer(dim), None, pool, bs)
+    # A narrower verify accumulates in another order than the padded one (the
+    # Triton cascade tiles its prefix decode by the row count and rounds that
+    # partial to bf16 before the window merge; one row decodes plainly), so an
+    # output may land two bf16 rounding steps (at most 2**-6 of its value) off.
     torch.testing.assert_close(
-        narrow.view(-1, HQ, dim).float().cpu(), padded, atol=2e-3, rtol=2e-3
+        narrow.view(bs, rows, HQ, dim).float().cpu(), padded, atol=2e-3, rtol=2**-6
     )
 
-    # Batches verify the full window.
-    backend.refresh_decode_metadata(2, 2, lens.repeat(2), table.repeat(2, 1))
-    with pytest.raises(ValueError, match="takes one request"):
-        backend.forward_decode(q[: 2 * rows], None, None, _layer(dim), None, pool, 2)
+    if rows > 1:
+        # Batches verify the full window, or their roots alone.
+        backend.refresh_decode_metadata(2, 2, lens.repeat(2), table.repeat(2, 1))
+        with pytest.raises(ValueError, match="takes one request"):
+            backend.forward_decode(
+                q[: 2 * rows], None, None, _layer(dim), None, pool, 2
+            )
 
 
 def test_tree_verify_refuses_a_sliding_window_layer():
