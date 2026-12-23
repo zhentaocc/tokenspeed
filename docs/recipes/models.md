@@ -234,6 +234,9 @@ Beam heading). Keep them when you edit this list. -->
 
 - <a id="qwen3-8"></a>[Qwen3.8](qwen3-8.md): Serve 2.4T-A95B on two nodes or
   27B on one GPU.
+- [Qwen3.8-27B with EAGLE-4 on MI355X](../guides/eagle4-mi355x.md): Learn how
+  EAGLE-4 and EAGLE-Harness work, then launch, check, benchmark and tune the
+  verify width table.
 - <a id="qwen3-8-flash-next"></a>[Qwen3.8-Flash-Next](qwen3-8-flash-next.md):
   Serve on NVIDIA or AMD with MTP and optional PLE and QSA.
 - <a id="qwen4-35b-a3b"></a>[Qwen4](qwen4.md): Serve FP8 or BF16 weights on
