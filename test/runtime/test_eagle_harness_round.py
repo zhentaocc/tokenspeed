@@ -302,8 +302,6 @@ class _DraftRunner:
         self.forward_cycles = forward_cycles
         # Forwards run (eagerly: a replayed graph runs none).
         self.forwards = 0
-        # Of them, K/V-only draft steps (``ctx.draft_kv_only``).
-        self.kv_only_forwards = 0
         self.device = torch.device("cuda")
         self.mapping = Mapping(rank=0, world_size=1)
         self.model = _DraftModel(self.mapping)
@@ -321,10 +319,6 @@ class _DraftRunner:
     ) -> Eagle4LogitsOutput | None:
         self.forwards += 1
         torch.cuda._sleep(self.forward_cycles)
-        if ctx.draft_kv_only:
-            # As the draft model: the K/V write alone, no output.
-            self.kv_only_forwards += 1
-            return None
         rows, hidden = input_ids.long(), captured_hidden_states
         if ctx.gather_ids is not None:
             rows, hidden = rows[ctx.gather_ids], hidden[ctx.gather_ids]
@@ -675,6 +669,15 @@ def _depths(parents: torch.Tensor) -> list[int]:
     return depths
 
 
+def _draft_drops_outputs(rounds: _Rounds, bs: int, *args) -> bool:
+    """Drafts a round's first step (``rounds.draft``); returns whether the
+    step dropped its outputs (a W=0 round's): it wrote no root children."""
+    children = rounds.drafter._round["tokens"][:bs]
+    children.fill_(-1)
+    rounds.draft(bs, *args)
+    return bool((children == -1).all())
+
+
 @pytest.mark.parametrize("timing", ["late_decisions", "slow_drafts", "graphs"])
 @torch.inference_mode()
 def test_rounds_write_the_same_trees_however_their_streams_interleave(
@@ -927,7 +930,7 @@ def test_w0_rounds_verify_the_root_alone_and_drafting_resumes(tmp_path, graphs) 
     at its batch. A batch that grew verifies the full window (the last round
     drafted none for its new requests). One that kept the W=0 batch's
     requests verifies their roots one row each from the W=0 row, whose draft
-    step drafts K/V only, and below it (one request) at the narrowest width
+    step drops its outputs, and below it (one request) at the narrowest width
     above one row, whose draft step drafts: that round drafts the tree of a
     drafter that never ran the W=0 rounds, and so do the rounds after it.
     Eager rounds (no round graphs: an eager decode verifies at a graph's
@@ -978,10 +981,10 @@ def test_w0_rounds_verify_the_root_alone_and_drafting_resumes(tmp_path, graphs) 
         if graphs:
             # The verify graph's width, over the requests the test drafts.
             drafter.set_decode_graph_query_extent(bs * width)
-        forwards, kv_only = runner.forwards, runner.kv_only_forwards
-        rounds.draft(bs, random.Random(i), slots)
-        # Only a one-row verify's draft step drafts K/V alone.
-        assert runner.kv_only_forwards == kv_only + (width == 1)
+        forwards = runner.forwards
+        dropped = _draft_drops_outputs(rounds, bs, random.Random(i), slots)
+        # Only a one-row verify's draft step drops its outputs.
+        assert dropped == (width == 1)
         rounds.finish_round(bs)
         drafter.complete_round()
         skip = bs >= 2
@@ -1254,8 +1257,8 @@ def test_a_w0_row_only_smaller_batches_read_still_carries_the_drafted_trees(
 @torch.inference_mode()
 def test_a_one_row_verify_from_the_w0_batch_drafts_kv_only(tmp_path) -> None:
     """A one-row verify (a graph's or an eager decode's) of a batch from the
-    table's W=0 row runs the draft step's K/V write alone (no head output)
-    and keeps the root as the next tree's; a wider verify (drafting resumes)
+    table's W=0 row runs the draft step and drops its outputs, and keeps
+    the root as the next tree's; a wider verify (drafting resumes)
     runs the whole draft step."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
@@ -1269,10 +1272,10 @@ def test_a_one_row_verify_from_the_w0_batch_drafts_kv_only(tmp_path) -> None:
     runner = drafter.draft_model_runner
     for bs, kv_only in ((2, True), (1, False), (2, False)):
         drafter.set_decode_graph_query_extent(bs * (1 if kv_only else 8))
-        forwards, kv_only_forwards = runner.forwards, runner.kv_only_forwards
-        rounds.draft(bs, random.Random(bs))
+        forwards = runner.forwards
+        dropped = _draft_drops_outputs(rounds, bs, random.Random(bs))
         assert runner.forwards == forwards + 1
-        assert runner.kv_only_forwards == kv_only_forwards + kv_only
+        assert dropped == kv_only
         rounds.finish_round(bs)
         drafter.complete_round()
         drafter.prepare_decode_graph_token_layout(
@@ -1290,7 +1293,8 @@ def test_w0_rounds_follow_the_batchs_context(tmp_path, graphs) -> None:
     (``{"1": [16], "2": [0, 8]}``) a round of two requests is W=0 when their
     mean prompt is short and drafts when it is long. A batch whose context
     grows past the W=0 entry leaves W=0 at once: its verify of the W=0
-    roots takes the next width up (the one-row verify drafts K/V only), whose
+    roots takes the next width up (the one-row verify's draft step drops its
+    outputs), whose
     draft step drafts the next round; short again, the batch is W=0 again.
     Graph replays and eager decodes alike."""
     _write_cost_data(
@@ -1306,7 +1310,6 @@ def test_w0_rounds_follow_the_batchs_context(tmp_path, graphs) -> None:
         rounds.capture((MAX_BS,))
     assert drafter._skip_round(2, 1023) and not drafter._skip_round(2, 1024)
     assert not drafter._skip_round(1, 0)
-    runner = drafter.draft_model_runner
     rng = random.Random(5)
     slots = rng.sample(range(POOL), 2)
     padded = rounds.padded_bs(2)
@@ -1331,10 +1334,8 @@ def test_w0_rounds_follow_the_batchs_context(tmp_path, graphs) -> None:
             # The verify graph's width over the two requests the test drafts;
             # an eager decode's holds from its layout.
             drafter.set_decode_graph_query_extent(rows // padded * 2)
-        kv_only = runner.kv_only_forwards
-        rounds.draft(2, rng, slots)
-        # Only the one-row verify drafts K/V alone.
-        assert runner.kv_only_forwards == kv_only + (rows == padded)
+        # Only the one-row verify's draft step drops its outputs.
+        assert _draft_drops_outputs(rounds, 2, rng, slots) == (rows == padded)
         rounds.finish_round(2)
         skip = ctx_len < 1024
         assert drafter._skip_inputs == skip
@@ -1351,8 +1352,8 @@ def test_served_sampled_trees_take_w0_rounds(tmp_path, graphs) -> None:
     W=0 from three requests). A W=0 round of greedy and sampling requests
     writes each one's root alone, with no parent, and publishes no draft q:
     the next verify reads no q (the root has no child) and draws the root's
-    token from p', as a plain decode does. Its one-row verify drafts K/V
-    only, and the round after it is W=0 too. Below the W=0 row the mixed
+    token from p', as a plain decode does. Its one-row verify's draft step
+    drops its outputs, and the round after it is W=0 too. Below the W=0 row the mixed
     batch drafts and publishes q again, only its sampling request's nodes
     carrying a slot. Graph replays and eager decodes alike."""
     _write_cost_data(
@@ -1369,7 +1370,6 @@ def test_served_sampled_trees_take_w0_rounds(tmp_path, graphs) -> None:
     assert drafter._w0_from == 3
     if graphs:
         rounds.capture((MAX_BS,))
-    runner = drafter.draft_model_runner
     rng = random.Random(17)
     slots = rng.sample(range(POOL), 3)
     # The first request greedy, the others sampling.
@@ -1383,16 +1383,14 @@ def test_served_sampled_trees_take_w0_rounds(tmp_path, graphs) -> None:
 
     def run(bs: int, rows: int | None, kv_only: bool) -> torch.Tensor:
         """A round of the first ``bs`` requests behind a ``rows``-row verify
-        (None: the first round), whose draft step drafts K/V only when
+        (None: the first round), whose draft step drops its outputs when
         ``kv_only``; returns their next verify trees."""
         if graphs:
             # The verify graph's width over the requests the test drafts; an
             # eager decode's holds from its layout.
             drafted = None if rows is None else rows // rounds.padded_bs(bs) * bs
             drafter.set_decode_graph_query_extent(drafted)
-        kv_only_forwards = runner.kv_only_forwards
-        rounds.draft(bs, rng, slots[:bs])
-        assert runner.kv_only_forwards == kv_only_forwards + kv_only
+        assert _draft_drops_outputs(rounds, bs, rng, slots[:bs]) == kv_only
         rounds.finish_round(bs, params[:bs])
         drafter.complete_round()
         return rounds.verify_tree(slots[:bs])
@@ -1418,7 +1416,8 @@ def test_served_sampled_trees_take_w0_rounds(tmp_path, graphs) -> None:
     assert (drafted[0, 1:num] == -1).all() and (drafted[1, 1:num] >= 0).any()
     before = published()
     # W=0 from three requests: the third request's first verify reads the
-    # full window, the next the roots one row each, which drafts K/V only.
+    # full window, the next the roots one row each, which drops its draft
+    # outputs.
     rows, padded = layout(3), rounds.padded_bs(3)
     assert rows == padded * NODES
     for w0_round in range(2):
@@ -2783,8 +2782,8 @@ def test_an_eager_w0_decode_forwards_each_requests_root_alone(tmp_path, bs) -> N
     captured) after a W=0 round (the table's W=0 row at the batch's size,
     ``{"<bs>": [0]}``) forwards each request's root alone, eagerly: one row
     per request, the full window's first on the same inputs, bit for bit, and
-    the rows past it zero. Its draft step drafts K/V only, so the next round
-    is W=0 too."""
+    the rows past it zero. Its draft step drops its outputs, so the next
+    round is W=0 too."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
     )

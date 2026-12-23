@@ -215,9 +215,9 @@ class EagleHarness(Eagle4):
     size; host-launched rounds only) draft no depth: ``complete_round`` writes
     a root-only tree, which the next forward verifies one row per request, on
     a one-row decode graph within the captured batch sizes and eagerly past
-    them. ``draft`` still runs in that forward, writing K/V only, so the draft
-    cache and the verified state follow every accepted token and the next
-    drafting round resumes from them.
+    them. ``draft``'s first step still runs in that forward (its outputs
+    dropped), so the draft cache and the verified state follow every accepted
+    token and the next drafting round resumes from them.
     """
 
     def __init__(self, *args, harness: EagleHarnessConfig, **kwargs) -> None:
@@ -306,7 +306,7 @@ class EagleHarness(Eagle4):
         self._w0_from = 0
         # The next forward's inputs are a W=0 round's root-only trees.
         self._skip_inputs = False
-        # The graph the forward replays drafted K/V only: its round is W=0.
+        # The graph the forward replays drops its draft outputs: its round is W=0.
         self._kv_only_round = False
         # The mean context length of the batch a prefill's requests join (the
         # last round's, joins included).
@@ -619,8 +619,8 @@ class EagleHarness(Eagle4):
         A round is W=0 where its batch's entry for the batch's mean context
         length is (``_skip_round``), on decode graphs and eager decodes
         alike. The forwards that may verify one (``_serves_w0``) add a
-        one-row verify, which drafts K/V only, so a round from it reads no
-        draft output and the next round is W=0 too; a round that drafts
+        one-row verify, whose draft step drops its outputs, so a round from it
+        reads no draft output and the next round is W=0 too; a round that drafts
         verifies at a wider width (``prepare_decode_graph_token_layout``)."""
         caps = self._verify_caps
         table = caps.w_table if caps is not None else None
@@ -783,16 +783,14 @@ class EagleHarness(Eagle4):
         if query is not None and self._drafts_kv_only(query // bs, bs):
             # A one-row verify (a graph or an eager decode) from the W=0 batch
             # size: its round is W=0 (finish_round), whose tree is the root
-            # alone.
-            self._run_first_step(bs, draft_input, narrowing, kv_only=True)
+            # alone. The step keeps its K/V and drops its outputs.
+            self._run_first_step(bs, draft_input, narrowing)
             pool["tokens"][:bs, 0] = next_tokens[:, 0]
             state["rows"][:bs].copy_(
                 self.input_buffers.state_write_req_pool_indices_buf[:bs]
             )
             return next_tokens
-        logits_output, _ = self._run_first_step(
-            bs, draft_input, narrowing, kv_only=False
-        )
+        logits_output, _ = self._run_first_step(bs, draft_input, narrowing)
 
         # Depth 1: the root's K best children (head softmax, best first).
         top_p, top_tokens = logits_output.draft_topk
@@ -956,7 +954,7 @@ class EagleHarness(Eagle4):
             else:
                 measurement.record_verify(bs)
         else:
-            # A K/V-only draft step left no children: W=0 whatever the batch.
+            # A dropped-output draft step left no children: W=0 whatever the batch.
             # A prefill-only forward's requests join the running decode batch,
             # whose next verify reads this round's width: decide W=0 by both
             # (else a small prefill makes the whole batch verify full trees).
@@ -1220,7 +1218,7 @@ class EagleHarness(Eagle4):
                 and not self._skip_round(actual_bs, self.input_buffers.mean_context_len)
             ):
                 # Out of W=0 (the context grew past its entries): the one-row
-                # verify drafts K/V only, so verify the roots on the next width.
+                # verify drops its draft outputs, so verify the roots on the next width.
                 rows = capacities[1]
             if self._round_stats is not None:
                 self._round_stats.record_verify(verify_num, rows // padded_bs)
