@@ -51,6 +51,12 @@ mean, weighted per request: a round of ``bs`` requests weighs
   interval doubling while probes change nothing, reset when the accepted
   length drifts or the cap moves) and on a band's first round.
 
+Where the target's attention verifies a root alone exactly (``w0``), cap
+0 is a candidate too: a W=0 round drafts nothing and the next forward
+verifies each request's root alone, one row (``rate(0) = 1 / F_1(ctx)``,
+one token per request). W=0 rounds teach no accepted length; the probes of
+the widest cap keep every cap's (and so the way back) current.
+
 Every round counts, a fully accepted or fully rejected one too: keeping only
 rounds with ``1 < AL < verify`` biases the mean (by +10 % to -28 % in
 measured serving) toward the middle. A switch needs a ``hysteresis`` gain and
@@ -91,6 +97,7 @@ class OnlineVerifyWidth:
             widths, the window last); ``AcceptCounts`` counts per cap in this
             order.
         caps_of: A key's caps (its verify graph widths).
+        w0: Whether cap 0 (a W=0 round) is a candidate too.
         alpha: An accepted length's EMA weight per round of ``full_bs`` or
             more requests (and per round for the depths and widths).
         full_bs: The requests a round needs for the full ``alpha``.
@@ -107,6 +114,7 @@ class OnlineVerifyWidth:
         *,
         caps: Sequence[int],
         caps_of: Callable[[int], Sequence[int]],
+        w0: bool = False,
         alpha: float = 0.3,
         full_bs: int = 16,
         hysteresis: float = 0.02,
@@ -119,6 +127,7 @@ class OnlineVerifyWidth:
         self.caps = tuple(caps)
         self._index = {cap: i for i, cap in enumerate(self.caps)}
         self._caps_of = caps_of
+        self.w0 = w0
         self.alpha = alpha
         self.full_bs = full_bs
         self.hysteresis = hysteresis
@@ -167,7 +176,7 @@ class OnlineVerifyWidth:
         between them as they last ran: the acceptance moves together, the
         wider caps' gain over it changes slowly."""
         cur = self.cur
-        if cur < cap and self.al[cur] is not None:
+        if cur < cap and self.al.get(cur) is not None:
             value = self.estimate(cur, band)
             for c in self.caps:
                 if cur < c <= cap:
@@ -206,8 +215,11 @@ class OnlineVerifyWidth:
 
     def rate(self, key: int, ctx: float, cap: int, bs: int = 1) -> float | None:
         """Accepted tokens per millisecond at ``cap`` for ``bs`` requests
-        (None: unpriced)."""
+        (None: unpriced); cap 0 (W=0) accepts one token in ``F_1``."""
         costs = self.costs
+        if cap == 0:
+            ms = costs.verify(key, ctx, 1)
+            return None if ms is None or ms <= 0 else 1.0 / ms
         al = self.estimate(cap, size_band(bs))
         dep = costs.depth(key, ctx)
         if al is None or dep is None:
@@ -224,7 +236,8 @@ class OnlineVerifyWidth:
         return None if cycle <= 0 else al / cycle
 
     def candidates(self, key: int) -> list[int]:
-        return [c for c in self._caps_of(key) if c in self._index]
+        caps = [c for c in self._caps_of(key) if c in self._index]
+        return [0, *caps] if self.w0 else caps
 
     # --- Decisions ---
 
@@ -246,8 +259,9 @@ class OnlineVerifyWidth:
         cur = self.cur if self.cur in candidates else widest
         rates = {c: self.rate(key, ctx, c, bs) for c in candidates}
         if rates.get(cur) is None:
-            # Nothing priced at the running cap (none of it seen): the widest.
-            return widest if rates.get(widest) is None else cur
+            # Nothing priced at the running cap (none of it seen; W=0: no F_1
+            # here): the widest.
+            return widest if cur == 0 or rates.get(widest) is None else cur
         best = max((c for c in candidates if rates[c] is not None), key=rates.get)
         if (
             best != cur
@@ -367,24 +381,29 @@ class OnlineVerifyWidth:
 
 
 class SweepVerifyWidth:
-    """Runs every cap in turn, ``block`` rounds each, widest first, for the
-    round cost measurement (``measure_run``'s round pass)."""
+    """Runs every cap in turn, ``block`` rounds each, widest first (W=0,
+    cap 0, last when ``w0``), for the round cost measurement
+    (``measure_run``'s round pass)."""
 
     def __init__(
         self,
         *,
         caps: Sequence[int],
         caps_of: Callable[[int], Sequence[int]],
+        w0: bool = False,
         block: int = 6,
     ) -> None:
         self.caps = tuple(caps)
         self._caps_of = caps_of
+        self.w0 = w0
         self.block = block
         self.rounds = 0
         self._counts: collections.Counter[int] = collections.Counter()
 
     def plan(self, key: int, ctx: float, bs: int) -> int:
         cycle = sorted((c for c in self._caps_of(key) if c in self.caps), reverse=True)
+        if self.w0:
+            cycle.append(0)
         return cycle[(self.rounds // self.block) % len(cycle)]
 
     def start_round(self, cap: int, bs: int) -> None:

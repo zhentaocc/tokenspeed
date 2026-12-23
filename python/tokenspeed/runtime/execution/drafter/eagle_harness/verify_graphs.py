@@ -43,10 +43,12 @@ MIN_VERIFY_WIDTH = 8
 # rows, and EAGLE-4 normalizes every width's cost by width 1's and tiers the
 # batch size by width 8's ratio to it. Padding widths 1 and 4 to 8 rows reads
 # as a flat cost up to width 8 (the cheapest tier at every batch size) and
-# prices the step to 16 in units of a width-8 verify. Width 1 (the root alone)
-# runs as 4 rows: a one-row verify would take the attention backends' decode
-# path, and a batch's verify is weight-bound up to about 128 rows. Linear
-# attention packs a batch's tree verify from width 4 (tree_node_state_nodes).
+# prices the step to 16 in units of a width-8 verify. Width 1 (a drafted root
+# alone) runs as 4 rows: a one-row verify takes the attention backends' decode
+# path, and a batch's verify is weight-bound up to about 128 rows. Only W=0
+# rounds' roots verify one row each, where the target's attention decodes them
+# exactly (EagleHarness.decode_graph_query_capacities). Linear attention packs
+# a batch's tree verify from width 4 (tree_node_state_nodes).
 BATCH_MIN_VERIFY_WIDTH = 4
 # TOKENSPEED_EAGLE_HARNESS_W_POLICY's values: off, online caps, and the
 # round pass's sweep.

@@ -30,9 +30,11 @@ to the next one's::
 ``F_w``: the verify forward at graph width ``w`` (rows per request) and all
 the cycle runs whatever the depth (the draft's first step, the sampler, the
 output copies, the finalize, the host's gap); ``dep``: one draft depth;
-``D``: the depths the round drafts; ``ctx``: the batch's mean context
-length. Each is a line ``a + b * ctx / 1000`` (milliseconds), per key: the
-decode graph's padded batch (an eager round is not timed).
+``D``: the depths the round drafts (none in a W=0 round, whose next
+verify takes each request's root alone: ``F_1``); ``ctx``: the batch's
+mean context length. Each is a line ``a + b * ctx / 1000``
+(milliseconds), per key: the decode graph's padded batch (an eager round
+is not timed).
 
 The terms are fitted (:func:`fit_round_costs`) from the rounds a serving
 engine times (:class:`RoundTimer`, ``TOKENSPEED_EAGLE_HARNESS_W_POLICY=sweep``,
@@ -282,6 +284,10 @@ def round_samples(records: Iterable[dict]) -> list[dict]:
             continue
         width, depths = r["vw"], r["ds"]
         if width <= 0:
+            continue
+        if r.get("cap") == 0 and width > 1:
+            # Entering W=0: a drafted tree's verify, then a round drafting
+            # nothing, whose finalize writes the root alone.
             continue
         out.append(
             dict(

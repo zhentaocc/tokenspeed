@@ -190,6 +190,27 @@ def test_round_costs_scale_a_width_past_the_keys_holding_it() -> None:
     assert costs.verify(128, 0, 16) == pytest.approx(112.0)
 
 
+def test_fit_round_costs_reads_f1_off_w0_rounds() -> None:
+    """A W=0 round drafts no depth: its cycle is ``F_1``, the one-row
+    verify of the roots. The round entering W=0 (a drafted tree's verify,
+    then a round drafting nothing, whose finalize writes the root alone) is
+    left out, and W=0 holds no cap's depth or verify widths."""
+    rng = random.Random(1)
+    w0 = []
+    for ctx in (256, 2048, 4096, 7552):
+        for _ in range(30):
+            c = ctx + rng.randint(0, 500)
+            w0.append({**_round(8, c, 16, 0, cap=0, vcap=16), "cycle": 1.0})
+            w0.append(_round(8, c, 1, 0, cap=0, vcap=0))
+    fitted = fit_round_costs(_records() + w0)
+    entry = fitted["graph"]["8"]
+    for width in (1, 16):
+        a, b = entry["verify"][str(width)]
+        assert a == pytest.approx(_f(width, 0.0), abs=1e-6)
+        assert b == pytest.approx(1.0, abs=1e-6)
+    assert "0" not in entry["caps"] and entry["caps"]["16"]["mix"] == {"16": 1.0}
+
+
 def test_write_round_costs_merges_and_loads(tmp_path) -> None:
     cost_dir = str(tmp_path / "cost")
     assert load_round_costs(cost_dir) is None
@@ -230,7 +251,7 @@ def _feed(
 ):
     """Run ``rounds`` rounds of ``bs`` requests whose trees accept ``al[C]``
     per request within their first ``C`` ranks (a round's counts come back a
-    round late)."""
+    round late; a W=0 round, cap 0, drafts no tree to count)."""
     caps = []
     pending = None
     for _ in range(rounds):
@@ -240,10 +261,10 @@ def _feed(
         cap = ctrl.plan(key, ctx, bs)
         ctrl.start_round(cap, bs)
         caps.append(cap)
-        ctrl.observe_round(cap, {4: 3, 8: 5, 16: 7}[cap])
+        ctrl.observe_round(cap, {0: 0, 4: 3, 8: 5, 16: 7}[cap])
         ctrl.observe_width(cap, cap)
-        sums = [al[c] * bs if c <= cap else 0 for c in _CAPS]
-        pending = (cap, bs, sums)
+        if cap:
+            pending = (cap, bs, [al[c] * bs if c <= cap else 0 for c in _CAPS])
     return caps
 
 
@@ -366,6 +387,54 @@ def test_online_weighs_a_round_by_its_requests() -> None:
     assert ctrl.estimate(16) == pytest.approx(4.0 + 0.3 * (8.0 - 4.0))
 
 
+def _w0_costs() -> RoundCosts:
+    """``_costs`` with ``F_1`` (a W=0 round's one-row verify) at 9 ms."""
+    fitted = fit_round_costs(_records())
+    fitted["graph"]["8"]["verify"]["1"] = [9.0, 0.0]
+    return RoundCosts({"version": 1, **fitted})
+
+
+def test_online_w0_rate_is_one_token_per_one_row_verify() -> None:
+    ctrl = _controller(_w0_costs(), w0=True)
+    assert ctrl.candidates(8) == [0, *_CAPS] and _controller().candidates(8) == [*_CAPS]
+    assert ctrl.rate(8, 2000, 0, 10) == pytest.approx(1.0 / 9.0)
+    # No F_1 measured: W=0 is unpriced, and a running W=0 leaves for the widest.
+    ctrl = _controller(w0=True)
+    assert ctrl.rate(8, 2000, 0, 10) is None
+    ctrl.cur = 0
+    assert ctrl.plan(8, 2000, 10) == 16
+
+
+def test_online_w0_runs_where_drafting_does_not_pay_and_learns_nothing() -> None:
+    """Nothing accepted: one token per ``F_1`` beats every cap's cycle, so
+    the caps settle at W=0, whose rounds teach no accepted length."""
+    ctrl = _controller(_w0_costs(), w0=True, dwell=2, probe_interval=(1024, 1024))
+    caps = _feed(ctrl, {4: 1.0, 8: 1.0, 16: 1.0}, 30)
+    assert caps[-1] == 0 and ctrl.cur == 0 and ctrl.switches == 1
+    al, depth = dict(ctrl.al), dict(ctrl.depth)
+    assert _feed(ctrl, {4: 3.0, 8: 5.0, 16: 8.0}, 30) == [0] * 30
+    assert ctrl.al == al and ctrl.depth == depth
+
+
+def test_online_w0_probes_the_widest_cap_and_leaves_on_a_risen_acceptance() -> None:
+    """At W=0 the widest cap's probes run at doubling intervals and refresh
+    every cap's accepted length: once drafting pays again, the caps leave
+    W=0."""
+    ctrl = _controller(
+        _w0_costs(), w0=True, dwell=2, probe_rounds=3, probe_interval=(16, 64)
+    )
+    caps = _feed(ctrl, {4: 1.0, 8: 1.0, 16: 1.0}, 200)
+    first = caps.index(0)
+    assert set(caps[first:]) == {0, 16} and ctrl.cur == 0
+    probes = [i for i in range(first, len(caps)) if caps[i] == 16]
+    runs = [i for i in probes if i - 1 not in probes]
+    gaps = [b - a for a, b in zip(runs, runs[1:])]
+    assert len(runs) >= 3 and gaps == sorted(gaps) and gaps[-1] > gaps[0]
+    caps = _feed(ctrl, {4: 3.0, 8: 5.0, 16: 8.0}, 100)
+    assert caps[-1] != 0 and ctrl.cur != 0
+    assert ctrl.al[16] == pytest.approx(8.0, rel=0.05)
+
+
 def test_sweep_runs_every_cap_in_blocks() -> None:
     sweep = SweepVerifyWidth(
         caps=_CAPS, caps_of=lambda key: (8, 16) if key == 1 else _CAPS, block=2
@@ -377,6 +446,14 @@ def test_sweep_runs_every_cap_in_blocks() -> None:
         seen.append(cap)
     assert seen == [16, 16, 8, 8, 4, 4] * 2
     assert sweep.plan(1, 0, 1) in (16, 8)
+    # W=0 last.
+    sweep = SweepVerifyWidth(caps=_CAPS, caps_of=lambda key: _CAPS, w0=True, block=2)
+    seen = []
+    for _ in range(8):
+        cap = sweep.plan(8, 0, 8)
+        sweep.start_round(cap, 8)
+        seen.append(cap)
+    assert seen == [16, 16, 8, 8, 4, 4, 0, 0]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
