@@ -393,6 +393,8 @@ class _DeviceDrafter:
         self.policy = policy
         k, verify_num = policy.node_top_k, policy.verify_num_limit
         self.bs = 0
+        # The round's online verify cap (None: none).
+        self.verify_cap: int | None = None
         self.live_rows = torch.zeros((1,), dtype=torch.int32, device=_DEVICE)
         # Column 0 of a [rows, 2] buffer: a strided frontier, padded as the drafter's.
         rows = torch.zeros((_FRONTIER_ROWS, 2), dtype=torch.int64, device=_DEVICE)
@@ -441,7 +443,7 @@ class _DeviceDrafter:
 
     def step(self) -> None:
         """A whole round."""
-        self.policy.next_round(self.bs)
+        self.policy.next_round(self.bs, verify_cap=self.verify_cap)
         if self.graph is None:
             self._launch()
         else:
@@ -579,6 +581,65 @@ def test_triton_policy_kernels_do_not_recompile_across_rounds(tmp_path) -> None:
             load(bs, i + 1)
             device.step()
     assert [c.call_count for c in compiles] == [0, 0, 0]
+
+
+@pytest.mark.skipif(
+    not current_platform().is_amd,
+    reason="only a published verify_num (the Triton policy build, AMD) is capped",
+)
+def test_online_verify_cap_caps_every_batch_size(tmp_path) -> None:
+    """An online verify cap (next_round's ``verify_cap``) caps any batch
+    size's round, its verify floor and the verify history, which a narrower
+    cap clamps and a wider one restarts at it; without one the round is
+    uncapped again."""
+    s = _HIGH
+    _write_cost_dir(
+        str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
+    )
+    cost_data = load_cost_data(str(tmp_path / "cost"))
+    policy = _policy(cost_data, topk=s.topk, depth=s.depth, verify=s.verify)
+    device = _DeviceDrafter(policy, 8)
+    rounds = iter(_rounds(8, 12, s.topk, s.depth, s.verify, s.max_count))
+
+    def step(bs: int, cap: int | None) -> _Outcome:
+        cache_len, deltas, _, scores = next(rounds)
+        top = torch.tensor([scores] * bs)
+        device.verify_cap = cap
+        device.load(_Round(bs, cache_len * bs, False, torch.tensor(deltas), top))
+        device.step()
+        outcome = device.outcome()
+        _assert_round(policy, outcome)
+        return outcome
+
+    assert step(2, s.verify).past_verify_num == s.verify
+    for bs in (1, 2, 4):
+        outcome = step(bs, 4)
+        assert outcome.past_verify_num == 4 and outcome.verify_num <= 4
+        assert max(outcome.work_sizes) <= 4
+    assert int(policy._hist.max()) <= 4
+    outcome = step(1, s.verify)
+    assert outcome.past_verify_num == s.verify
+    assert int(policy._hist[:, :-1].min()) == s.verify
+    # A round without a cap: none in the state.
+    policy.next_round(2)
+    assert int(policy._state[device_policy._VERIFY_CAP].item()) == 0
+
+
+def test_device_chained_rounds_refuse_an_online_verify_cap(tmp_path) -> None:
+    """Device-chained tree rounds (CUDA) never publish their verify_num, so
+    they verify the full window: the policy refuses an online cap."""
+    s = _HIGH
+    _write_cost_dir(
+        str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
+    )
+    cost_data = load_cost_data(str(tmp_path / "cost"))
+    with patch.object(
+        device_policy, "eagle_harness_device_chain_available", lambda: True
+    ):
+        policy = _policy(cost_data, topk=s.topk, depth=s.depth, verify=s.verify)
+    policy.next_round(2)
+    with pytest.raises(ValueError, match="online verify caps"):
+        policy.next_round(2, verify_cap=4)
 
 
 @pytest.mark.parametrize("sampled", [False, True])
