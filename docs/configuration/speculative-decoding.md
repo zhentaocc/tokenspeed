@@ -185,7 +185,8 @@ python -m tokenspeed.runtime.execution.drafter.eagle_harness.measure_run \
 
 The round pass serves each decode graph's batch size at prompt lengths of
 256 to 7552 tokens (`--round-contexts`), with every verify cap in turn
-(`TOKENSPEED_EAGLE_HARNESS_W_POLICY=sweep`), times each round on the GPU,
+and W=0 last (`TOKENSPEED_EAGLE_HARNESS_W_POLICY=sweep`; W=0 rounds time
+`F_1`, see below), times each round on the GPU,
 and fits `RUN/cost/round_costs.json`: per batch, a round of verify graph
 width `w` that drafts `D` depths at mean context `ctx` takes
 `F_w(ctx) + D * dep(ctx)`, each term linear in `ctx`. `F_w` holds the whole
@@ -235,6 +236,15 @@ rate(C) = AL(C) / (F(C, ctx) + D_C * dep(ctx))
   forwards the full window too, drafts under the widest. Verifies of the
   full window (a request joining, an eager decode) or beside a prefill do
   not count.
+- Where the target's attention verifies a root alone exactly
+  (`--attention-backend mha`), cap 0, a W=0 round, is a candidate too:
+  `rate(0) = 1 / F_1(ctx)`, one token per request. A W=0 round drafts no
+  depth, and the next forward verifies each request's root alone, one row
+  per request on a one-row decode graph (a plain decode); its draft step
+  keeps the draft's K/V and drops its outputs, so that round is W=0 too.
+  W=0 rounds teach no acceptance: the widest cap's probes keep every cap's
+  estimate current, and leaving W=0 verifies the roots at the next width.
+  Prefill-only rounds join the decode batch's verify.
 
 The acceptance counts come back from the decode graph a round late, read
 when the next round opens, behind its queued forward: a drafting round's
