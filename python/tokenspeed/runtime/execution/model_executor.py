@@ -1043,6 +1043,7 @@ class ModelExecutor:
             )
         )
         self.drafter.bind_tree(self.tree_spec)
+        self.input_buffers.reads_mean_context_len = self.drafter.reads_mean_context_len
 
     def _compact_accepted_tree(
         self, bs: int, logits_output: LogitsProcessorOutput
