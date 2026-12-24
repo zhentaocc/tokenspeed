@@ -27,7 +27,9 @@ from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
 from tokenspeed_kernel.ops.sampling.eagle_harness import (
     eagle_harness_logit_rows_available,
     eagle_harness_residual_sample,
+    eagle_harness_residual_sample_compact,
     eagle_harness_tree_reject_sample,
+    eagle_harness_tree_reject_sample_compact,
 )
 
 from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ, TreeVerifyBatch
@@ -53,6 +55,10 @@ class TreeRejectionSampler:
     where the kernels take logit rows (``logit_rows``): given each row's
     ``softmax_row_stats``, the verify recomputes the entries it reads from
     the logits, and the bonus rebuilds its row.
+
+    With ``table_ids``, p' comes as a table of each row's kept tokens
+    (``target_probs_top_k_compact``): the same accept decisions, without
+    reading or rewriting dense rows.
     """
 
     def __init__(self, max_bs: int, device: torch.device | str) -> None:
@@ -79,6 +85,7 @@ class TreeRejectionSampler:
         accept_length: torch.Tensor,
         argmax: torch.Tensor | None = None,
         row_stats: torch.Tensor | None = None,
+        table_ids: torch.Tensor | None = None,
     ) -> None:
         """Verify ``candidates`` (``[bs, N]`` tree tokens) against the target
         ``probs`` (``[bs * N, V]`` fp32 p') of ``logits`` (``[bs * N, V]``),
@@ -92,7 +99,10 @@ class TreeRejectionSampler:
         With ``row_stats`` (``softmax_row_stats`` of ``logits``, fp32 ``[bs
         * N, 3]``) the target is ``softmax(logits / T)``, recomputed from the
         logits: ``probs`` is then only ``[>= bs, V]`` fp32 scratch for the
-        bonus rows."""
+        bonus rows.
+
+        With ``table_ids`` (int32 ``[bs * N, T]``), ``probs`` is the
+        compact p' (fp32 ``[bs * N, T]``) of ``target_probs_top_k_compact``."""
         bs, n = candidates.shape
         last_row = self.last_row[:bs]
         if argmax is None:
@@ -108,8 +118,21 @@ class TreeRejectionSampler:
                 torch.empty((bs * n, width), dtype=torch.float32, device=logits.device),
             )
             logit_rows = dict(logits=logits, row_stats=row_stats, overrides=overrides)
-        eagle_harness_tree_reject_sample(
-            probs,
+        if table_ids is None:
+            reject = eagle_harness_tree_reject_sample
+            residual = eagle_harness_residual_sample
+            residual_rows = reject_rows = (probs,)
+        else:
+            if row_stats is not None:
+                raise ValueError(
+                    "TreeRejectionSampler: compact tables take no logit rows"
+                )
+            reject = eagle_harness_tree_reject_sample_compact
+            residual = eagle_harness_residual_sample_compact
+            residual_rows = (probs, table_ids)
+            reject_rows = (probs, table_ids, logits.shape[1])
+        reject(
+            *reject_rows,
             candidates.to(torch.int32),
             tree.parents,
             req_pool_indices if draft_q is not None else None,
@@ -126,8 +149,8 @@ class TreeRejectionSampler:
             last_row,
             **logit_rows,
         )
-        eagle_harness_residual_sample(
-            probs,
+        residual(
+            *residual_rows,
             last_row,
             final_coins,
             top_ks,

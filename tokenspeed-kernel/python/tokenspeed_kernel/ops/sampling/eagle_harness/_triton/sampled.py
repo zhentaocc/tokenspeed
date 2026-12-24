@@ -237,7 +237,8 @@ def _next_child(parents, idx, n, node, after):
     ]
 )
 def _tree_reject_nodes_kernel(
-    probas_ptr,  # fp32 [rows >= bs * n, vocab], unit column stride (dense rows)
+    probas_ptr,  # fp32 [rows >= bs * n, vocab] (COMPACT: [rows, TBL_PAD]), unit column stride
+    table_ids_ptr,  # int32 [rows, TBL_PAD], probas' strides (COMPACT)
     probas_stride,
     tokens_ptr,  # int32 [bs, n]
     parents_ptr,  # int32 [bs, n]
@@ -266,9 +267,16 @@ def _tree_reject_nodes_kernel(
     N_PAD: tl.constexpr,
     BLOCK_NC: tl.constexpr,
     BLOCK_V: tl.constexpr,
+    COMPACT: tl.constexpr,
+    TBL_PAD: tl.constexpr,
 ):
     """Picks node ``node`` of request ``b``'s accepted child (one program
     each), rewriting the node's target row where it rejects.
+
+    A ``COMPACT`` row is a table of the ``TBL_PAD`` ids its target may hold
+    mass at (``table_ids``, ascending, int32 max past them) and their
+    probabilities (``probas``); the target is 0 at every other id. Lookups
+    and rewrites go through the table, with the dense row's arithmetic.
 
     * sampled (the first child has a q slot): recursive rejection. Child
       ``x`` at q position ``pos`` is accepted when ``coin * q_i * z <
@@ -308,6 +316,7 @@ def _tree_reject_nodes_kernel(
             # The tokens the no-q children zeroed (at their node index) and the pinned argmax.
             zeroed = tl.full([N_PAD], -1, tl.int32)
             pin = tl.full((), -1, tl.int32)
+        t_row = table_ids_ptr + row * probas_stride
         child = _next_child(parents, idx, num_nodes, node, node)
         # A node past the tree is never reached: its target row may be unset.
         past_tree = (node > 0) & (tl.sum(tl.where(idx == node, parents, 0)) < 0)
@@ -332,6 +341,14 @@ def _tree_reject_nodes_kernel(
                 x = tl.load(logits_row + ids, mask=live & in_vocab, other=0.0)
                 p = softmax_value(x, inv_temp, row_max, inv_sum)
                 p = tl.where(live & in_vocab, p, 0.0)
+            elif COMPACT:
+                # A candidate's p' is its table entry, or 0 off the table.
+                k = tl.arange(0, TBL_PAD)
+                tbl_ids = tl.load(t_row + k)
+                hit = live[:, None] & (ids[:, None] == tbl_ids[None, :])
+                at_k = tl.sum(tl.where(hit, k[None, :], 0), axis=1)
+                listed = tl.sum(hit.to(tl.int32), axis=1) > 0
+                p = tl.load(p_row + at_k, mask=listed, other=0.0)
             else:
                 p = tl.load(p_row + ids, mask=live, other=0.0)
             q_left = tl.sum(tl.where(live, q, 0.0))
@@ -400,6 +417,25 @@ def _tree_reject_nodes_kernel(
                         v = softmax_value(x_v, inv_temp, row_max, inv_sum)
                         best_v, best_i = _argmax_fold(v, v_idx, v_ok, best_v, best_i)
                     pin = best_i
+            elif COMPACT:
+                # Off the table p' stays 0 through the rejections.
+                tl.store(p_row + at_k, p, mask=listed)
+                if vanished:
+                    # Bonus = the target's argmax: untouched entries keep target values (rare, so scanned).
+                    tl.debug_barrier()
+                    tbl_v = tl.load(p_row + k)
+                    best_v, best_i = _argmax_fold(
+                        tbl_v, tbl_ids, tbl_ids < vocab, best_v, best_i
+                    )
+                    tl.debug_barrier()
+                    if (best_v > 0.0) | (best_v != best_v):
+                        # The zeros off the table pass neither a positive nor a NaN entry.
+                        at = tl.min(tl.where(tbl_ids == best_i, k, TBL_PAD))
+                        tl.store(p_row + at, 1.0, mask=at < TBL_PAD)
+                    else:
+                        # An all-zero row: its first argmax is id 0, first in id order.
+                        tl.store(t_row, 0)
+                        tl.store(p_row, 1.0)
             else:
                 tl.store(p_row + ids, p, mask=live)
                 if vanished:
@@ -420,6 +456,12 @@ def _tree_reject_nodes_kernel(
             accepted = tl.where(c < num_nodes, c, -1)
         else:
             total = tl.full((), 1.0, tl.float32)
+            if COMPACT:
+                # The row stays in registers (a later sibling may hold the
+                # same token), as bits: a lookup sums one entry's bits.
+                k = tl.arange(0, TBL_PAD)
+                tbl_ids = tl.load(t_row + k)
+                tbl_v = tl.load(p_row + k).to(tl.int32, bitcast=True)
             while child >= 0:
                 nxt = _next_child(parents, idx, num_nodes, node, child)
                 token = tl.load(tokens_ptr + tree + child)
@@ -431,6 +473,9 @@ def _tree_reject_nodes_kernel(
                         # An earlier sibling holding the same token zeroed it.
                         hit = tl.max((zeroed == token).to(tl.int32)) > 0
                         p_child = tl.where(hit, 0.0, p_child)
+                    elif COMPACT:
+                        p_child = tl.sum(tl.where(tbl_ids == token, tbl_v, 0))
+                        p_child = p_child.to(tl.float32, bitcast=True)
                     else:
                         p_child = tl.load(p_row + token)
                     coin = tl.load(coins_ptr + b64 * coins_stride + child)
@@ -441,11 +486,15 @@ def _tree_reject_nodes_kernel(
                         total = tl.maximum(total - p_child, 0.0)
                         if LOGIT_ROWS:
                             zeroed = tl.where(idx == child, token, zeroed)
+                        elif COMPACT:
+                            tbl_v = tl.where(tbl_ids == token, 0, tbl_v)
                         else:
                             tl.store(p_row + token, 0.0)
                             # A later sibling may hold the same token.
                             tl.debug_barrier()
                 child = nxt
+            if COMPACT:
+                tl.store(p_row + k, tbl_v.to(tl.float32, bitcast=True))
         if LOGIT_ROWS:
             ov_row = row * ov_stride
             if slot < 0:
@@ -539,7 +588,8 @@ def _residual_draw(p_row, coin, vocab, BLOCK_V: tl.constexpr):
     ]
 )
 def _residual_sample_kernel(
-    probas_ptr,  # fp32: the rows (dense), [bs, vocab] scratch (logit rows)
+    probas_ptr,  # fp32: the rows (dense), [bs, vocab] scratch (logit rows), tables (COMPACT)
+    table_ids_ptr,  # int32 [rows, TBL_PAD], probas' strides (COMPACT)
     probas_stride,
     last_row_ptr,
     coins_ptr,  # fp32 [bs]
@@ -559,11 +609,15 @@ def _residual_sample_kernel(
     LOGIT_ROWS: tl.constexpr,
     BLOCK_V: tl.constexpr,
     BLOCK_OV: tl.constexpr,
+    COMPACT: tl.constexpr,
+    TBL_PAD: tl.constexpr,
 ):
     """Request ``b``'s bonus token, at its last predicts entry: the argmax of
     a greedy row, else ``_residual_draw`` from the last accepted row. Logit
     rows first rebuild that row in scratch row ``b``: the target p' from
-    the logits, then the row's overrides, the pinned argmax last."""
+    the logits, then the row's overrides, the pinned argmax last. A
+    ``COMPACT`` row is a table in id order (``_tree_reject_nodes_kernel``),
+    its entries summed in one block."""
     b = tl.program_id(0)
     row = tl.load(last_row_ptr + b)
     out = predicts_ptr + b.to(tl.int64) * num_nodes + tl.load(accept_length_ptr + b) - 1
@@ -598,7 +652,21 @@ def _residual_sample_kernel(
             tl.debug_barrier()
         else:
             p_row = probas_ptr + row * probas_stride
-        tl.store(out, _residual_draw(p_row, tl.load(coins_ptr + b), vocab, BLOCK_V))
+        if COMPACT:
+            k = tl.arange(0, TBL_PAD)
+            v_idx = tl.load(table_ids_ptr + row * probas_stride + k)
+            v = tl.load(p_row + k)
+            total = tl.sum(v)
+            last = tl.max(tl.where(v > 0.0, v_idx, -1))
+            target = tl.load(coins_ptr + b) * total
+            hit = (tl.cumsum(v, 0) > target) & (v > 0.0)
+            # ``vocab`` holds the table width here; listed ids may pass it.
+            first = tl.min(tl.where(hit, v_idx, 2147483647))
+            token = tl.where(first < 2147483647, first, -1)
+            token = tl.where(token >= 0, token, tl.maximum(last, 0))
+        else:
+            token = _residual_draw(p_row, tl.load(coins_ptr + b), vocab, BLOCK_V)
+        tl.store(out, token)
 
 
 @triton.jit(

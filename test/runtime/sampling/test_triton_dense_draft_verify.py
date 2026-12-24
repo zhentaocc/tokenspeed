@@ -31,6 +31,9 @@ import sys
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.sampling.eagle_harness import (
+    eagle_harness_compact_tree_verify_available,
+)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 from ci_system.ci_register import register_cuda_ci
@@ -373,12 +376,14 @@ def _random_trees(n, nc, logits, widths, best_first, generator):
     [dict(temperature=0.8, top_k=12, top_p=1.0), ROUTES["top_k_top_p"]],
     ids=["top_k", "top_k_top_p"],
 )
-def test_top_k_tree_verify_matches_the_full_target_probs(params, monkeypatch):
+@pytest.mark.parametrize("compact", [False, True], ids=["dense", "compact"])
+def test_top_k_tree_verify_matches_the_full_target_probs(params, compact, monkeypatch):
     """A batch of greedy and sampled requests whose trees have nodes past
     them (or only a root): the top-k routes keep no p' for greedy rows and
     the nodes past a tree, and take the greedy token from their own best
     candidate, yet verify exactly as with every row's p' and the logits'
-    argmax."""
+    argmax; from compact tables, the bonus up to fp32 rounding of its
+    cumulative sums."""
     n, nc, vocab = 6, 8, 3000
     generator = torch.Generator().manual_seed(4)
     greedy = dict(temperature=0.0, top_k=-1, top_p=1.0)
@@ -390,6 +395,11 @@ def test_top_k_tree_verify_matches_the_full_target_probs(params, monkeypatch):
         vocab=vocab,
     )
     assert backend._sample_route in triton_backend._TOP_K_TARGET_ROUTES
+    if not compact:
+        backend._tree_table_ids = backend._tree_table_probs = None
+    elif backend._tree_table_ids is None:
+        pytest.skip("the platform has no compact tree verify ops")
+    flips = 0
     # Half the trees start each child list with the parent's best token.
     best_first = torch.arange(BS) % 2 == 0
     lengths = []
@@ -422,9 +432,21 @@ def test_top_k_tree_verify_matches_the_full_target_probs(params, monkeypatch):
         with monkeypatch.context() as patch:
             patch.setattr(triton_backend, "_TOP_K_TARGET_ROUTES", ())
             want = verify()
+        if compact:
+            predict, length = got[0].view(BS, n).cpu(), got[1].cpu()
+            bonus = (length - 1).long()[:, None]
+            flips += int(
+                (
+                    predict.gather(1, bonus)
+                    != want[0].view(BS, n).cpu().gather(1, bonus)
+                ).sum()
+            )
+            got = (predict.scatter(1, bonus, 0).view(-1), *got[1:])
+            want = (want[0].view(BS, n).cpu().scatter(1, bonus, 0).view(-1), *want[1:])
         for name, g, w in zip(("predict", "accept_length", "path"), got, want):
-            assert torch.equal(g, w), f"step {step}: {name}"
+            assert torch.equal(g.cpu(), w.cpu()), f"step {step}: {name}"
         lengths.append(got[1].cpu())
+    assert flips <= 1
     # Deep paths and rejections in both kinds of request.
     for kind in (slice(0, None, 3), slice(1, None, 3)):
         assert (lengths[1][kind] >= 3).any() and (lengths[1][kind] == 1).any()
@@ -510,6 +532,83 @@ def test_no_filter_tree_verify_from_logits_matches_the_dense_rows(mixed):
         # Requests whose root's children were all rejected.
         rejected += int(((out[0][1] == 1) & (live.cuda() > 1)).sum())
     assert accepted > 0 and rejected > 0
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not eagle_harness_compact_tree_verify_available(),
+    reason="the platform has no compact tree verify ops",
+)
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize(
+    "params",
+    [
+        dict(temperature=0.7, top_k=20, top_p=1.0),
+        ROUTES["top_k_top_p"],
+        # Past 64: the 128-wide tables.
+        dict(temperature=1.0, top_k=100, top_p=0.9),
+    ],
+    ids=["top_k", "top_k_top_p", "wide_top_k"],
+)
+def test_sampled_tree_on_a_top_k_route_matches_the_dense_target(params, mixed):
+    """On the top-k routes a sampled tree verifies against the table of each
+    row's kept tokens: the dense p' rows' accept decisions, greedy requests
+    included, and their bonus up to fp32 rounding of its cumulative sums."""
+    k, nc, rounds = 3, 8, 8
+    n = k + 1
+    generator = torch.Generator().manual_seed(4)
+    greedy = dict(temperature=0.0, top_k=-1, top_p=1.0)
+    batch = [greedy if mixed and i % 2 else params for i in range(BS)]
+    compact, dense = (
+        _backend(n, batch, f"compact_{params['top_k']}", tree=True) for _ in range(2)
+    )
+    assert compact._tree_table_ids is not None
+    dense._tree_table_ids = dense._tree_table_probs = None
+    parents = torch.tensor([-1] + [0] * k, dtype=torch.int32).repeat(BS, 1).cuda()
+    depths = torch.tensor([0] + [1] * k, dtype=torch.int32).repeat(BS, 1).cuda()
+    rows = BS + 1
+    slot = torch.tensor([-1] + [0] * k, dtype=torch.int32).repeat(rows, 1)
+    flips = 0
+    for step in range(rounds):
+        logits = torch.randn(BS * n, VOCAB, generator=generator) * 2
+        # Each request's q: over its root's best 5 tokens and 3 others.
+        order = torch.sort(logits.view(BS, n, VOCAB)[:, 0], descending=True).indices
+        others = torch.stack(
+            [o[5:][torch.randperm(VOCAB - 5, generator=generator)[:3]] for o in order]
+        )
+        ids = torch.zeros(rows, nc, dtype=torch.int32)
+        ids[1:] = torch.cat([order[:, :5], others], 1).to(torch.int32)
+        q = torch.softmax(torch.randn(rows, nc, generator=generator) * 2, -1)
+        pos = torch.zeros(rows, n, dtype=torch.int32)
+        pos[:, 1:] = torch.multinomial(q, k, replacement=False, generator=generator)
+        candidates = torch.zeros(BS, n, dtype=torch.int32)
+        candidates[:, 1:] = ids[1:].gather(1, pos[1:, 1:].long())
+        q_tab = torch.zeros(rows, n, nc)
+        q_tab[:, 0] = q
+        draft_q = DraftTreeQ(
+            q=q_tab.cuda(),
+            q_ids=ids[:, None].repeat(1, n, 1).cuda(),
+            slot=slot.cuda(),
+            pos=pos.cuda(),
+        )
+        tree = TreeVerifyBatch(parents=parents, depths=depths, draft_q=draft_q)
+        outs = [
+            backend.verify(
+                LogitsProcessorOutput(next_token_logits=logits.cuda()),
+                _info(16 * step, None),
+                candidates.cuda(),
+                tree=tree,
+            )
+            for backend in (compact, dense)
+        ]
+        (predict, length), (want, want_length) = (
+            (p.view(BS, n).cpu().clone(), a.cpu().clone()) for p, a in outs
+        )
+        assert torch.equal(length, want_length)
+        bonus = (length - 1).long()[:, None]
+        accepted = torch.arange(n)[None, :] < bonus
+        assert torch.equal(predict[accepted], want[accepted])
+        flips += int((predict.gather(1, bonus) != want.gather(1, bonus)).sum())
+    assert flips <= 1
 
 
 if __name__ == "__main__":

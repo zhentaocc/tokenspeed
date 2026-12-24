@@ -25,9 +25,11 @@ The target distribution ``p'`` of a verify row is the one the backend's own
 route samples plain rows from: ``softmax(logits / T)`` on the no-filter
 route; on the top-k routes the softmax over the row's kept tokens (its
 ``min(top_k, top_k_pad)`` best logits, lowest id first among equal logits,
-after the top-p cut), zero elsewhere. A tree verify on the top-k routes
-(``tree_parents``) skips the nodes past each tree and writes no ``p'`` for
-greedy rows (top-k 1): it takes their best candidate (``argmax_out``) instead.
+after the top-p cut), zero elsewhere. The top-k routes' ``p'`` also comes as
+a table of each row's kept tokens (``target_probs_top_k_compact``). A tree
+verify on the top-k routes (``tree_parents``) skips the nodes past each tree
+and writes no ``p'`` for greedy rows (top-k 1): it takes their best candidate
+(``argmax_out``) instead.
 
 Coins follow the position-keyed noise of ``rejection.py``: a request with
 seed ``s`` and verify offset ``o`` draws the uniform of verify row ``r`` from
@@ -52,6 +54,7 @@ from tokenspeed_kernel.ops.sampling.triton.topk_topp import (
 __all__ = [
     "chain_verify_draft_probs",
     "target_probs_from_pools",
+    "target_probs_top_k_compact",
     "tree_verify_coins",
 ]
 
@@ -67,6 +70,7 @@ def _target_probs_top_k_kernel(
     top_k_pool_ptr,
     top_p_pool_ptr,
     out_ptr,
+    out_ids_ptr,
     num_tokens_per_req,
     out_row_stride,
     vocab_size,
@@ -74,6 +78,7 @@ def _target_probs_top_k_kernel(
     num_blocks: tl.constexpr,
     TOPK_PAD: tl.constexpr,
     NUM_BLOCKS_PAD: tl.constexpr,
+    COMPACT: tl.constexpr,
     tree_parents_ptr=None,
     argmax_ptr=None,
 ):
@@ -120,7 +125,20 @@ def _target_probs_top_k_kernel(
         keep = keep & (raw_top_k != 1)
 
     out_row = out_ptr + row.to(tl.int64) * out_row_stride
-    tl.store(out_row + top_ids, kept_p, mask=keep)
+    if COMPACT:
+        # The kept (id, p') pairs in ascending id order, then (int32 max, 0):
+        # one uint64 key per rank, the id above the probability's bits.
+        kept_ids = tl.where(keep, top_ids, 2147483647)
+        kept_bits = tl.where(keep, kept_p, 0.0).to(tl.uint32, bitcast=True)
+        keys = tl.sort((kept_ids.to(tl.uint64) << 32) | kept_bits.to(tl.uint64))
+        ids_row = out_ids_ptr + row.to(tl.int64) * out_row_stride
+        tl.store(ids_row + rank_offsets, (keys >> 32).to(tl.int32))
+        tl.store(
+            out_row + rank_offsets,
+            (keys & 0xFFFFFFFF).to(tl.uint32).to(tl.float32, bitcast=True),
+        )
+    else:
+        tl.store(out_row + top_ids, kept_p, mask=keep)
 
 
 def target_probs_from_pools(
@@ -251,6 +269,7 @@ def target_probs_from_pools(
         top_k_pool,
         top_p_pool,
         out,
+        out,
         num_tokens_per_req,
         out.stride(0),
         vocab_size,
@@ -258,11 +277,139 @@ def target_probs_from_pools(
         num_blocks=num_blocks,
         TOPK_PAD=top_k_pad,
         NUM_BLOCKS_PAD=triton.next_power_of_2(num_blocks),
+        COMPACT=False,
         tree_parents_ptr=tree_parents,
         argmax_ptr=argmax_out,
         num_warps=4,
     )
     return out
+
+
+def target_probs_top_k_compact(
+    logits: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    temperature_pool: torch.Tensor,
+    top_k_pool: torch.Tensor,
+    top_p_pool: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    candidate_logits: torch.Tensor,
+    out_ids: torch.Tensor,
+    out_probs: torch.Tensor,
+    *,
+    block_size: int,
+    top_k_pad: int,
+    num_tokens_per_req: int,
+    tree_parents: torch.Tensor | None = None,
+    argmax_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The top-k routes' ``p'`` (``target_probs_from_pools`` with
+    ``top_k_filter``) as a table of each row's kept tokens instead of dense
+    rows: ``out_ids[r]`` the kept ids in ascending order, then int32 max;
+    ``out_probs[r]`` their ``p'`` (bit for bit the dense row's values),
+    then 0. ``p'`` is 0 at every id the row does not list.
+
+    Args:
+        logits, req_pool_indices, temperature_pool, top_k_pool, top_p_pool,
+            candidate_ids, candidate_logits, block_size, top_k_pad,
+            num_tokens_per_req, tree_parents, argmax_out: As
+            ``target_probs_from_pools``; with ``tree_parents`` a greedy row's
+            table lists no token.
+        out_ids: int32 ``[bs * N, top_k_pad]``, unit column stride.
+        out_probs: fp32, shaped and strided like ``out_ids``.
+
+    Returns:
+        ``(out_ids, out_probs)``.
+    """
+    rows, vocab_size = logits.shape
+    if (
+        out_ids.dtype != torch.int32
+        or out_probs.dtype != torch.float32
+        or out_ids.shape != (rows, top_k_pad)
+        or out_probs.shape != out_ids.shape
+        or out_ids.stride() != out_probs.stride()
+        or out_ids.stride(1) != 1
+    ):
+        raise ValueError(
+            f"target_probs_top_k_compact: out must be int32 / fp32 "
+            f"{(rows, top_k_pad)} with equal strides, got {out_ids.dtype} "
+            f"{tuple(out_ids.shape)} {out_ids.stride()} / {out_probs.dtype} "
+            f"{tuple(out_probs.shape)} {out_probs.stride()}"
+        )
+    if req_pool_indices.dtype != torch.int32:
+        raise ValueError("target_probs_top_k_compact: req_pool_indices must be int32")
+    if rows != req_pool_indices.shape[0] * num_tokens_per_req:
+        raise ValueError(
+            f"target_probs_top_k_compact: {rows} rows for "
+            f"{req_pool_indices.shape[0]} requests of {num_tokens_per_req}"
+        )
+    if top_k_pad & (top_k_pad - 1):
+        raise ValueError("top_k_pad must be a power of two for tl.topk")
+    if (tree_parents is None) != (argmax_out is None):
+        raise ValueError(
+            "target_probs_top_k_compact: tree_parents and argmax_out go together"
+        )
+    if tree_parents is not None and (
+        tree_parents.dtype != torch.int32
+        or not tree_parents.is_contiguous()
+        or tree_parents.numel() != rows
+        or argmax_out.dtype != torch.int64
+        or argmax_out.shape != (rows,)
+        or argmax_out.stride(0) != 1
+    ):
+        raise ValueError(
+            "target_probs_top_k_compact: tree_parents must be contiguous int32 "
+            f"[bs, N] and argmax_out int64 ({rows},)"
+        )
+    if rows == 0:
+        return out_ids, out_probs
+    num_blocks = triton.cdiv(vocab_size, block_size)
+    if (
+        candidate_ids.shape[0] < rows
+        or candidate_ids.shape[1] < num_blocks * top_k_pad
+        or candidate_logits.shape != candidate_ids.shape
+        or candidate_ids.stride(-1) != 1
+        or candidate_logits.stride(-1) != 1
+    ):
+        raise ValueError(
+            "target_probs_top_k_compact: candidate scratch is too small or strided"
+        )
+    _top_k_top_p_candidates_stage1_kernel[(rows, num_blocks)](
+        logits,
+        req_pool_indices,
+        top_k_pool,
+        candidate_ids,
+        candidate_logits,
+        logits_row_stride=logits.stride(0),
+        candidate_row_stride=candidate_ids.stride(0),
+        vocab_size=vocab_size,
+        BLOCK_SIZE=block_size,
+        TOPK_PAD=top_k_pad,
+        NUM_TOKENS_PER_REQ=num_tokens_per_req,
+        tree_parents_ptr=tree_parents,
+        num_warps=1 if block_size <= 1024 else 8,
+    )
+    _target_probs_top_k_kernel[(rows,)](
+        candidate_ids,
+        candidate_logits,
+        req_pool_indices,
+        temperature_pool,
+        top_k_pool,
+        top_p_pool,
+        out_probs,
+        out_ids,
+        num_tokens_per_req,
+        out_probs.stride(0),
+        vocab_size,
+        candidate_row_stride=candidate_ids.stride(0),
+        num_blocks=num_blocks,
+        TOPK_PAD=top_k_pad,
+        NUM_BLOCKS_PAD=triton.next_power_of_2(num_blocks),
+        COMPACT=True,
+        tree_parents_ptr=tree_parents,
+        argmax_ptr=argmax_out,
+        num_warps=4,
+    )
+    return out_ids, out_probs
 
 
 @triton.jit
