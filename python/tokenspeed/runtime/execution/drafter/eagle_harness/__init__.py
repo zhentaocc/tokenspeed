@@ -41,15 +41,31 @@ There, one request's tree round also verifies only its tree (a narrow verify):
 the decode graph is captured at 8, 16, 32, ... rows below the full window
 ``N`` and at ``N`` (``decode_graph_query_capacities``), and the next forward
 replays the narrowest that holds the round's ``verify_num`` nodes
-(``prepare_decode_graph_token_layout``). The round's finalize mirrors
+(``prepare_decode_graph_token_layout``). Under a verify width policy
+(``TOKENSPEED_EAGLE_HARNESS_W_POLICY``) a batch does too, at the same widths
+per request, where the target's attention packs it
+(``packed_tree_verify_supported``): it forwards each request's leading ``R``
+window rows, gathered request-major with their tree metadata
+(``target_forward_context``).
+The round's finalize mirrors
 ``verify_num`` to a pinned host word, tagged with the round as the go flags
 (``eagle_harness_policy_select_verify``); after ``complete_round`` the host
 waits on the finalize's event, which the depths' launches already waited
 behind, and reads it. ``pad_verify_rows`` pads the target's outputs back to
-``N`` rows. A request whose tree the last round did not draft (another
-request's round ran since, or its slot was reset: ``on_slots_reset``),
-batches, chains, attention DP and vocabulary-sharded logits verify the full
-window.
+``N`` rows per request. A batch holding a request whose tree the last round
+did not draft (another request's round ran since, or its slot was reset:
+``on_slots_reset``), batches without a verify width policy, eager decodes,
+chains, attention DP and vocabulary-sharded logits verify the full window.
+
+The online verify caps (``TOKENSPEED_EAGLE_HARNESS_W_POLICY=online``) also
+make a round W=0 where its rate is the best (``online_w``) and the target's
+attention verifies a root alone exactly (``--attention-backend mha``): the
+round drafts no depth, and its settle writes each request's root alone as its
+tree (``_write_root_tree``). The next forward verifies the roots, one row per
+request, on a one-row decode graph; its draft step keeps the draft's K/V and
+drops its outputs, so that round is W=0 too, and the first round that drafts
+again verifies the roots at the next width. A prefill-only round's requests
+join the decode batch they will verify with (``_open_round``).
 Exec mode 2 drains the GPU around each round's depths to time them; it
 measures, it does not serve.
 
@@ -71,10 +87,10 @@ can reach a depth its padded batch did not capture raises before it launches.
 Where it departs from ``docs/design/tree-speculation.md``:
 
 * Its chains (``chain_intensity``) are one-child trees on the tree path.
-* Its one-request ROCm tree rounds verify ``R < N`` rows, the narrowest
-  captured width holding the tree (above), over the same ``W = N`` window,
+* Its ROCm tree rounds verify ``R < N`` rows per request, the narrowest
+  captured width holding the trees (above), over the same ``W = N`` window,
   whose keys past ``R`` are masked out: the target's verify writes the first
-  ``R`` keys of the window only.
+  ``R`` keys of each request's window only.
 * Its lane windows exceed ``(S - 1) * K <= N``: up to 128 slots, so a lane
   row's ancestor mask takes two 64-bit words (bit ``j % 64`` of word
   ``j // 64``), and its deepest lanes can write past the reserved next verify
