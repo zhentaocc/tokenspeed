@@ -1888,6 +1888,21 @@ class ForwardStepRunner:
                 self._decode_query_tokens or padded_bs * self.max_tokens_per_req
             )
             packed = query_tokens != padded_bs * self.max_tokens_per_req
+            if self.config.spec_draft_tree and verify_layout is None and bs > 0:
+                # A tree verify's commit reads the verify at the rows per
+                # request declared since its metadata refresh
+                # (set_verify_query_width; one row is the root verify). A
+                # replay runs none of the backend's Python, so these rows are
+                # its only host-side signal of the graph's width (an eager
+                # forward checks its own). One request's narrower rows sit
+                # where the window's do and commit as the window's.
+                width = query_tokens // padded_bs
+                self.attn_backend.set_verify_query_width(
+                    None
+                    if width == self.max_tokens_per_req
+                    or (padded_bs == 1 and width > 1)
+                    else width
+                )
             if self._expert_load_rows is not None:
                 if packed:
                     self._expert_load_rows.validate_packed()
