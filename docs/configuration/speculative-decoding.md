@@ -202,9 +202,12 @@ the target's verify bounds throughput. `"w0_accept": {"BS": [A, ...]}` (one
 per entry of row `BS`) gates its W=0 entries on acceptance: an entry with
 `A > 0` is W=0 only while the server's drafting decode rounds commit fewer
 than `A` tokens per request (a running mean weighting the latest round 1/8;
-the bonus token counts). Its first rounds draft to measure that, and every
-32nd W=0 round in a row drafts to measure it again. A W=0 entry that does not
-run reads as the nearest lower row's.
+the bonus token counts), turning W=0 below 0.95 `A` and drafting again from
+1.05 `A`. Its first rounds draft to measure that, and after every 32 W=0
+rounds in a row one round drafts to measure it again, weighted 1/2. The gate
+only turns W=0 entries off: a workload accepting less than the calibration's
+gains no W=0 entries beyond the table's. A W=0 entry that does not run reads
+as the nearest lower row's.
 
 Build it once per (target, draft, GPU, draft shape, TP size) into the run
 directory serving reads (`--speculative-data-path RUN`):
@@ -251,16 +254,27 @@ directory serving reads (`--speculative-data-path RUN`):
    Only settled rounds book time: the same batch size, no prefill and one
    verify width from the round before to the round after.
 
+   For W=0, also log W=0 rounds' time: the same runs with every round W=0
+   (`TOKENSPEED_EAGLE_HARNESS_W_TABLE='{"step": 1024, "caps": {"1": [0]}}'`,
+   logs `acc_w0_c128.log`, ...) at the same concurrencies and capture size.
+   Without these logs no entry is W=0.
+
 3. Build `RUN/w_table_h16.json` (`h<W>`: the verify window the curves were
    logged at). It scores each width by accepted tokens per round
    millisecond, from the logged curves and round times plus measure_run's
    verify cost differences; batch sizes whose cost data verified the full
    window (all of them in cost data measured before measure_run recorded
-   it) cap nothing:
+   it) cap nothing and are never W=0. W=0 scores the root alone at its
+   logged round time plus the one-row root decode's context cost (timed by
+   measure_run under `--attention-backend mha`); a context bucket is W=0 from
+   the smallest batch size from which W=0 wins it in every row above, gated
+   on its break-even accepted length (`"w0_accept"`: the best width's round
+   time over W=0's), so a workload accepting more than the logs did keeps
+   drafting:
 
    ```bash
    python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \
-       build --run-dir RUN --accept-log acc_*.log
+       build --run-dir RUN --accept-log acc_*.log --capture-size 80
    ```
 
    It warns where a well-measured round time exceeds a larger batch size's
@@ -269,6 +283,10 @@ directory serving reads (`--speculative-data-path RUN`):
    can cause: recalibrate those batch sizes (for example at a concurrency of
    the batch size) or check their logs. `--max-context` limits the table's
    contexts (default: as far as the cost data measured).
+
+   `--capture-size` records the `--max-cudagraph-capture-size` the logs were
+   served at: a server capturing fewer batches warns at startup when larger
+   ones read its W=0 entries, which it runs eagerly.
 
 Serving reads the first that applies:
 
@@ -281,8 +299,9 @@ Serving reads the first that applies:
   Qwen3.8-27B + EAGLE-4 at TP 1, measured on MI355X on cost data from
   `--sampling-backend greedy`; window 16 built at `--max-num-seqs 256
   --max-cudagraph-capture-size 256`, W=0 from 192 requests below 2k tokens of
-  context while rounds commit under 3.72 tokens per request; window 32 at
-  capture size 80, W=0 from 192 below 7k at break-evens from 4.49 to 3.63);
+  context while rounds commit under 3.72 tokens per request (3.58 from 1k);
+  window 32 at capture size 80, W=0 from 192 below 7k at break-evens from
+  4.49 to 3.63);
 - none: tree rounds verify uncapped, and the server warns that the run
   directory has no table.
 
