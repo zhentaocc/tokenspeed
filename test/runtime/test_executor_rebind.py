@@ -339,7 +339,13 @@ def test_arming_draft_trees_tells_the_input_buffers_whether_the_drafter_reads_th
     executor.memory_saver_adapter = TorchMemorySaverAdapter.create(
         enable=False, device="cpu"
     )
-    executor.config = SimpleNamespace(spec_topk=2, spec_num_steps=3, spec_num_tokens=8)
+    executor.config = SimpleNamespace(
+        spec_topk=2,
+        spec_num_steps=3,
+        spec_num_tokens=8,
+        pp_size=1,
+        overlap_schedule_depth=1,
+    )
     executor.runtime_states = Mock(
         has_request_token_history=False, ngram_accepted_tokens=None
     )
@@ -353,6 +359,7 @@ def test_arming_draft_trees_tells_the_input_buffers_whether_the_drafter_reads_th
     executor._init_tree_spec(max_bs=4)
 
     assert executor.input_buffers.reads_mean_context_len is reads
+    assert executor.tree_spec.tracks_mean_context_len
 
 
 @pytest.mark.parametrize(
