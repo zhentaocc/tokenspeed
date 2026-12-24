@@ -322,6 +322,65 @@ def test_mid_chunk_predicate_excludes_mixed_batches(buffers):
     assert ib.fresh_execution_slots().tolist() == [op.execution_slots[0]]
 
 
+def test_mean_context_len_reads_the_cached_lengths(buffers):
+    """The host's mean cached length of a batch (EAGLE-Harness online
+    verify caps read it): an extend row's tokens through its chunk, and the decode rows'
+    device lengths of the batch staged two forwards before (any staging
+    counts), copied without a wait; 0 when no drafter reads it."""
+    ib, runtime = buffers
+    if ib.device == "cpu":
+        pytest.skip("decode rows' lengths come over a device copy")
+    scheduler = _scheduler(token_budget=32, mixed=False)
+    _submit(scheduler, "a", list(range(10)))
+    _submit(scheduler, "b", list(range(100, 108)))
+    prefill = scheduler.next_execution_plan().forward[0]
+    assert prefill.num_extends() == 2
+    decode = scheduler.next_execution_plan().forward[0]
+    assert decode.num_extends() == 0
+    slots = torch.tensor(decode.request_pool_indices, device="cuda")
+
+    def stage(op, cached=None):
+        if cached is not None:
+            runtime.valid_cache_lengths[slots] = torch.tensor(
+                cached, dtype=runtime.valid_cache_lengths.dtype, device="cuda"
+            )
+            # A verify of two rows per request.
+            ib.fill_input_buffers(op, runtime, 2 * len(op.request_ids))
+        else:
+            _fill(ib, runtime, op)
+        return ib.mean_context_len
+
+    # No drafter reads it: no estimate, and no copy for a later read.
+    assert [stage(prefill), stage(decode, (30, 50))] == [0, 0]
+    assert list(ib._context_copies) == [None, None]
+    ib.reads_mean_context_len = True
+    means = [
+        stage(decode, (40, 60)),
+        stage(decode, (41, 61)),
+        stage(prefill),
+        stage(decode, (42, 62)),
+        stage(decode, (43, 63)),
+        stage(decode, (44, 64)),
+    ]
+    # None staged two forwards before the first two decodes; the prefill's
+    # rows count their tokens; a decode reads the cached lengths of the
+    # decode two stagings before (seq lens less its 2 rows per request), or
+    # the last it read after a prefill's staging.
+    assert means == [0, 0, (10 + 8) // 2, (41 + 61) // 2, (41 + 61) // 2, 52]
+    # A full batch replacement (rows at 32k tokens, then a new batch's prefill
+    # and short decodes): the new batch's first two decodes still read the
+    # old batch's mean, as a lagged performance hint, never a bound.
+    replaced = [
+        stage(decode, (32000, 32000)),
+        stage(decode, (32001, 32001)),
+        stage(prefill),
+        stage(decode, (12, 10)),
+        stage(decode, (13, 11)),
+        stage(decode, (14, 12)),
+    ]
+    assert replaced == [53, 54, (10 + 8) // 2, 32001, 32001, (12 + 10) // 2]
+
+
 def test_tokens_and_extend_facts_land_intact(buffers):
     ib, runtime = buffers
     scheduler = _scheduler(token_budget=32, mixed=False)
