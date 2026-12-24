@@ -25,6 +25,7 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
 from tokenspeed_kernel.ops.sampling.eagle_harness import (
+    eagle_harness_logit_rows_available,
     eagle_harness_residual_sample,
     eagle_harness_tree_reject_sample,
 )
@@ -47,6 +48,11 @@ class TreeRejectionSampler:
     holding the argmax is accepted and its bonus is the argmax, so it skips the
     residual scan and its row of p' is never read. Nor are the rows of the
     nodes past a tree (non-root nodes without a parent).
+
+    A p' of ``softmax(logits / T)`` (the no-filter route) needs no table
+    where the kernels take logit rows (``logit_rows``): given each row's
+    ``softmax_row_stats``, the verify recomputes the entries it reads from
+    the logits, and the bonus rebuilds its row.
     """
 
     def __init__(self, max_bs: int, device: torch.device | str) -> None:
@@ -54,6 +60,8 @@ class TreeRejectionSampler:
         self.last_row = torch.zeros((max_bs,), dtype=torch.int64, device=device)
         # Stands in for the draft q of trees without sampled nodes (never read).
         self.no_draft_q = DraftTreeQ.zeros(1, 1, 1, 1, device)
+        # Whether __call__ takes row_stats (the Triton build of the kernels).
+        self.logit_rows = eagle_harness_logit_rows_available()
 
     def __call__(
         self,
@@ -70,6 +78,7 @@ class TreeRejectionSampler:
         predict: torch.Tensor,
         accept_length: torch.Tensor,
         argmax: torch.Tensor | None = None,
+        row_stats: torch.Tensor | None = None,
     ) -> None:
         """Verify ``candidates`` (``[bs, N]`` tree tokens) against the target
         ``probs`` (``[bs * N, V]`` fp32 p') of ``logits`` (``[bs * N, V]``),
@@ -78,13 +87,27 @@ class TreeRejectionSampler:
         (``[bs]``); writes ``path`` (``[bs, N]``), ``predict`` (``[bs * N]``)
         and ``accept_length`` (``[bs]``) as ``SamplingBackend.verify`` returns
         them. ``argmax`` (int64 ``[bs * N]``) is the greedy rows' token when
-        the backend computed it, else the logits' argmax."""
+        the backend computed it, else the logits' argmax.
+
+        With ``row_stats`` (``softmax_row_stats`` of ``logits``, fp32 ``[bs
+        * N, 3]``) the target is ``softmax(logits / T)``, recomputed from the
+        logits: ``probs`` is then only ``[>= bs, V]`` fp32 scratch for the
+        bonus rows."""
         bs, n = candidates.shape
         last_row = self.last_row[:bs]
         if argmax is None:
             argmax = sampling_argmax(logits)
         draft_q = tree.draft_q
         q = draft_q if draft_q is not None else self.no_draft_q
+        logit_rows = {}
+        if row_stats is not None:
+            # Each row's rewrites: its candidates, zeroed children and pinned argmax.
+            width = q.q.size(2) + n + 1
+            overrides = (
+                torch.empty((bs * n, width), dtype=torch.int32, device=logits.device),
+                torch.empty((bs * n, width), dtype=torch.float32, device=logits.device),
+            )
+            logit_rows = dict(logits=logits, row_stats=row_stats, overrides=overrides)
         eagle_harness_tree_reject_sample(
             probs,
             candidates.to(torch.int32),
@@ -101,7 +124,16 @@ class TreeRejectionSampler:
             predict,
             accept_length,
             last_row,
+            **logit_rows,
         )
         eagle_harness_residual_sample(
-            probs, last_row, final_coins, top_ks, argmax, accept_length, predict, n
+            probs,
+            last_row,
+            final_coins,
+            top_ks,
+            argmax,
+            accept_length,
+            predict,
+            n,
+            **logit_rows,
         )
