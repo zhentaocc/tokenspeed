@@ -767,6 +767,10 @@ class DevicePolicy:
         self.cumu_count = self._state[_CUMU_COUNT : _CUMU_COUNT + 1]
         self.verify_count = self._state[_VERIFY_COUNT : _VERIFY_COUNT + 1]
         self.verify_num = self._state[_VERIFY_NUM : _VERIFY_NUM + 1]
+        self.cost_batch_sizes = tuple(sorted(cost_data))
+        # For the acceptance curves: the last round's ranked prefix sums and flat.
+        self.ranked = self._ranked
+        self.flat = self._state[_FLAT : _FLAT + 1]
 
     def next_round(self, batch_size: int, verify_cap: int | None = None) -> None:
         """On the host before each round (its ``begin_round``) of

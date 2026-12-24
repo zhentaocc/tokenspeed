@@ -37,24 +37,27 @@ its go flag lands. The round drafts on the drafter's round stream, which owns
 the kernel workspace until the next forward's settle (``complete_round``)
 joins it.
 
-There, one request's tree round also verifies only its tree (a narrow verify):
-the decode graph is captured at 8, 16, 32, ... rows below the full window
-``N`` and at ``N`` (``decode_graph_query_capacities``), and the next forward
-replays the narrowest that holds the round's ``verify_num`` nodes
-(``prepare_decode_graph_token_layout``). Under per-round verify caps
-(``RoundCaps``, which an integration injects: ``use_round_caps``) a batch
-does too, at the same widths per request, where the target's attention
-packs it (``packed_tree_verify_supported``): it forwards each request's
-leading ``R`` window rows, gathered request-major with their tree metadata
-(``target_forward_context``). The round's finalize mirrors
+There, a tree round also verifies only its trees (a narrow verify): the
+decode graph is captured at 8, 16, 32, ... rows per request below the full
+window ``N`` and at ``N`` (``decode_graph_query_capacities``), and the next
+forward replays the narrowest that holds the round's ``verify_num`` nodes
+(``prepare_decode_graph_token_layout``); an eager decode forwards the same
+width, and startup warms the narrower ones (``profile_startup``). A batch
+verifies packed where the target's attention packs it
+(``packed_tree_verify_supported``), under per-round verify caps
+(``use_round_caps``: ``bind_tree`` installs the verify width table's,
+``TableCaps``, uncapped where none applies), or in exec mode 2: it forwards
+each request's leading ``R`` window rows, gathered request-major with their
+tree metadata (``target_forward_context``). The round's finalize mirrors
 ``verify_num`` to a pinned host word, tagged with the round as the go flags
 (``eagle_harness_policy_select_verify``); after ``complete_round`` the host
 waits on the finalize's event, which the depths' launches already waited
 behind, and reads it. ``pad_verify_rows`` pads the target's outputs back to
 ``N`` rows per request. A batch holding a request whose tree the last round
 did not draft (another request's round ran since, or its slot was reset:
-``on_slots_reset``), batches without round caps, chains, attention DP and
-vocabulary-sharded logits verify the full window.
+``on_slots_reset``), batches whose attention does not pack, chains,
+attention DP, vocabulary-sharded logits and DP sampling verify the full
+window.
 Exec mode 2 drains the GPU around each round's depths to time them; it
 measures, it does not serve.
 
