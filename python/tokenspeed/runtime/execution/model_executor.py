@@ -1960,7 +1960,9 @@ class ModelExecutor:
                 positions = self.input_buffers.mrope_positions_buf[:, rows]
             else:
                 positions = self.input_buffers.positions_buf[rows]
-        elif ctx.query_shard is not None:
+        else:
+            # An eager forward's override spans the packed rows, as the buffers
+            # do: a narrower verify forwards its leading rows.
             positions = positions[..., rows]
         input_ids = self.input_buffers.input_ids_buf[rows]
         model_kwargs = self._model_input_kwargs(ctx.input_num_tokens, ctx.bs, rows)

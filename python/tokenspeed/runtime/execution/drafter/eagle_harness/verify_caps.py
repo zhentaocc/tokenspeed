@@ -30,6 +30,7 @@ import os
 
 __all__ = [
     "MEASURED_W_TABLES",
+    "TableCaps",
     "VerifyCaps",
     "WTable",
     "parse_w_table",
@@ -188,6 +189,33 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, int, str], WTable] = {
 class VerifyCaps:
     w_table: WTable | None
     source: str
+
+
+class TableCaps:
+    """The round caps (``EagleHarness.use_round_caps``) of a verify width table;
+    with none, batches still verify packed, uncapped."""
+
+    def __init__(self, table: WTable | None, window: int) -> None:
+        self.table, self.window = table, window
+        # The mean cached length of the batch the last round left.
+        self.ctx_len = 0
+
+    def round_cap(
+        self,
+        *,
+        bs: int,
+        batch: int,
+        ctx_len: int,
+        graph_bs: int | None,
+        num_extends: int,
+    ) -> int | None:
+        if batch > bs:
+            # A prefill-only round joins the decode batch: the rest at its mean.
+            ctx_len = (bs * ctx_len + (batch - bs) * self.ctx_len) // batch
+        self.ctx_len = ctx_len
+        return (
+            None if self.table is None else self.table.cap(batch, ctx_len, self.window)
+        )
 
 
 def target_key(hf_text_config) -> tuple[str, int, int]:
