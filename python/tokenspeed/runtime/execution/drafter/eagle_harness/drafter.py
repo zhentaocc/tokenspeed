@@ -761,7 +761,13 @@ class EagleHarness(Eagle4):
             bs, policy.draft_width, policy.verify_width_now, average_cache_len
         )
         if measurement.complete():
-            test_dir = measurement.write_model_records()
+            # Whether the batch's verifies forwarded the full window at every
+            # width (eagerly, or on a decode graph of that width alone).
+            full_window = (
+                pending.graph_bs is None
+                or len(self.decode_graph_query_capacities(pending.graph_bs)) == 1
+            )
+            test_dir = measurement.write_model_records(full_window)
             logger.info(f"EAGLE-Harness cost measurement: wrote {test_dir}")
 
     @override

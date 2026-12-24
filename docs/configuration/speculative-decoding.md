@@ -145,8 +145,8 @@ run on the draft-tree path and share its requirements, with these limits:
   should cover the served batch sizes
   (`measure_run --max-bs`): a larger batch uses the largest measured one's
   costs. Speculative serving runs batches above 80 eagerly unless
-  `--max-cudagraph-capture-size` is raised; `measure_run` keeps the default,
-  so its costs above 80 are eager ones.
+  `--max-cudagraph-capture-size` is raised; `measure_run` takes the same
+  flag (default: the server's), so its costs above it are eager ones.
 - Chains: `--speculative-eagle-topk 1` with `chain_intensity`, at most 15
   steps and 16 draft tokens, and at most 512 requests per rank (256 when
   measuring). The
@@ -157,11 +157,21 @@ run on the draft-tree path and share its requirements, with these limits:
 - `--speculative-num-steps` 2 to 32 (64 when measuring), with
   `(steps - 1) * topk` at most 128 and `1 + topk + (steps - 1) * topk^2` at
   most 1024.
-- Serving modes 0 and 1 use `flashinfer` or `triton`, with at most 1024
+- Serving modes 0 and 1 need `--sampling-backend flashinfer` or
+  `--sampling-backend triton` (on ROCm `--sampling-backend triton`: they
+  refuse its default `greedy`), with at most 1024
   `--max-num-seqs * --speculative-eagle-topk` rows (128 requests at top-k 8).
   The harness samples siblings without replacement from the parent's
   conditional distribution and records the probabilities for recursive tree
-  rejection sampling. Mode 2 measures execution costs.
+  rejection sampling. Mode 2 measures execution costs: `measure_run` sends
+  greedy requests, which under its default `--sampling-backend triton` (or
+  `--sampling-backend flashinfer`) verify by tree rejection sampling as
+  serving's do, within the same row limit (checked before its engine starts;
+  `--sampling-backend greedy` times argmax rounds). Its engine takes
+  `--gpu-memory-utilization` 0.80 by default; lower it if the attention
+  microbenchmark runs out of memory. It times each verify width's attention
+  at the rows its engine forwarded: the narrowest verify graph holding the
+  width, or the full window where the engine verified only that.
 
 ## Draft-prob rejection sampling
 
