@@ -64,7 +64,13 @@ prefix tail it missed and its masked window) and merges both in one Triton
 kernel. Verify runs it with `R = W = N`; a narrow verify (below) runs
 `R < N` rows over the same `W = N` window, whose keys `[R, N)` it masks out.
 Draft lanes run it with `R = K` over the `(S - 1) * K`-key lane window.
-There is no size-dependent second path.
+A narrow verify of several requests forwards each one's first `R` rows,
+request-major, where every leaf reads them so (`packed_tree_verify_supported`).
+The one size-dependent second path is a one-row verify (each request's root
+alone): a plain decode over the committed prefix and the root
+(`_tree_root_seq_lens`), which a leaf runs only where that is exact
+(`root_verify_decode_supported`; the `mha` leaf refuses it over an FP8 cache,
+where its decode would quantize the query).
 
 The `mha` leaf (the AMD path) runs the same cascade with a portable prefix
 half: the Triton decode, causal over `q_len = R` rows with its log-sum-exp
@@ -172,6 +178,14 @@ accepted path's replay payload rows to the window's front (`compact_window_rows`
 and replays them like a chain (`gdn_replay_commit`, or `mamba2_replay_commit` for
 Mamba2). With `--disable-replay-ssm`, or where the replay kernel is
 unsupported, the per-node staged path remains.
+
+A narrow verify's commit reads its payload at the rows per request declared
+since the refresh (`set_verify_query_width`); a one-row verify runs the plain
+decode step, which writes the state the root's commit would, so its commit is
+a no-op. A replay runs none of the backend's Python, so the forward step
+declares the width where it picks the graph's rows; an eager verify of another
+width than declared is refused (one request's narrower rows, which sit where
+the window's do, need none).
 
 KV compaction covers the attention layers only (`history_group_by_layer`, read
 by the router from its bound pool) and moves each physical region once per
@@ -321,7 +335,10 @@ workspace), so nothing here is a cache group for the C++ scheduler to own.
   the window kernel) against fp32.
 * `test/runtime/test_tree_attention_cascade_mha.py` — the same through the
   `mha` leaf (the Gluon `tree_decode` on gfx950, else the Triton prefix half),
-  over bf16 and, where served, FP8 E4M3 caches.
+  over bf16 and, where served, FP8 E4M3 caches; a batch's narrow and one-row
+  verify against the padded window.
+* `test/runtime/test_gdn_narrow_verify.py` — a batch's narrow and one-row GDN
+  verify and commit against the full window's; an undeclared width refused.
 * `tokenspeed-kernel/test/amd/gfx950/ops/attention/test_gluon_mha_tree_decode_gfx950.py`
   — the Gluon tree decode against fp32: verify and lane rows, one and two
   mask words, sliding, padding requests, NaN in unseen window slots, BF16 and
