@@ -94,6 +94,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.round_stats import (  # 
     RoundStats,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (  # noqa: E402
+    ACCEPT_WEIGHT,
     TableCaps,
     VerifyCaps,
     parse_w_table,
@@ -2409,6 +2410,95 @@ def test_root_verify_needs_a_target_verifying_a_root_alone(tmp_path, caplog) -> 
     # Without the opt-in the same caps verify no root alone.
     drafter._root_verify = False
     assert drafter.decode_graph_query_capacities(2) == (16, 32, 2 * NODES)
+
+
+# W=0 from 6 requests below 1024 tokens of context, gated at 3.5 accepted tokens.
+_W0_TABLE = (
+    '{"step": 1024, "caps": {"2": [8], "6": [0, 8]}, "w0_accept": {"6": [3.5, 0]}}'
+)
+
+
+def _w0_table_rounds(root: str, spec: str, *, root_verify: bool) -> _Rounds:
+    # Batches 3 and 4 pad to 4, 5 to 8 to 8.
+    shape = replace(_TREE, graph_floors=((2, 0), (4, 2), (8, 4)))
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(spec):
+        return _rounds(
+            root,
+            late=None,
+            forward_cycles=0,
+            shape=shape,
+            packed=True,
+            root_verify=root_verify,
+        )
+
+
+@torch.inference_mode()
+def test_a_w0_table_runs_w0_where_the_target_verifies_a_root_alone(
+    tmp_path, caplog
+) -> None:
+    """The verify width table's W=0 entries make rounds W=0, with a one-row
+    verify per request on the padded batches reading them, where the target's
+    attention verifies a root alone and the server runs their batches;
+    elsewhere a round there drafts at the nearest lower row's cap."""
+    root = str(tmp_path)
+    _write_cost_data(root)
+    drafter = _w0_table_rounds(root, _W0_TABLE, root_verify=True).drafter
+    caps = drafter._round_caps
+    assert isinstance(caps, TableCaps) and drafter._root_verify
+    assert drafter._accept_gate is caps
+    assert drafter.decode_graph_query_capacities(8) == (8, 64, 128, 8 * NODES)
+    assert drafter.decode_graph_query_capacities(4) == (32, 64, 4 * NODES)
+    # Ungated, W=0 from the first round there.
+    ungated = '{"step": 1024, "caps": {"2": [8], "6": [0, 8]}}'
+    drafter = _w0_table_rounds(root, ungated, root_verify=True).drafter
+    caps = drafter._round_caps
+    assert drafter._root_verify and drafter._accept_gate is None
+    assert caps.round_cap(bs=6, batch=6, ctx_len=0, graph_bs=8, num_extends=0) == 0
+    assert caps.round_cap(bs=6, batch=6, ctx_len=1024, graph_bs=8, num_extends=0) == 8
+    with caplog.at_level(logging.INFO):
+        drafter = _w0_table_rounds(root, ungated, root_verify=False).drafter
+    assert "does not (--attention-backend mha does)" in caplog.text
+    caps = drafter._round_caps
+    assert isinstance(caps, TableCaps) and not drafter._root_verify
+    assert caps.round_cap(bs=6, batch=6, ctx_len=0, graph_bs=8, num_extends=0) == 8
+    assert drafter.decode_graph_query_capacities(8) == (64, 128, 8 * NODES)
+    caplog.clear()
+    beyond = '{"step": 1024, "caps": {"2": [8], "16": [0]}}'
+    with caplog.at_level(logging.INFO):
+        drafter = _w0_table_rounds(root, beyond, root_verify=True).drafter
+    assert f"above the {MAX_BS} the server runs" in caplog.text
+    assert not drafter._root_verify
+
+
+@torch.inference_mode()
+def test_gated_w0_entries_read_the_drafting_rounds_accepted_length(tmp_path) -> None:
+    """``observe_round_outcomes`` hands a gated table's caps each drafting
+    decode round's committed tokens per request (over the requests that
+    committed any) one forward later; a forward with extends and a W=0
+    round's verify book nothing."""
+    _write_cost_data(str(tmp_path))
+    rounds = _w0_table_rounds(str(tmp_path), _W0_TABLE, root_verify=True)
+    drafter = rounds.drafter
+    gate = drafter._accept_gate
+    ends = torch.zeros((3,), dtype=torch.bool, device="cuda")
+
+    def observe(lengths: list[int], extends: int = 0) -> float | None:
+        drafter.observe_round_outcomes(
+            replace(rounds.decode_ctx(3), num_extends=extends),
+            output_lengths=torch.tensor(lengths, dtype=torch.int32, device="cuda"),
+            request_ends=ends,
+        )
+        return gate.accept_len
+
+    assert observe([3, 0, 5]) is None
+    assert observe([9, 9, 9], extends=1) == 4.0
+    assert observe([1, 1, 1]) == 4.0
+    drafter._skip_inputs = True
+    assert observe([9, 9, 9]) == 4.0 - ACCEPT_WEIGHT * 3
+    drafter._skip_inputs = False
+    assert observe([0, 0, 0]) == 4.0 - ACCEPT_WEIGHT * 3
+    # No request committed a token: nothing to average.
+    assert observe([2, 2, 2]) == 4.0 - ACCEPT_WEIGHT * 3
 
 
 @needs_host_chain

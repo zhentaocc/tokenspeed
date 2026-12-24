@@ -67,6 +67,9 @@ Where the target's attention verifies a root alone exactly
 roots one row per request, on a one-row decode graph; its draft step keeps
 the draft's K/V and drops its outputs, so that round is W=0 too, and the
 first round that drafts again verifies the roots at the next width.
+The verify width table's caps (``TableCaps``) are W=0 at its entries of 0,
+gated on the drafting decode rounds' committed tokens per request
+(``WTable.w0_accept``), which the host reads one forward late.
 Exec mode 2 drains the GPU around each round's depths to time them; it
 measures, it does not serve.
 

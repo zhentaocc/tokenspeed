@@ -787,7 +787,9 @@ for, also reads the round's `verify_num` from pinned memory after its settle,
 once the finalize's event (an event wait, unflagged) has passed, to forward
 the narrowest width holding every request's tree, packed per request, on a
 decode graph (`BaseDrafter.prepare_decode_graph_token_layout`) or eagerly
-when none serves the batch (`BaseDrafter.target_forward_context`).
+when none serves the batch (`BaseDrafter.target_forward_context`). A W=0
+round (decided on the host before the round) launches no depth: its settle
+writes a root-only tree, and the next forward verifies one row per request.
 Draft graph overlap, on by default for eligible Eagle MTP decode graphs
 (`unified_path.md`), does the same within one captured decode graph: after its
 first draft step, the commit, outputs and next target metadata refresh run
