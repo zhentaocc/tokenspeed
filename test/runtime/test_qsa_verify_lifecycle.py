@@ -430,6 +430,60 @@ def test_packed_replay_does_not_apply_uniform_request_count_mask(fail_forward):
 
 
 @pytest.mark.parametrize(
+    "tree,use_graph,bs,padded_bs,rows,declared",
+    [
+        (True, True, 2, 4, 16, [None]),
+        (True, True, 2, 4, 8, [2]),
+        (True, True, 2, 4, 4, [1]),
+        (True, True, 1, 1, 2, [None]),
+        (True, True, 1, 1, 1, [1]),
+        (False, True, 2, 4, 8, []),
+        (True, False, 2, 4, 8, []),
+    ],
+)
+def test_a_tree_verify_replay_declares_its_rows_per_request(
+    tree, use_graph, bs, padded_bs, rows, declared
+):
+    """A replay runs none of the attention backend's Python, so the runner
+    declares the verify graph's rows per request (``set_verify_query_width``,
+    ``None``: the window) before it, for the tree verify's commit after it;
+    one request's narrower rows commit as the window's, where they sit. A
+    chain or an eager forward (which the backend checks itself) declares none."""
+    runner, _, _ = _runner(
+        use_graph=use_graph, has_drafter=True, consumers=(), fail_forward=False
+    )
+    events = []
+
+    class Backend:
+        def set_verify_query_width(self, width):
+            events.append(("width", width))
+
+        def commit_state_after_acceptance(
+            self, accepted, *, num_extends, accepted_path
+        ):
+            events.append("commit")
+
+    runner.attn_backend = Backend()
+    runner.config.spec_draft_tree = tree
+    runner.sampling_backend = SimpleNamespace(accepted_path=lambda bs, n: None)
+    runner._padded_bs = lambda bs, ctx: padded_bs
+    runner.drafter.prepare_decode_graph_token_layout = lambda ctx, **kw: rows
+    graph = runner.graphs[(CUDA_GRAPH_VARIANT_DEFAULT, 4)]
+
+    def replay():
+        events.append("replay")
+        return graph.graph.replay()
+
+    runner.graphs[(CUDA_GRAPH_VARIANT_DEFAULT, padded_bs)] = replace(
+        graph, graph=SimpleNamespace(replay=replay)
+    )
+    _run(runner, ForwardMode.DECODE, bs=bs)
+    assert events == [("width", width) for width in declared] + (
+        ["replay", "commit"] if use_graph else ["commit"]
+    )
+
+
+@pytest.mark.parametrize(
     "attn_tp_size,moe_ep_size,whole_batches",
     [
         # DeepSeek V4.1 admits MegaMoE with attention TP == MoE TP x EP (the
