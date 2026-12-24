@@ -103,6 +103,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.round_stats import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
     TableCaps,
     VerifyCaps,
+    WTable,
     resolve_verify_caps,
     run_dir_w_table,
 )
@@ -355,6 +356,13 @@ class EagleHarness(Eagle4):
         )
         # Rank 0's acceptance curves (TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS; None: off).
         self._accept_stats: AcceptStats | None = None
+        # The table caps whose W=0 entries read the drafting rounds' accepted
+        # lengths (None: none), and the last such verify's committed tokens
+        # and requests, copied to the host and read at the next forward's.
+        self._accept_gate: TableCaps | None = None
+        self._accept_host: torch.Tensor | None = None
+        self._accept_copied: torch.cuda.Event | None = None
+        self._accept_pending = False
 
     @override
     def bind_tree(self, tree_spec: TreeSpec) -> None:
@@ -373,6 +381,8 @@ class EagleHarness(Eagle4):
         # Children come from draft_topk; the head's argmax would go unread.
         logits_processor.do_argmax = False
         self._verify_caps = None
+        self._accept_gate = None
+        self._accept_pending = False
         self.policy = self._make_policy(config.num_nodes, topk, depth)
         full_only = self._verify_full_only()
         if envs.TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS.get():
@@ -428,11 +438,24 @@ class EagleHarness(Eagle4):
                     "(_verify_full_only, or the target's attention does not pack "
                     f"them): no verify width table ({caps.source})"
                 )
-        elif self.use_round_caps(TableCaps(caps.w_table, self.spec_num_tokens)):
-            if caps.w_table is not None:
+        else:
+            table = caps.w_table
+            root_verify = table is not None and self._runs_w0(table, caps.source)
+            table_caps = TableCaps(
+                table,
+                self.spec_num_tokens,
+                self.harness.decode_graph_floors if root_verify else None,
+            )
+            if not self.use_round_caps(table_caps, root_verify=root_verify):
+                return
+            if table_caps.gates_w0:
+                self._accept_gate = table_caps
+                self._accept_host = torch.zeros(2, dtype=torch.int64, pin_memory=True)
+                self._accept_copied = torch.cuda.Event()
+            if table is not None:
                 logger.info(
                     f"EAGLE-Harness verify width table ({caps.source}): step "
-                    f"{caps.w_table.step}: {caps.w_table.summary()}"
+                    f"{table.step}: {table.summary()}"
                 )
             elif caps.source == "accept_stats":
                 logger.info(
@@ -717,6 +740,49 @@ class EagleHarness(Eagle4):
         self.input_buffers.reads_mean_context_len = True
         return True
 
+    def _runs_w0(self, table: WTable, source: str) -> bool:
+        """Whether the verify width table's W=0 entries run (``TableCaps``):
+        where it has some within the server's batches and the target's
+        attention verifies a root alone. Elsewhere rounds there draft at the
+        nearest lower row's cap."""
+        w0_from, max_bs = table.w0_from, self.input_buffers.max_bs
+        if not w0_from:
+            return False
+        if w0_from > max_bs:
+            logger.info(
+                f"EAGLE-Harness verify width table ({source}): W=0 from {w0_from} "
+                f"requests, above the {max_bs} the server runs: none"
+            )
+            return False
+        if not self.tree_spec.root_verify_supported:
+            logger.warning(
+                f"EAGLE-Harness verify width table ({source}): its W=0 rounds "
+                "verify each request's root alone, which this target's attention "
+                "does not (--attention-backend mha does): those rounds draft"
+            )
+            return False
+        # W=0 rows timed on one-row decode graphs, which this server runs eagerly.
+        graphed = max((bs for bs, _ in self.harness.decode_graph_floors), default=0)
+        high = min(table.capture_size or 0, max_bs)
+        if high > graphed and table.w0_between(graphed + 1, high):
+            logger.warning(
+                f"EAGLE-Harness verify width table ({source}): its W=0 entries "
+                f"were timed on decode graphs up to {table.capture_size} "
+                f"requests; this server captures up to {graphed}, so larger W=0 "
+                "rounds run eagerly, where W=0 may lose. Serve with "
+                f"--max-cudagraph-capture-size {table.capture_size}."
+            )
+        logger.info(
+            f"EAGLE-Harness W=0 rounds from {w0_from} requests"
+            + (
+                ", each while drafting rounds accept fewer tokens than its entry's "
+                "w0_accept"
+                if table.w0_accept
+                else ""
+            )
+        )
+        return True
+
     @property
     @override
     def reads_mean_context_len(self) -> bool:
@@ -967,9 +1033,31 @@ class EagleHarness(Eagle4):
         request_ends: torch.Tensor,
     ) -> None:
         """The acceptance curves count each request's committed tokens: its
-        accepted length trimmed at a stop."""
+        accepted length trimmed at a stop. A gated W=0 table
+        (``TableCaps.accepted``) reads a decode verify of drafted trees' mean
+        over the requests that committed any, one forward later: a fixed lag,
+        so every TP rank reads the same rounds, by which the copy has landed
+        (the next forward waits for the round's ``verify_num``)."""
         if self._accept_stats is not None and ctx.num_extends == 0:
             self._accept_stats.lengths[: ctx.bs].copy_(output_lengths[: ctx.bs])
+        gate = self._accept_gate
+        if gate is None:
+            return
+        host = self._accept_host
+        if self._accept_pending:
+            self._accept_copied.synchronize()
+            self._accept_pending = False
+            tokens, requests = host.tolist()
+            if requests:
+                gate.accepted(tokens / requests)
+        # A W=0 round's verify (_skip_inputs) holds the roots alone.
+        if ctx.num_extends == 0 and not self._skip_inputs:
+            lengths = output_lengths[: ctx.bs]
+            host.copy_(
+                torch.stack((lengths.sum(), (lengths > 0).sum())), non_blocking=True
+            )
+            self._accept_copied.record()
+            self._accept_pending = True
 
     def _open_round(
         self, bs: int, graph_bs: int | None, *, num_extends: int, kv_only: bool
@@ -1020,12 +1108,12 @@ class EagleHarness(Eagle4):
                         graph_bs=graph_bs,
                         num_extends=num_extends,
                     )
+            skip = verify_cap == 0
             if self._accept_stats is not None:
                 self._accept_stats.accepted(
                     bs, num_extends, self.policy.ranked, self.policy.flat
                 )
-                self._accept_stats.open_round(bs, num_extends > 0)
-            skip = verify_cap == 0
+                self._accept_stats.open_round(bs, num_extends > 0, skip)
             if not skip:
                 self.policy.next_round(bs, verify_cap=verify_cap)
                 self._round_published = True

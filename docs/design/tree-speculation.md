@@ -253,6 +253,12 @@ request. Only EAGLE-Harness does, where its rounds do not chain on the GPU
 holding a request no tracked round drafted for verify the full window. It
 describes this in `drafter/eagle_harness/__init__.py`.
 
+Its verify width table can also make a round W=0 (an entry of 0 for the batch
+size and mean cached length, gated on the measured acceptance): the round
+drafts no depth, and the next forward verifies each request's root alone, one
+row per request. That forward's draft step still runs (its outputs dropped),
+so the next drafting round resumes from its K/V.
+
 ### The drafter scores, the tree selects
 
 `Eagle._score_candidates` is the one place a drafter decides how to score

@@ -193,6 +193,19 @@ also bounds the round's verify floor. The host reads that mean without
 waiting for the device: a decode batch's from two forwards before, so the two
 decode forwards after a prefill read the mean from before it joined.
 
+An entry of 0 is W=0: the round drafts nothing and each request verifies its
+root alone (one row per request, on a one-row decode graph or eagerly past
+`--max-cudagraph-capture-size`). For example, `{"24": [8], "96": [0, 0, 0,
+8]}` is width 8 from 24 requests and W=0 from 96 below 3072 tokens of
+context. It pays at large batches of short contexts that accept little, where
+the target's verify bounds throughput. `"w0_accept": {"BS": [A, ...]}` (one
+per entry of row `BS`) gates its W=0 entries on acceptance: an entry with
+`A > 0` is W=0 only while the server's drafting decode rounds commit fewer
+than `A` tokens per request (a running mean weighting the latest round 1/8;
+the bonus token counts). Its first rounds draft to measure that, and every
+32nd W=0 round in a row drafts to measure it again. A W=0 entry that does not
+run reads as the nearest lower row's.
+
 Build it once per (target, draft, GPU, draft shape, TP size) into the run
 directory serving reads (`--speculative-data-path RUN`):
 
@@ -267,7 +280,9 @@ Serving reads the first that applies:
   architecture in `eagle_harness/verify_caps.py` (`MEASURED_W_TABLES`:
   Qwen3.8-27B + EAGLE-4 at TP 1, measured on MI355X on cost data from
   `--sampling-backend greedy`; window 16 built at `--max-num-seqs 256
-  --max-cudagraph-capture-size 256`, window 32 at capture size 80);
+  --max-cudagraph-capture-size 256`, W=0 from 192 requests below 2k tokens of
+  context while rounds commit under 3.72 tokens per request; window 32 at
+  capture size 80, W=0 from 192 below 7k at break-evens from 4.49 to 3.63);
 - none: tree rounds verify uncapped, and the server warns that the run
   directory has no table.
 
@@ -282,7 +297,10 @@ The server logs the table it runs (`EAGLE-Harness verify width table`).
 Chains, platforms whose rounds chain on the device (CUDA), attention DP and
 vocabulary-sharded or DP-sampled logits always verify the full window, and
 no table applies to them. `--enforce-eager` (or a backend without decode
-graphs) runs the table as a graphed server does.
+graphs) runs the table as a graphed server does, W=0 included (eagerly). W=0
+rounds need a target attention backend that decodes a root over the committed
+prefix alone (`--attention-backend mha`, with mamba state). A sampled W=0
+round samples each root's token from the target alone, as a plain decode does.
 
 ## Draft-prob rejection sampling
 
