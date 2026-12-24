@@ -79,6 +79,8 @@ _STRUCTURAL_KEYS = frozenset(
         "fc_norm",
         "enable_fc_norm",
         "bias",
+        # which target tap feeds the aux states; the target reads it (factory)
+        "aux_hidden_state",
         # input fusion
         "input_fuse_type",
         "attn_norm",

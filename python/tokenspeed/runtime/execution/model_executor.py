@@ -1023,8 +1023,10 @@ class ModelExecutor:
             raise NotImplementedError(
                 "draft trees bind verify and lanes on distinct target and draft backends"
             )
-        resolve_tree_support(self.attn_backend, self.draft_attn_backend)
         config = self.config
+        resolve_tree_support(
+            self.attn_backend, self.draft_attn_backend, branching=config.spec_topk > 1
+        )
         self.tree_spec = TreeSpec(
             TreeSpecConfig(
                 topk=config.spec_topk,

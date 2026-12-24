@@ -55,6 +55,15 @@ from tokenspeed.runtime.layers.attention.backends.paged.trtllm import (  # noqa:
 from tokenspeed.runtime.layers.attention.backends.paged.trtllm_mla import (  # noqa: E402
     TRTLLMMLABackend,
 )
+from tokenspeed.runtime.layers.attention.backends.specific.qsa_indexer import (  # noqa: E402
+    QSAIndexerBackend,
+)
+from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (  # noqa: E402
+    Qwen4ExpBackend,
+)
+from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp_ple import (  # noqa: E402
+    Qwen4ExpPLEBackend,
+)
 from tokenspeed.runtime.layers.attention.backends.state.kda import (  # noqa: E402
     KdaAttnBackend,
 )
@@ -122,36 +131,57 @@ def _hybrid(full, linear):
     return hybrid
 
 
+def _qwen4_exp(kv_cache_dtype=torch.bfloat16):
+    """Qwen4-Exp's target: QSA full attention, GDN, PLE and the QSA indexer."""
+    composite = object.__new__(Qwen4ExpBackend)
+    composite.attention_backend = _hybrid(
+        _router(_mha(QSAAttnBackend, kv_cache_dtype=kv_cache_dtype)), _mamba()
+    )
+    composite.ple_backend = object.__new__(Qwen4ExpPLEBackend)
+    composite.indexer_backend = object.__new__(QSAIndexerBackend)
+    return composite
+
+
 @pytest.mark.parametrize("kv_cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_trtllm_router_supports_verify_and_lanes(kv_cache_dtype):
     resolve_tree_support(
-        _router(_trtllm(kv_cache_dtype)), _router(_trtllm(kv_cache_dtype))
+        _router(_trtllm(kv_cache_dtype)),
+        _router(_trtllm(kv_cache_dtype)),
+        branching=True,
     )
 
 
 def test_mha_router_supports_verify_and_lanes():
-    resolve_tree_support(_router(_mha()), _router(_mha()))
+    resolve_tree_support(_router(_mha()), _router(_mha()), branching=True)
 
 
 @pytest.mark.parametrize("cls", [TRTLLMMLABackend, CuteDSLMLABackend])
 @pytest.mark.parametrize("kv_cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_mla_routers_support_verify_and_lanes(cls, kv_cache_dtype):
     resolve_tree_support(
-        _router(_mla(cls, kv_cache_dtype)), _router(_mla(cls, kv_cache_dtype))
+        _router(_mla(cls, kv_cache_dtype)),
+        _router(_mla(cls, kv_cache_dtype)),
+        branching=True,
     )
 
 
 def test_full_history_cache_groups_verify_and_draft_trees():
-    resolve_tree_support(_router(_trtllm(), _trtllm()), _router(_trtllm(), _trtllm()))
+    resolve_tree_support(
+        _router(_trtllm(), _trtllm()), _router(_trtllm(), _trtllm()), branching=True
+    )
 
 
 def test_gdn_target_verifies_trees():
-    resolve_tree_support(_hybrid(_router(_trtllm()), _mamba()), _router(_trtllm()))
+    resolve_tree_support(
+        _hybrid(_router(_trtllm()), _mamba()), _router(_trtllm()), branching=True
+    )
 
 
 def test_replay_ssm_target_verifies_trees():
     resolve_tree_support(
-        _hybrid(_router(_trtllm()), _mamba(replay_ssm=True)), _router(_trtllm())
+        _hybrid(_router(_trtllm()), _mamba(replay_ssm=True)),
+        _router(_trtllm()),
+        branching=True,
     )
 
 
@@ -160,6 +190,7 @@ def test_mamba2_target_verifies_trees(replay_ssm):
     resolve_tree_support(
         _hybrid(_router(_trtllm()), _mamba(Mamba2AttnBackend, replay_ssm)),
         _router(_trtllm()),
+        branching=True,
     )
 
 
@@ -181,16 +212,20 @@ def test_mha_fp8_trees_follow_the_tree_decode_kernel(monkeypatch, served):
     )
     target = _router(_mha(kv_cache_dtype=torch.float8_e4m3fn))
     if served:
-        resolve_tree_support(target, _router(_mha(kv_cache_dtype=torch.float8_e4m3fn)))
+        resolve_tree_support(
+            target, _router(_mha(kv_cache_dtype=torch.float8_e4m3fn)), branching=True
+        )
         assert sorted(set(asked)) == [False, True]
     else:
         with pytest.raises(NotImplementedError, match="verify: .*float8_e4m3fn"):
-            resolve_tree_support(target, _router(_trtllm()))
+            resolve_tree_support(target, _router(_trtllm()), branching=True)
 
 
 def test_draft_with_linear_layers_is_refused():
     with pytest.raises(NotImplementedError, match="draft: .*linear-attention"):
-        resolve_tree_support(_router(_trtllm()), _hybrid(_router(_trtllm()), _mamba()))
+        resolve_tree_support(
+            _router(_trtllm()), _hybrid(_router(_trtllm()), _mamba()), branching=True
+        )
 
 
 @pytest.mark.parametrize(
@@ -204,7 +239,10 @@ def test_draft_with_linear_layers_is_refused():
             lambda: _router(_mha(kv_cache_dtype=torch.float8_e4m3fn, is_mxfp8=True)),
             "MHAAttnBackend .* kv_cache_dtype .*MXFP8",
         ),
-        (lambda: _router(_mha(QSAAttnBackend)), "QSAAttnBackend has no tree verify"),
+        (
+            lambda: _router(_mha(QSAAttnBackend)),
+            "QSAAttnBackend's sparse layers do not read the tree mask",
+        ),
         (lambda: _router(_trtllm(torch.float8_e5m2)), "kv_cache_dtype"),
         (
             lambda: _router(_trtllm(), _trtllm(), attn_kind="sliding_window"),
@@ -227,7 +265,7 @@ def test_draft_with_linear_layers_is_refused():
 )
 def test_unsupported_target_nodes_are_named(target, blocker):
     with pytest.raises(NotImplementedError, match=f"verify: .*{blocker}"):
-        resolve_tree_support(target(), _router(_trtllm()))
+        resolve_tree_support(target(), _router(_trtllm()), branching=True)
 
 
 def test_every_blocker_is_reported_at_once():
@@ -235,5 +273,37 @@ def test_every_blocker_is_reported_at_once():
         resolve_tree_support(
             _router(_trtllm(torch.float8_e5m2)),
             _hybrid(_router(_trtllm()), _mamba()),
+            branching=True,
         )
     assert "verify: " in str(err.value) and "draft: " in str(err.value)
+
+
+def test_qwen4_exp_target_verifies_chains():
+    """An EAGLE-Harness chain is a one-child tree: causal mask, accepted path
+    a window prefix. QSA's sparse layers, PLE and the indexer serve it."""
+    resolve_tree_support(_qwen4_exp(), _router(_mha()), branching=False)
+
+
+def test_qwen4_exp_target_refuses_branching_trees():
+    with pytest.raises(NotImplementedError) as err:
+        resolve_tree_support(_qwen4_exp(), _router(_mha()), branching=True)
+    message = str(err.value)
+    assert message.startswith("draft trees (--speculative-eagle-topk > 1)")
+    for name in ("QSAAttnBackend", "Qwen4ExpPLEBackend", "QSAIndexerBackend"):
+        assert f"verify: {name}" in message
+    assert "Qwen4ExpBackend" not in message
+
+
+def test_chains_keep_the_other_blockers():
+    """Only the branching blockers are lifted for a chain."""
+    with pytest.raises(NotImplementedError) as err:
+        resolve_tree_support(
+            _qwen4_exp(kv_cache_dtype=torch.float8_e5m2),
+            _hybrid(_router(_trtllm()), _mamba()),
+            branching=False,
+        )
+    message = str(err.value)
+    assert message.startswith("draft-tree chains (EAGLE-Harness")
+    assert "verify: QSAAttnBackend" in message and "kv_cache_dtype" in message
+    assert "draft: " in message and "linear-attention" in message
+    assert "read the tree mask" not in message

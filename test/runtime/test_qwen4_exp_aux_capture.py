@@ -18,11 +18,14 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Qwen4-Exp EAGLE3/DFLASH taps: the attention input of layer ``i + 1``."""
+"""Qwen4-Exp EAGLE3/DFLASH taps, taken where layer ``i + 1`` prepares its
+attention input: the attention input itself (``hc_mix``) or the mean of the
+residual streams entering it (``hc_mean``)."""
 
 import contextlib
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -45,6 +48,9 @@ from tokenspeed.runtime.configs.qwen4_exp_config import (  # noqa: E402
 from tokenspeed.runtime.distributed.comm_manager import CommManager  # noqa: E402
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.execution.context import ForwardContext  # noqa: E402
+from tokenspeed.runtime.execution.factory import (  # noqa: E402
+    _select_aux_hidden_state,
+)
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
 from tokenspeed.runtime.layers.hyperconnection import (  # noqa: E402
     GatedResidualSimple,
@@ -254,11 +260,37 @@ def _model(num_layers: int, seed: int = 0) -> Qwen4ExpForCausalLM:
     return lm
 
 
-def _reference_attention_inputs(lm, embeds: torch.Tensor) -> list[torch.Tensor]:
-    """Each layer's attention input in FP64, from the checkpoint math:
-    per-branch Gemma RMSNorm, the low-rank gated mean of the streams, and a
-    ``2 * sigmoid`` gated injection of each sublayer output into every
-    stream."""
+class _PLE(nn.Module):
+    """Stands in for a PLE block: adds a fixed per-stream vector to the
+    residual streams entering the layer's attention mix."""
+
+    def __init__(self, bias: torch.Tensor) -> None:
+        super().__init__()
+        self.bias = nn.Parameter(bias, requires_grad=False)
+
+    def forward(self, streams, input_ids, ctx):
+        return streams + self.bias
+
+
+def _add_ple(lm, layer_id: int) -> None:
+    """Give one layer a PLE add; its attention input is then mixed unfused."""
+    layer = lm.model.layers[layer_id]
+    bias = torch.randn(HC_COUNT * HIDDEN, generator=torch.Generator().manual_seed(2))
+    layer.ple = _PLE(bias.to("cuda", DTYPE))
+    layer.prefetches_ple = lambda rows, ctx: False
+    layer.ref["ple"] = layer.ple.bias.double()
+    assert not layer.can_combine_before_attention()
+
+
+def _reference_taps(lm, embeds: torch.Tensor):
+    """Each layer's taps in FP64, from the checkpoint math: per-branch Gemma
+    RMSNorm, the low-rank gated mean of the streams, and a ``2 * sigmoid``
+    gated injection of each sublayer output into every stream.
+
+    Returns:
+        The attention inputs (``hc_mix``) and the plain means of the residual
+        streams entering each layer, before its PLE add (``hc_mean``).
+    """
 
     def norm(streams, weight):
         x = streams.unflatten(-1, (HC_COUNT, HIDDEN))
@@ -284,14 +316,17 @@ def _reference_attention_inputs(lm, embeds: torch.Tensor) -> list[torch.Tensor]:
         return (streams.unflatten(-1, (HC_COUNT, HIDDEN)) + gated).flatten(-2)
 
     streams = embeds.double().repeat(1, HC_COUNT)
-    inputs = []
+    inputs, means = [], []
     for layer in lm.model.layers:
+        means.append(streams.unflatten(-1, (HC_COUNT, HIDDEN)).mean(-2))
+        if "ple" in layer.ref:
+            streams = streams + layer.ref["ple"]
         mixed, logits = mix(streams, layer.ref["attn"])
         inputs.append(mixed)
         streams = inject(streams, mixed @ layer.ref["mixer"].T, logits)
         mixed, logits = mix(streams, layer.ref["mlp"])
         streams = inject(streams, mixed @ layer.ref["mlp_proj"].T, logits)
-    return inputs
+    return inputs, means
 
 
 class _RecordingSink:
@@ -337,7 +372,7 @@ def test_dflash_taps_are_the_next_layers_attention_input(with_sink: bool) -> Non
 
     assert hidden_states.shape == (5, HIDDEN)
     assert len(taps) == 3
-    reference = _reference_attention_inputs(lm, embeds)
+    reference, _ = _reference_taps(lm, embeds)
     for tap, layer_id in zip(taps, (1, 4, 5)):
         assert tap.shape == (5, HIDDEN) and tap.dtype == DTYPE
         # Bit-identical to what the layer's mixer consumed ...
@@ -351,6 +386,81 @@ def test_dflash_taps_are_the_next_layers_attention_input(with_sink: bool) -> Non
         assert [idx for idx, _ in sink.taps] == [0, 1, 2]
         for (_, handed), tap in zip(sink.taps, taps):
             assert torch.equal(handed, tap)
+
+
+@_requires_cuda
+@pytest.mark.parametrize("ple_on_a_tap", [False, True])
+def test_hc_mean_taps_are_the_stream_mean_entering_the_next_layer(
+    ple_on_a_tap: bool,
+) -> None:
+    """vLLM's EAGLE tap: the mean of the residual streams layer ``i`` hands to
+    layer ``i + 1``, before that layer's PLE add."""
+    lm = _model(num_layers=6)
+    lm.set_dflash_layers_to_capture([3, 0, 4])
+    assert {layer.aux_hidden_state for layer in lm.model.layers} == {"hc_mix"}
+    lm.set_aux_hidden_state("hc_mean")
+    if ple_on_a_tap:
+        _add_ple(lm, 4)
+
+    embeds = torch.randn(5, HIDDEN, generator=torch.Generator().manual_seed(1)).to(
+        "cuda", DTYPE
+    )
+    _, taps = _forward(lm, embeds, None)
+
+    attention_inputs, means = _reference_taps(lm, embeds)
+    assert len(taps) == 3
+    for tap, layer_id in zip(taps, (1, 4, 5)):
+        assert tap.shape == (5, HIDDEN) and tap.dtype == DTYPE
+        torch.testing.assert_close(tap.double(), means[layer_id], rtol=3e-2, atol=3e-2)
+        assert not torch.allclose(
+            tap.double(), attention_inputs[layer_id], rtol=3e-2, atol=3e-2
+        )
+    # The layers still attend to the mixed input.
+    for layer_id in (1, 4, 5):
+        torch.testing.assert_close(
+            lm.model.layers[layer_id].mixer.inputs[-1].double(),
+            attention_inputs[layer_id],
+            rtol=3e-2,
+            atol=3e-2,
+        )
+
+
+@_requires_cuda
+def test_hc_mix_taps_follow_a_ple_add() -> None:
+    """The attention input of a PLE layer includes its PLE add."""
+    lm = _model(num_layers=6)
+    lm.set_dflash_layers_to_capture([3])
+    _add_ple(lm, 4)
+    embeds = torch.randn(5, HIDDEN, generator=torch.Generator().manual_seed(1)).to(
+        "cuda", DTYPE
+    )
+    _, taps = _forward(lm, embeds, None)
+
+    assert torch.equal(taps[0], lm.model.layers[4].mixer.inputs[-1])
+    torch.testing.assert_close(
+        taps[0].double(), _reference_taps(lm, embeds)[0][4], rtol=3e-2, atol=3e-2
+    )
+
+
+@pytest.mark.parametrize(
+    "model_cls", [Qwen4ExpForCausalLM, Qwen4ExpForConditionalGeneration]
+)
+def test_aux_hidden_state_names_a_qwen4_tap(model_cls):
+    target = object.__new__(model_cls)
+    nn.Module.__init__(target)
+    target.model = object.__new__(Qwen4ExpModel)
+    nn.Module.__init__(target.model)
+    target.model.layers = nn.ModuleList(nn.Module() for _ in range(4))
+
+    with pytest.raises(ValueError, match="hc_mix.*hc_mean.*'mean'"):
+        target.set_aux_hidden_state("mean")
+    # The factory applies the draft config's key; a config without it keeps the default.
+    _select_aux_hidden_state(SimpleNamespace(model=target), PretrainedConfig())
+    assert all(not hasattr(layer, "aux_hidden_state") for layer in target.model.layers)
+    _select_aux_hidden_state(
+        SimpleNamespace(model=target), PretrainedConfig(aux_hidden_state="hc_mean")
+    )
+    assert {layer.aux_hidden_state for layer in target.model.layers} == {"hc_mean"}
 
 
 @_requires_cuda

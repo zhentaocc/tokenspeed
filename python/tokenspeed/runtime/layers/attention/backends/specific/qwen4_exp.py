@@ -30,6 +30,7 @@ from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
 from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
     HybridLinearAttnBackend,
 )
+from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
 from tokenspeed.runtime.layers.attention.configs.base import SoftmaxAttnConfig
 
 if TYPE_CHECKING:
@@ -376,6 +377,14 @@ class Qwen4ExpBackend(AttentionBackend):
         self.attention_backend.fill_block_decode_seq_lens(bs, block_seq_lens)
         if self.indexer_backend is not None:
             self.indexer_backend.fill_block_decode_seq_lens(bs, block_seq_lens)
+
+    def tree_support(self) -> TreeSupport:
+        # The composite verifies through its children, which answer for
+        # themselves: the attention child commits along the accepted path, PLE
+        # and the indexer by accepted length.
+        return TreeSupport(
+            verify_blocker=None, draft_blocker=super().tree_support().draft_blocker
+        )
 
     def commit_state_after_acceptance(
         self,
