@@ -26,7 +26,15 @@ curves; t(W, L) a settled round's logged host time at width R (W if well
 measured, else the widest well-measured width) plus measure_run's verify cost
 difference cost(W, L) - cost(R, 0). Batch sizes whose cost data verified the
 full window (all of them without that record) score the full window alone and
-cap nothing, as do those whose cost sweep never ran the window's verify graph."""
+cap nothing, as do those whose cost sweep never ran the window's verify graph.
+
+W=0 (no draft; each request verifies its root alone) scores AL(0) = 1 at a
+settled W=0 round's logged time (from logs served with every round W=0) plus
+the root verify's cost difference to L (measure_run's root_llm, else width 1).
+A bucket is W=0 from the smallest batch size from which W=0 wins it at every
+larger scored batch size; its entry records the break-even accepted length (the
+best width's round time over W=0's) a server gates it on (``WTable.w0_accept``):
+the logs' acceptance need not be the served workload's."""
 
 from __future__ import annotations
 
@@ -146,6 +154,15 @@ def _verify_ms(cost: BatchCost, interval: int) -> dict[int, float]:
     return {i + 1: v / 1000.0 for i, v in zip(target.index, target.value)}
 
 
+def _root_verify_ms(cost: BatchCost, interval: int) -> float | None:
+    """A W=0 round's root verify cost in ms at ``interval``: the one-row root
+    decode measure_run timed (``BatchCost.root_decode``), else the cost data's
+    width 1 (timed on the batch's narrowest verify graph)."""
+    if cost.root_decode:
+        return cost.root_decode[min(interval, len(cost.root_decode) - 1)] / 1000.0
+    return _interp(_verify_ms(cost, interval), 1)
+
+
 def _interp(points: dict[int, float], w: int) -> float | None:
     if w in points:
         return points[w]
@@ -185,8 +202,8 @@ def build_w_table(
     """Per batch size with cost data and a ``min_rounds`` curve, and per context
     bucket, the verify graph width with the most accepted tokens per round ms (a
     ``full_window`` batch scores the full window alone; an
-    :func:`unpriced_windows` batch caps nothing). Returns the table and the
-    report."""
+    :func:`unpriced_windows` batch caps nothing), or W=0 with its break-even
+    accepted length. Returns the table and the report."""
     # Interval n - 1 of n starts at n * step (and holds longer contexts).
     max_context = max_context or max(
         len(c.intervals) * c.cache_length_step for c in cost_data.values()
@@ -198,7 +215,8 @@ def build_w_table(
         cost = cost_data.get(bs)
         logged = accept[bs]
         measured = {w: e for w, e in logged.items() if e["rounds"] >= min_rounds}
-        curves = [w for w, e in logged.items() if e["al"]]
+        w0 = measured.pop(1, None)  # W=0 rounds' time: width 1 never drafts
+        curves = [w for w, e in logged.items() if e["al"] and w > 1]
         if cost is None or bs in unpriced or not measured or not curves:
             continue
         # The widest well-measured curve, with wider widths from wider verifies.
@@ -231,13 +249,13 @@ def build_w_table(
             widths = [verify_num]
         else:
             widths = [w for w in sorted(set(graph.values())) if 1 < w <= verify_num]
-        row, scores = [], []
+        # Per bucket, W=0's break-even accepted length where it wins (else 0).
+        row, scores, w0_wins = [], [], []
         for k in range(buckets):
             # begin_round's interval of the bucket's middle.
-            at = _verify_ms(
-                cost, max((k * step + step // 2) // cost.cache_length_step - 1, 0)
-            )
-            best, best_score, entry = None, 0.0, {}
+            interval = max((k * step + step // 2) // cost.cache_length_step - 1, 0)
+            at = _verify_ms(cost, interval)
+            best, best_score, best_ms, entry = None, 0.0, 0.0, {}
             for w in widths:
                 a = _interp(al, w)
                 from_w = w if w in measured else ref
@@ -250,44 +268,78 @@ def build_w_table(
                     continue
                 entry[w] = (round(a, 3), round(ms, 2), round(1000 * a * bs / ms, 1))
                 if a / ms > best_score:
-                    best, best_score = w, a / ms
+                    best, best_score, best_ms = w, a / ms, ms
             if best is None:
                 break
+            v0, v1 = _root_verify_ms(cost, interval), _root_verify_ms(cost, 0)
+            ms0 = w0["ms"] + v0 - v1 if w0 and None not in (v0, v1) else 0.0
+            if ms0 > 0:
+                entry[0] = (1.0, round(ms0, 2), round(1000 * bs / ms0, 1))
+            w0_wins.append(
+                round(best_ms / ms0, 2) if ms0 > 0 and 1.0 / ms0 > best_score else 0.0
+            )
             row.append(best)
             scores.append(entry)
         if len(row) == buckets:
-            rows.append((bs, tuple(row)))
+            rows.append((bs, row, w0_wins))
             report[bs] = scores
     if not rows:
         raise ValueError(
             "verify width table: no batch size has cost data on the window's "
             f"verify graph and an acceptance curve of {min_rounds}+ rounds"
         )
+    # Per bucket, W=0 from the smallest batch size from which it wins in every
+    # row above; a full-window row (no timed root verify) keeps its widths.
+    for k in range(buckets):
+        for bs, row, wins in reversed(rows):
+            if bs in full_window:
+                continue
+            if not wins[k]:
+                break
+            row[k] = 0
     # A full-window or unpriced batch caps nothing; its row keeps the caps below
     # it out.
-    scored = {bs for bs, _ in rows}
-    rows += [
+    scored = {bs for bs, _, _ in rows}
+    table_rows = [(bs, tuple(row)) for bs, row, _ in rows] + [
         (bs, (verify_num,) * buckets)
         for bs in cost_data
         if (bs in full_window or bs in unpriced) and bs not in scored
     ]
-    return WTable(step=step, rows=tuple(sorted(rows))), report
+    w0_accept = tuple(
+        (bs, tuple(a if w == 0 else 0.0 for w, a in zip(row, wins)))
+        for bs, row, wins in rows
+        if 0 in row
+    )
+    table = WTable(step=step, rows=tuple(sorted(table_rows)), w0_accept=w0_accept)
+    return table, report
 
 
 def compact_w_table(table: WTable, verify_num: int) -> WTable:
-    rows, previous = [], None
+    """``table`` without repeated rows or trailing entries; a merged W=0 entry
+    keeps the smallest of their break-even accepted lengths."""
+    accept = dict(table.w0_accept)
+    rows, accepts, previous = [], [], None
     for bs, widths in table.rows:
         widths = tuple(min(w, verify_num) for w in widths)
+        acc = list(accept.get(bs, (0.0,) * len(widths)))
         while len(widths) > 1 and widths[-1] == widths[-2]:
             widths = widths[:-1]
-        if widths == previous or (previous is None and widths == (verify_num,)):
+            acc[-2:] = [min(acc[-2:])]
+        if widths == previous:
+            accepts[-1] = [min(a, b) for a, b in zip(accepts[-1], acc)]
+            continue
+        if previous is None and widths == (verify_num,):
             continue
         rows.append((bs, widths))
+        accepts.append(acc)
         previous = widths
     if not rows:
         # Uncapped throughout.
         rows = [(table.rows[0][0], (verify_num,))]
-    return WTable(step=table.step, rows=tuple(rows))
+    w0_accept = tuple(
+        (bs, tuple(acc)) for (bs, _), acc in zip(rows, accepts) if any(acc)
+    )
+    return WTable(step=table.step, rows=tuple(rows), w0_accept=w0_accept)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -301,7 +353,8 @@ def main(argv: list[str] | None = None) -> None:
     b.add_argument("--run-dir", required=True, help="measure_run's run directory")
     b.add_argument(
         "--accept-log", nargs="+", required=True,
-        help="server logs with TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1",
+        help="server logs with TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 (no table,"
+        " and every round W=0 for the W=0 time)",
     )  # fmt: skip
     b.add_argument(
         "--out", default="",
@@ -315,7 +368,15 @@ def main(argv: list[str] | None = None) -> None:
         "interval start)",
     )  # fmt: skip
     b.add_argument("--min-rounds", type=int, default=MIN_ROUNDS)
+    b.add_argument(
+        "--capture-size", type=int, default=None,
+        help="the --max-cudagraph-capture-size the logs were served at, recorded "
+        "in the table: a server capturing fewer batches warns when larger ones "
+        "read its W=0 entries (default: none recorded)",
+    )  # fmt: skip
     a = ap.parse_args(argv)
+    if a.capture_size is not None and a.capture_size < 1:
+        b.error(f"--capture-size {a.capture_size} is not >= 1")
     # The table serves the verify window its curves were logged at.
     verify_num, accept = parse_accept_logs(a.accept_log)
     if verify_num is None:
@@ -359,9 +420,16 @@ def main(argv: list[str] | None = None) -> None:
             if not k or entry != scores[k - 1]
         ]
         print(f"  bs{bs}: " + " | ".join(cells))
+    # Cost data without a timed root decode (measure_run times it only under
+    # --attention-backend mha) prices W=0's context cost from width 1.
+    width1_root = sorted(bs for bs, cost in cost_data.items() if not cost.root_decode)
+    if width1_root:
+        print(f"W=0 context cost from the width-1 verify at batch sizes {width1_root}")
     data = compact_w_table(table, verify_num).to_json()
     # Served only at this verify window.
     data["window"] = verify_num
+    if a.capture_size is not None:
+        data["capture_size"] = a.capture_size
     data["meta"] = {
         "run_dir": os.path.abspath(a.run_dir),
         "accept_logs": [os.path.basename(p) for p in a.accept_log],
@@ -369,6 +437,7 @@ def main(argv: list[str] | None = None) -> None:
         "min_rounds": a.min_rounds,
         "full_window_batch_sizes": sorted(full_window),
         "unpriced_window_batch_sizes": sorted(unpriced),
+        "width1_root_batch_sizes": width1_root,
         "nonmonotone_round_times": suspect,
     }
     print(json.dumps(data))
