@@ -761,6 +761,14 @@ serves every `eval` and `perf` task with `error`, which a
 task cannot relax; the commit's event wait and the non-blocking copies pass
 unflagged, so a report is always a real stall. A deliberate wait off the
 per-round path is wrapped in `allow_host_sync` (`utils/host_sync.py`).
+A drafter that reads the batch's mean context length
+(`BaseDrafter.reads_mean_context_len`) makes each staging wait on the event
+of the decode context copy made two stagings earlier
+(`InputBuffers._stage_mean_context_len`): that copy's forward has committed
+at in-flight depth at most 1, so the wait (an event wait, unflagged) returns
+at once, and `ModelExecutor._check_mean_context_reader` refuses the
+configurations where it would not (off draft trees, at PP > 1 or in-flight
+depth > 1).
 
 One named exception: a drafter may leave its round pending after the forward
 (`BaseDrafter.finish_round`) and finish it in the next forward's `settle`,
@@ -773,10 +781,12 @@ collective state. EAGLE-Harness chains a round's captured graphs on the GPU,
 behind the decode graph (`BaseDrafter.replay_decode_graph`), so what the
 forward queues after that graph (the verified-state commit, the outputs) runs
 beside the round too; an eager round, and every round on ROCm (no device-side
-graph launch), polls a pinned flag to launch each depth. On ROCm a one-request
-decode also reads the round's `verify_num` from pinned memory after its
-settle, once the finalize's event (an event wait, unflagged) has passed, to
-replay the narrowest decode graph that holds the round's tree
+graph launch), polls a pinned flag to launch each depth. On ROCm a tree
+decode with several verify widths (one request's, or a batch's under a verify
+width policy), whose requests the last round drafted for, also reads the
+round's `verify_num` from pinned memory after its settle, once the
+finalize's event (an event wait, unflagged) has passed, to replay the
+narrowest decode graph that holds the round's trees, packed per request
 (`BaseDrafter.prepare_decode_graph_token_layout`).
 Draft graph overlap, on by default for eligible Eagle MTP decode graphs
 (`unified_path.md`), does the same within one captured decode graph: after its

@@ -39,6 +39,9 @@ from tokenspeed_kernel.ops.sampling import (
     vocab_shard_logprobs_supports,
 )
 from tokenspeed_kernel.ops.sampling.block_verify import block_speculative_sampling
+from tokenspeed_kernel.ops.sampling.eagle_harness import (
+    eagle_harness_compact_tree_verify_available,
+)
 from tokenspeed_kernel.ops.sampling.triton import (
     TOP_K_DISABLED,
     block_verify_coins_from_pools,
@@ -52,7 +55,9 @@ from tokenspeed_kernel.ops.sampling.triton import (
     gumbel_sample_top_p_parallel_from_pools,
     gumbel_scratch_shape,
     selected_token_logprobs,
+    softmax_row_stats,
     target_probs_from_pools,
+    target_probs_top_k_compact,
     tree_verify_coins,
     verify_chain_row_decisions,
     verify_rows_no_filter_from_pools,
@@ -129,6 +134,11 @@ _POOL_TARGET_ROUTES = (
     _SAMPLE_ROUTE_GUMBEL_TOP_K,
     _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P,
 )
+# Of those, the routes that build p' from each row's best candidates, at most
+# top_k_pad tokens a row: a tree verify skips the rows it never reads, and
+# verifies against a table of the kept tokens where the platform has the
+# compact tree verify ops.
+_TOP_K_TARGET_ROUTES = (_SAMPLE_ROUTE_GUMBEL_TOP_K, _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P)
 CUDA_GRAPH_VARIANT_TRITON_NO_FILTER = "triton_no_filter"
 CUDA_GRAPH_VARIANT_TRITON_TOP_K = "triton_top_k"
 CUDA_GRAPH_VARIANT_TRITON_TOP_K_TOP_P = "triton_top_k_top_p"
@@ -627,7 +637,14 @@ class TritonSamplingBackend(SamplingBackend):
         self._target_probs: torch.Tensor | None = None
         self._tree_coins: torch.Tensor | None = None
         self._tree_final_coins: torch.Tensor | None = None
+        self._tree_argmax: torch.Tensor | None = None
+        self._tree_row_stats: torch.Tensor | None = None
         self._tree_sampler: TreeRejectionSampler | None = None
+        # A sampled tree's p' on the top-k routes as a table of each row's
+        # kept tokens (target_probs_top_k_compact), where the platform has
+        # the compact tree verify ops.
+        self._tree_table_ids: torch.Tensor | None = None
+        self._tree_table_probs: torch.Tensor | None = None
         verify_rows = max(config.max_bs * config.max_draft_tokens_per_req, 1)
         if (
             config.max_draft_tokens_per_req > 1 and not self._block_verify
@@ -644,7 +661,26 @@ class TritonSamplingBackend(SamplingBackend):
             self._tree_final_coins = torch.empty(
                 (config.max_bs,), dtype=torch.float32, device=config.device
             )
+            self._tree_argmax = torch.zeros(
+                (verify_rows,), dtype=torch.int64, device=config.device
+            )
             self._tree_sampler = TreeRejectionSampler(config.max_bs, config.device)
+            if self._tree_sampler.logit_rows:
+                # The no-filter route's p' as each row's softmax_row_stats.
+                self._tree_row_stats = torch.empty(
+                    (verify_rows, 3), dtype=torch.float32, device=config.device
+                )
+            if eagle_harness_compact_tree_verify_available():
+                self._tree_table_ids = torch.empty(
+                    (verify_rows, _TOP_K_TOP_P_PAD),
+                    dtype=torch.int32,
+                    device=config.device,
+                )
+                self._tree_table_probs = torch.empty(
+                    (verify_rows, _TOP_K_TOP_P_PAD),
+                    dtype=torch.float32,
+                    device=config.device,
+                )
         if (
             config.max_draft_tokens_per_req > 1
             and not config.draft_tree
@@ -1282,9 +1318,12 @@ class TritonSamplingBackend(SamplingBackend):
         logits: torch.Tensor,
         req_pool_indices: torch.Tensor,
         num_tokens_per_req: int,
+        tree_parents: torch.Tensor | None = None,
+        argmax_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Each verify row's target p': the distribution this route samples
-        plain rows from (``target_probs_from_pools``)."""
+        plain rows from (``target_probs_from_pools``, which takes the tree
+        arguments on the top-k routes)."""
         if self._target_probs is None:
             raise RuntimeError(
                 "verify received a draft distribution but the triton sampling "
@@ -1316,6 +1355,8 @@ class TritonSamplingBackend(SamplingBackend):
             block_size=_TOP_K_TOP_P_SMALL_BLOCK_SIZE,
             top_k_pad=self._top_k_top_p_pad,
             num_tokens_per_req=num_tokens_per_req,
+            tree_parents=tree_parents,
+            argmax_out=argmax_out,
         )
 
     def _verify_dense_chain(
@@ -1363,22 +1404,75 @@ class TritonSamplingBackend(SamplingBackend):
         accept_length: torch.Tensor,
     ) -> None:
         """Rejection-sampling verify of a sampled draft tree
-        (``TreeRejectionSampler``) against this route's p', with uniforms
-        keyed by the request's seed and each node's position. ``q_rows``
-        (int64 ``[bs]``) are the requests' rows of the draft q tables: the
-        tree kernels read them as int64, unlike the int32 pool indices the
-        pool kernels take."""
+        (``TreeRejectionSampler``) against this route's p' (on the top-k
+        routes, a table of each row's kept tokens where the platform has the
+        compact tree verify ops), with uniforms keyed by the request's seed
+        and each node's position. ``q_rows`` (int64 ``[bs]``) are the
+        requests' rows of the draft q tables: the tree kernels read them as
+        int64, unlike the int32 pool indices the pool kernels take.
+
+        The no-filter route's p' (``softmax(logits / T)``) is not written
+        where the sampler takes logit rows: it recomputes the entries it
+        reads from each row's ``softmax_row_stats``, its bonus rows in
+        ``_target_probs[:bs]``."""
         if (
             self._tree_sampler is None
             or self._tree_coins is None
             or self._tree_final_coins is None
+            or self._target_probs is None
         ):
             raise RuntimeError(
                 "verify received a sampled draft tree but the triton sampling "
                 "backend was built without draft_tree"
             )
         bs, n = candidates.shape
-        target_probs = self._verify_target_probs(logits, req_pool_indices, n)
+        argmax = tree_parents = row_stats = table_ids = None
+        if (
+            self._sample_route == _SAMPLE_ROUTE_GUMBEL_NO_FILTER
+            and self._tree_row_stats is not None
+        ):
+            row_stats = softmax_row_stats(
+                logits,
+                self._temperature_pool,
+                self._tree_row_stats[: bs * n],
+                index=req_pool_indices,
+                rows_per_index=n,
+            )
+            target_probs = self._target_probs[:bs]
+        elif self._sample_route in _TOP_K_TARGET_ROUTES:
+            # These routes skip the rows the tree sampler never reads (greedy
+            # rows and the nodes past each tree) and give the greedy rows'
+            # token, the same one sample() draws.
+            argmax = self._tree_argmax[: bs * n]
+            tree_parents = tree.parents
+            if self._tree_table_ids is not None:
+                rows, pad = logits.shape[0], self._top_k_top_p_pad
+                table_ids, target_probs = target_probs_top_k_compact(
+                    logits,
+                    req_pool_indices,
+                    self._temperature_pool,
+                    self._top_k_pool,
+                    self._top_p_pool,
+                    self._topk_verify_candidate_ids[:rows],
+                    self._topk_verify_candidate_logits[:rows],
+                    self._tree_table_ids[:rows, :pad],
+                    self._tree_table_probs[:rows, :pad],
+                    block_size=_TOP_K_TOP_P_SMALL_BLOCK_SIZE,
+                    top_k_pad=pad,
+                    num_tokens_per_req=n,
+                    tree_parents=tree_parents,
+                    argmax_out=argmax,
+                )
+            else:
+                target_probs = self._verify_target_probs(
+                    logits,
+                    req_pool_indices,
+                    n,
+                    tree_parents=tree_parents,
+                    argmax_out=argmax,
+                )
+        else:
+            target_probs = self._verify_target_probs(logits, req_pool_indices, n)
         _, top_ks, _, _, _, _ = gather_and_expand_scalars(
             req_pool_indices,
             temperature=self._temperature_pool,
@@ -1408,6 +1502,9 @@ class TritonSamplingBackend(SamplingBackend):
             path=path,
             predict=predict,
             accept_length=accept_length,
+            argmax=argmax,
+            row_stats=row_stats,
+            table_ids=table_ids,
         )
 
     @nvtx_range("sampling:verify", color="yellow")

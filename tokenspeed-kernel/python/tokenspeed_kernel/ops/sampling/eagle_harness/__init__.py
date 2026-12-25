@@ -30,6 +30,9 @@ next depth's graph from the device; check
 ``eagle_harness_device_chain_available()``) and the sampled-tree ops
 (``sample_children``, ``tree_reject_sample``, ``residual_sample``,
 ``publish_draft_q``; check ``eagle_harness_sampled_trees_available()``).
+The compact tree verify ops (``tree_reject_sample_compact``,
+``residual_sample_compact``: target rows as tables of their kept tokens)
+are optional too; check ``eagle_harness_compact_tree_verify_available()``.
 """
 
 from __future__ import annotations
@@ -49,6 +52,7 @@ from tokenspeed_kernel.signature import format_signature
 __all__ = [
     "eagle_harness_device_chain_available",
     "eagle_harness_sampled_trees_available",
+    "eagle_harness_compact_tree_verify_available",
     "eagle_harness_update_node_data",
     "eagle_harness_work_deltas",
     "eagle_harness_draft_depth_update",
@@ -56,8 +60,11 @@ __all__ = [
     "eagle_harness_write_verify_tree",
     "eagle_harness_sample_children",
     "eagle_harness_sampled_max_rows",
+    "eagle_harness_logit_rows_available",
     "eagle_harness_tree_reject_sample",
+    "eagle_harness_tree_reject_sample_compact",
     "eagle_harness_residual_sample",
+    "eagle_harness_residual_sample_compact",
     "eagle_harness_publish_draft_q",
     "eagle_harness_policy_load",
     "eagle_harness_policy_begin_round",
@@ -65,6 +72,7 @@ __all__ = [
     "eagle_harness_policy_decide_chain",
     "eagle_harness_policy_select_verify",
     "eagle_harness_policy_max_rows",
+    "eagle_harness_policy_verify_cap_supported",
     "eagle_harness_chain_load",
     "eagle_harness_chain_instantiate",
     "eagle_harness_chain_destroy",
@@ -95,6 +103,31 @@ def eagle_harness_sampled_trees_available() -> bool:
     ``..._publish_draft_q`` are usable only when this is True."""
     try:
         _kernel("eagle_harness_sample_children")
+    except NoKernelFoundError:
+        return False
+    return True
+
+
+def eagle_harness_logit_rows_available() -> bool:
+    """Whether the platform's ``eagle_harness_tree_reject_sample`` and
+    ``..._residual_sample`` verify logit rows (``logits``, ``row_stats``,
+    ``overrides``) as well as dense rows: the Triton build does, the CUDA
+    build takes dense rows only."""
+    if not eagle_harness_sampled_trees_available():
+        return False
+    return all(
+        getattr(_kernel(op).impl, "logit_rows", False)
+        for op in ("eagle_harness_tree_reject_sample", "eagle_harness_residual_sample")
+    )
+
+
+def eagle_harness_compact_tree_verify_available() -> bool:
+    """Whether the platform has the compact tree verify ops:
+    ``eagle_harness_tree_reject_sample_compact`` and
+    ``eagle_harness_residual_sample_compact`` are usable only when this is
+    True."""
+    try:
+        _kernel("eagle_harness_tree_reject_sample_compact")
     except NoKernelFoundError:
         return False
     return True
@@ -282,14 +315,110 @@ def eagle_harness_tree_reject_sample(
     predicts: torch.Tensor,
     accept_length: torch.Tensor,
     last_row: torch.Tensor,
+    *,
+    logits: torch.Tensor | None = None,
+    row_stats: torch.Tensor | None = None,
+    overrides: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """Accepts each request's draft tree against the target by rejection
     sampling (sampled trees only). ``q_rows`` is int64: the CUDA kernel
-    reads it through an int64 pointer."""
+    reads it through an int64 pointer. With ``logits`` the target rows are
+    ``softmax(logits / T)`` from ``row_stats`` (``softmax_row_stats``),
+    ``probas`` is not read and the rows' rewrites go to ``overrides``."""
     if q_rows is not None and q_rows.dtype != torch.int64:
         raise ValueError("eagle_harness_tree_reject_sample: q_rows must be int64")
+    # Logit rows: the Triton build only (eagle_harness_logit_rows_available).
+    logit_rows = (
+        {}
+        if logits is None
+        else dict(logits=logits, row_stats=row_stats, overrides=overrides)
+    )
     return _kernel("eagle_harness_tree_reject_sample")(
         probas,
+        tokens,
+        parents,
+        q_rows,
+        q_slot,
+        q_pos,
+        q_store,
+        qid_store,
+        coins,
+        top_ks,
+        argmax,
+        path,
+        predicts,
+        accept_length,
+        last_row,
+        **logit_rows,
+    )
+
+
+def eagle_harness_residual_sample(
+    probas: torch.Tensor,
+    last_row: torch.Tensor,
+    coins: torch.Tensor,
+    top_ks: torch.Tensor,
+    argmax: torch.Tensor,
+    accept_length: torch.Tensor,
+    predicts: torch.Tensor,
+    num_nodes: int,
+    *,
+    logits: torch.Tensor | None = None,
+    row_stats: torch.Tensor | None = None,
+    overrides: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> None:
+    """Draws each request's bonus token from its last accepted row
+    (sampled trees only). With ``logits`` (as ``tree_reject_sample`` took
+    them) request ``b`` rebuilds its row in scratch ``probas[b]``."""
+    logit_rows = (
+        {}
+        if logits is None
+        else dict(logits=logits, row_stats=row_stats, overrides=overrides)
+    )
+    return _kernel("eagle_harness_residual_sample")(
+        probas,
+        last_row,
+        coins,
+        top_ks,
+        argmax,
+        accept_length,
+        predicts,
+        num_nodes,
+        **logit_rows,
+    )
+
+
+def eagle_harness_tree_reject_sample_compact(
+    table_probs: torch.Tensor,
+    table_ids: torch.Tensor,
+    vocab_size: int,
+    tokens: torch.Tensor,
+    parents: torch.Tensor,
+    q_rows: torch.Tensor | None,
+    q_slot: torch.Tensor,
+    q_pos: torch.Tensor,
+    q_store: torch.Tensor,
+    qid_store: torch.Tensor,
+    coins: torch.Tensor,
+    top_ks: torch.Tensor,
+    argmax: torch.Tensor,
+    path: torch.Tensor,
+    predicts: torch.Tensor,
+    accept_length: torch.Tensor,
+    last_row: torch.Tensor,
+) -> None:
+    """``eagle_harness_tree_reject_sample`` against target rows held as
+    tables of their kept tokens (``table_ids`` ascending, int32 max past
+    them; ``table_probs`` their probabilities, 0 at the other ids below
+    ``vocab_size``)."""
+    if q_rows is not None and q_rows.dtype != torch.int64:
+        raise ValueError(
+            "eagle_harness_tree_reject_sample_compact: q_rows must be int64"
+        )
+    return _kernel("eagle_harness_tree_reject_sample_compact")(
+        table_probs,
+        table_ids,
+        vocab_size,
         tokens,
         parents,
         q_rows,
@@ -307,8 +436,9 @@ def eagle_harness_tree_reject_sample(
     )
 
 
-def eagle_harness_residual_sample(
-    probas: torch.Tensor,
+def eagle_harness_residual_sample_compact(
+    table_probs: torch.Tensor,
+    table_ids: torch.Tensor,
     last_row: torch.Tensor,
     coins: torch.Tensor,
     top_ks: torch.Tensor,
@@ -317,10 +447,18 @@ def eagle_harness_residual_sample(
     predicts: torch.Tensor,
     num_nodes: int,
 ) -> None:
-    """Draws each request's bonus token from its last accepted row
-    (sampled trees only)."""
-    return _kernel("eagle_harness_residual_sample")(
-        probas, last_row, coins, top_ks, argmax, accept_length, predicts, num_nodes
+    """``eagle_harness_residual_sample`` from the tables
+    ``eagle_harness_tree_reject_sample_compact`` rewrote."""
+    return _kernel("eagle_harness_residual_sample_compact")(
+        table_probs,
+        table_ids,
+        last_row,
+        coins,
+        top_ks,
+        argmax,
+        accept_length,
+        predicts,
+        num_nodes,
     )
 
 
@@ -496,6 +634,21 @@ def eagle_harness_policy_max_rows() -> int:
     for the Triton build on 64-wide wavefronts (CDNA), 32 on 32-wide ones
     and for the CUDA build."""
     return _kernel("eagle_harness_policy_select_verify").impl.max_rows()
+
+
+def eagle_harness_policy_verify_cap_supported() -> bool:
+    """Whether the tree-round policy ops bound a round's verify width by the
+    state's verify cap word, as their implementations declare
+    (``verify_cap``): the Triton build does; the CUDA build ignores it."""
+    ops = (
+        "eagle_harness_policy_begin_round",
+        "eagle_harness_policy_decide_tree",
+        "eagle_harness_policy_select_verify",
+    )
+    try:
+        return all(_kernel(op).impl.verify_cap for op in ops)
+    except NoKernelFoundError:
+        return False
 
 
 def eagle_harness_chain_load() -> None:
