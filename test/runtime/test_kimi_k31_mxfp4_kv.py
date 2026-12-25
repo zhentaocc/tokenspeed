@@ -19,7 +19,7 @@
 # SOFTWARE.
 
 """``--kv-cache-dtype mxfp4`` on Kimi-K3.1: what the config admits, the
-400-byte latent rows the cache recipe sizes, and the pool's MXFP4 writes and
+336-byte latent rows the cache recipe sizes, and the pool's MXFP4 writes and
 reads."""
 
 from __future__ import annotations
@@ -58,8 +58,8 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
 )
 from tokenspeed.runtime.layers.attention.registry import _validate_mxfp4_kv_backend
 
-# 256 E2M1 code bytes + 16 UE8M0 exponents + 64 BF16 RoPE values.
-_ROW_BYTES = 400
+# 256 E2M1 code bytes + 16 UE8M0 exponents + 64 E4M3 RoPE values.
+_ROW_BYTES = 336
 
 
 def _mxfp4_recipe(**kwargs):
@@ -132,7 +132,7 @@ def test_the_registry_refuses_other_full_attention_leaves(leaf, arch):
         _validate_mxfp4_kv_backend(leaf, AttentionArch[arch])
 
 
-def test_the_kimi_cache_sizes_400_byte_latent_rows():
+def test_the_kimi_cache_sizes_336_byte_latent_rows():
     recipe = _mxfp4_recipe()
     fp8_recipe = kimi_recipe(dsa_index_k_format="fp8_scaled")
     _, layout = kimi_layout(recipe)
@@ -154,7 +154,7 @@ def test_the_kimi_cache_sizes_400_byte_latent_rows():
         assert fp8_field.shape == (recipe.prefix_granularity, 1, 576)
 
     # An LCM block packs more full-attention blocks once the latent page
-    # shrinks by 176 of 576 bytes a token, so each cached token costs less.
+    # shrinks by 240 of 576 bytes a token, so each cached token costs less.
     def bytes_per_full_attention_token(layout):
         blocks = dict(layout.group_packing)[FULL_ATTENTION]
         return layout.lcm_block_bytes / (blocks * layout.prefix_granularity)
@@ -236,7 +236,10 @@ def test_the_pool_writes_mxfp4_rows_and_reads_them_back_decoded():
     dequant_gather_mla_latent_mxfp4(standalone, rows, expected, kv_lora_rank=rank)
     assert nope.dtype is torch.bfloat16 and nope.shape == (tokens, 1, rank)
     assert torch.equal(nope[:, 0], expected[:, :rank])
-    assert torch.equal(pe[:, 0], latent[:, rank:])
+    # The RoPE key round-trips through E4M3.
+    rope_e4m3 = latent[:, rank:].float().clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    assert torch.equal(pe[:, 0], rope_e4m3.to(torch.bfloat16))
+    assert torch.equal(pe[:, 0], expected[:, rank:])
     target = pool.kv_write_target(layer_id, loc, None)
     assert target.format is KVCacheFormat.MXFP4
 
