@@ -913,6 +913,7 @@ class ModelExecutor:
         self.tree_spec: TreeSpec | None = None
         if config.spec_draft_tree:
             self._init_tree_spec(max_bs)
+        self._check_mean_context_reader()
 
         self.grammar_runtime = create_grammar_runtime(
             grammar_backend=config.grammar_backend,
@@ -1004,6 +1005,32 @@ class ModelExecutor:
 
         logger.info("ModelExecutor initialized")
 
+    def _check_mean_context_reader(self) -> None:
+        """Refuse a drafter that reads the batch's mean context length
+        (``BaseDrafter.reads_mean_context_len``) where the input buffers do
+        not track it: off draft trees, which alone hand them the flag, or
+        past the one pipeline stage and one forward in flight the estimate
+        relies on (``InputBuffers._stage_mean_context_len``)."""
+        if self.drafter is None or not self.drafter.reads_mean_context_len:
+            return
+        config = self.config
+        if not config.spec_draft_tree:
+            raise NotImplementedError(
+                f"{type(self.drafter).__name__} reads the batch's mean context "
+                "length, which the input buffers track for draft trees only"
+            )
+        if not self._tracks_mean_context_len():
+            raise NotImplementedError(
+                "the batch's mean context length requires PP=1 and in-flight "
+                f"depth <= 1: {config.pp_size=}, {config.overlap_schedule_depth=}"
+            )
+
+    def _tracks_mean_context_len(self) -> bool:
+        """Whether the input buffers' estimate of the batch's mean context
+        length holds: one pipeline stage and one forward in flight
+        (``InputBuffers._stage_mean_context_len``)."""
+        return self.config.pp_size == 1 and self.config.overlap_schedule_depth <= 1
+
     def _init_tree_spec(self, max_bs: int) -> None:
         """Arm draft-tree speculation: shared tree state, verify leaves, drafter."""
         if (
@@ -1042,7 +1069,14 @@ class ModelExecutor:
                 parent=self.tree_spec.parent_buf,
             )
         )
+        # Round caps (use_round_caps) may turn the reader on after the
+        # executor's check: they read this instead.
+        self.tree_spec.tracks_mean_context_len = self._tracks_mean_context_len()
+        self.tree_spec.packed_tree_verify_supported = (
+            self.attn_backend.packed_tree_verify_supported()
+        )
         self.drafter.bind_tree(self.tree_spec)
+        self.input_buffers.reads_mean_context_len = self.drafter.reads_mean_context_len
 
     def _compact_accepted_tree(
         self, bs: int, logits_output: LogitsProcessorOutput
