@@ -94,6 +94,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.round_stats import (  # 
     RoundStats,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (  # noqa: E402
+    ACCEPT_WEIGHT,
     TableCaps,
     VerifyCaps,
     parse_w_table,
@@ -436,12 +437,14 @@ def _rounds(
     shape: _Shape,
     packed: bool = False,
     mean_context: bool = True,
+    root_verify: bool = False,
 ) -> _Rounds:
     """A drafter of ``shape`` as the executor builds and binds it, on cost
     data at ``root``; ``late`` times its policy's launches (None: as served).
-    ``packed``: whether the target's attention packs a batch's verify;
-    ``mean_context``: whether the input buffers track the batch's mean context
-    length (``TreeSpec``)."""
+    ``packed``, ``mean_context`` and ``root_verify``: whether the target's
+    attention packs a batch's verify, the input buffers track the batch's mean
+    context length and the target's attention verifies a root alone
+    (``TreeSpec``)."""
     nodes = shape.nodes
     states = RuntimeStates(
         req_pool_size=POOL,
@@ -486,6 +489,7 @@ def _rounds(
     )
     tree_spec.tracks_mean_context_len = mean_context
     tree_spec.packed_tree_verify_supported = packed
+    tree_spec.root_verify_supported = root_verify
     drafter.bind_tree(tree_spec)
     if late is not None:
         drafter.policy = _TimedPolicy(
@@ -516,6 +520,26 @@ class _Caps:
     def round_cap(self, **round_args) -> int | None:
         self.rounds.append(round_args)
         return self.cap
+
+
+class _RootCaps(_Caps):
+    """Root-verifying round caps (``RootVerifyCaps``): ``cap`` every round,
+    W=0 at 0, on padded batches from ``roots_from``; logs the W=0 rounds its
+    one-row verifies booked too."""
+
+    def __init__(self, cap: int | None = None, roots_from: int = 1) -> None:
+        super().__init__(cap)
+        self.roots_from = roots_from
+        self.booked: list[int] = []
+
+    def captures_root_verify(self, graph_bs: int) -> bool:
+        return graph_bs >= self.roots_from
+
+    def next_round_w0(self, *, bs: int, ctx_len: int, graph_bs: int) -> bool:
+        return self.cap == 0
+
+    def book_w0_round(self, *, bs: int) -> None:
+        self.booked.append(bs)
 
 
 def _decode_batch(bs: int, width: int):
@@ -587,6 +611,15 @@ def _depths(parents: torch.Tensor) -> list[int]:
     for parent in parents.tolist():
         depths.append(0 if parent < 0 else depths[parent] + 1)
     return depths
+
+
+def _draft_drops_outputs(rounds: _Rounds, bs: int, *args) -> bool:
+    """Drafts a round's first step (``rounds.draft``); returns whether the
+    step dropped its outputs (a W=0 round's): it wrote no root children."""
+    children = rounds.drafter._round["tokens"][:bs]
+    children.fill_(-1)
+    rounds.draft(bs, *args)
+    return bool((children == -1).all())
 
 
 @pytest.mark.parametrize("timing", ["late_decisions", "slow_drafts", "graphs"])
@@ -2355,6 +2388,259 @@ def test_a_prefill_round_after_its_batch_was_reset_carries_no_verify_num(
     verify_num = max(decode_num, prefill_num) if survivor else prefill_num
     assert rows == bs * next(w for w in (8, 16, NODES) if w >= verify_num)
     assert (rows > bs * 8) == survivor
+
+
+@needs_host_chain
+def test_root_verify_needs_a_target_verifying_a_root_alone(tmp_path, caplog) -> None:
+    """Root-verifying caps add a one-row verify per request to the padded
+    batches they name; a target whose attention does not verify a root alone
+    refuses them with a warning."""
+    _write_cost_data(str(tmp_path))
+    drafter = _rounds(
+        str(tmp_path), late=None, forward_cycles=0, shape=_TREE, packed=True
+    ).drafter
+    with caplog.at_level(logging.WARNING):
+        assert not drafter.use_round_caps(_RootCaps(), root_verify=True)
+    assert "does not verify a root alone" in caplog.text
+    # The caps bind_tree installed stay: packed widths, no root alone.
+    assert drafter.decode_graph_query_capacities(2) == (16, 32, 2 * NODES)
+    drafter = _rounds(
+        str(tmp_path),
+        late=None,
+        forward_cycles=0,
+        shape=_TREE,
+        packed=True,
+        root_verify=True,
+    ).drafter
+    assert drafter.use_round_caps(_RootCaps(roots_from=2), root_verify=True)
+    assert drafter.decode_graph_query_capacities(1) == (8, 16, NODES)
+    assert drafter.decode_graph_query_capacities(2) == (2, 16, 32, 2 * NODES)
+    # Without the opt-in the same caps verify no root alone.
+    drafter._root_verify = False
+    assert drafter.decode_graph_query_capacities(2) == (16, 32, 2 * NODES)
+
+
+# W=0 from 6 requests below 1024 tokens of context, gated at 3.5 accepted tokens.
+_W0_TABLE = (
+    '{"step": 1024, "caps": {"2": [8], "6": [0, 8]}, "w0_accept": {"6": [3.5, 0]}}'
+)
+
+
+def _w0_table_rounds(root: str, spec: str, *, root_verify: bool) -> _Rounds:
+    # Batches 3 and 4 pad to 4, 5 to 8 to 8.
+    shape = replace(_TREE, graph_floors=((2, 0), (4, 2), (8, 4)))
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(spec):
+        return _rounds(
+            root,
+            late=None,
+            forward_cycles=0,
+            shape=shape,
+            packed=True,
+            root_verify=root_verify,
+        )
+
+
+@torch.inference_mode()
+def test_a_w0_table_runs_w0_where_the_target_verifies_a_root_alone(
+    tmp_path, caplog
+) -> None:
+    """The verify width table's W=0 entries make rounds W=0, with a one-row
+    verify per request on the padded batches reading them, where the target's
+    attention verifies a root alone and the server runs their batches;
+    elsewhere a round there drafts at the nearest lower row's cap."""
+    root = str(tmp_path)
+    _write_cost_data(root)
+    drafter = _w0_table_rounds(root, _W0_TABLE, root_verify=True).drafter
+    caps = drafter._round_caps
+    assert isinstance(caps, TableCaps) and drafter._root_verify
+    assert drafter._accept_gate is caps
+    assert drafter.decode_graph_query_capacities(8) == (8, 64, 128, 8 * NODES)
+    assert drafter.decode_graph_query_capacities(4) == (32, 64, 4 * NODES)
+    # Ungated, W=0 from the first round there.
+    ungated = '{"step": 1024, "caps": {"2": [8], "6": [0, 8]}}'
+    drafter = _w0_table_rounds(root, ungated, root_verify=True).drafter
+    caps = drafter._round_caps
+    assert drafter._root_verify and drafter._accept_gate is None
+    assert caps.round_cap(bs=6, batch=6, ctx_len=0, graph_bs=8, num_extends=0) == 0
+    assert caps.round_cap(bs=6, batch=6, ctx_len=1024, graph_bs=8, num_extends=0) == 8
+    with caplog.at_level(logging.INFO):
+        drafter = _w0_table_rounds(root, ungated, root_verify=False).drafter
+    assert "does not (--attention-backend mha does)" in caplog.text
+    caps = drafter._round_caps
+    assert isinstance(caps, TableCaps) and not drafter._root_verify
+    assert caps.round_cap(bs=6, batch=6, ctx_len=0, graph_bs=8, num_extends=0) == 8
+    assert drafter.decode_graph_query_capacities(8) == (64, 128, 8 * NODES)
+    caplog.clear()
+    beyond = '{"step": 1024, "caps": {"2": [8], "16": [0]}}'
+    with caplog.at_level(logging.INFO):
+        drafter = _w0_table_rounds(root, beyond, root_verify=True).drafter
+    assert f"above the {MAX_BS} the server runs" in caplog.text
+    assert not drafter._root_verify
+
+
+@torch.inference_mode()
+def test_gated_w0_entries_read_the_drafting_rounds_accepted_length(tmp_path) -> None:
+    """``observe_round_outcomes`` hands a gated table's caps each drafting
+    decode round's committed tokens per request (over the requests that
+    committed any) one forward later; a forward with extends and a W=0
+    round's verify book nothing."""
+    _write_cost_data(str(tmp_path))
+    rounds = _w0_table_rounds(str(tmp_path), _W0_TABLE, root_verify=True)
+    drafter = rounds.drafter
+    gate = drafter._accept_gate
+    ends = torch.zeros((3,), dtype=torch.bool, device="cuda")
+
+    def observe(lengths: list[int], extends: int = 0) -> float | None:
+        drafter.observe_round_outcomes(
+            replace(rounds.decode_ctx(3), num_extends=extends),
+            output_lengths=torch.tensor(lengths, dtype=torch.int32, device="cuda"),
+            request_ends=ends,
+        )
+        return gate.accept_len
+
+    assert observe([3, 0, 5]) is None
+    assert observe([9, 9, 9], extends=1) == 4.0
+    assert observe([1, 1, 1]) == 4.0
+    drafter._skip_inputs = True
+    assert observe([9, 9, 9]) == 4.0 - ACCEPT_WEIGHT * 3
+    drafter._skip_inputs = False
+    assert observe([0, 0, 0]) == 4.0 - ACCEPT_WEIGHT * 3
+    # No request committed a token: nothing to average.
+    assert observe([2, 2, 2]) == 4.0 - ACCEPT_WEIGHT * 3
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_w0_rounds_verify_the_root_alone_and_drafting_resumes(tmp_path) -> None:
+    """At cap 0 a round launches no depth and leaves the policy alone (its
+    rounds and decisions count the drafting rounds alone): each request's
+    next verify tree is its root alone. While the caps stay at 0 the next
+    forward verifies the roots one row each, whose draft step drops its
+    outputs, so that round is W=0 too (booked, not asked); once they leave
+    it, on the next width, whose round drafts the tree of a drafter that
+    never ran the W=0 rounds, and so do the rounds after it."""
+    root = str(tmp_path)
+    _write_cost_data(root, verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31))
+    rounds = _rounds(
+        root,
+        late=None,
+        forward_cycles=0,
+        shape=_TREE,
+        packed=True,
+        root_verify=True,
+    )
+    reference = _rounds(root, late=None, forward_cycles=0, shape=_TREE, packed=True)
+    caps, reference_caps = _RootCaps(), _Caps()
+    drafter = rounds.drafter
+    assert drafter.use_round_caps(caps, root_verify=True)
+    assert reference.drafter.use_round_caps(reference_caps)
+    capacities = drafter.decode_graph_query_capacities(2)
+    for r in (rounds, reference):
+        r.capture((2,))
+    slots = random.Random(100).sample(range(POOL), 2)
+    rounds.buffers.req_pool_indices_host = tuple(slots)
+    skip = verify_num = None
+    for i, cap in enumerate([NODES, 0, 0, 0, 8, 8, 0, 16, 8]):
+        caps.cap = reference_caps.cap = cap
+        width = NODES
+        if i > 0:
+            width = (
+                drafter.prepare_decode_graph_token_layout(
+                    rounds.decode_ctx(2), actual_bs=2, padded_bs=2
+                )
+                // 2
+            )
+            if skip:
+                # The roots: one row each while at 0, else the next width.
+                assert width == (1 if cap == 0 else capacities[1] // 2)
+            else:
+                assert width == next(c // 2 for c in capacities if c >= 2 * verify_num)
+        drafter.set_decode_graph_query_extent(2 * width)
+        dropped = _draft_drops_outputs(rounds, 2, random.Random(i), slots)
+        # Only a one-row verify's draft step drops its outputs.
+        assert dropped == (width == 1)
+        rounds.finish_round(2)
+        drafter.complete_round()
+        skip = cap == 0
+        assert drafter._skip_inputs == skip
+        tree = rounds.verify_tree(slots)
+        if skip:
+            # The root (draft's next input), its slots repeated, no parents.
+            roots = drafter._pool["tokens"][:2, 0].to(torch.int32)
+            assert torch.equal(tree[:, :NODES], roots[:, None].expand(-1, NODES))
+            assert (tree[:, NODES:] == -1).all()
+            continue
+        # A drafting round: as a drafter without W=0 drafts it.
+        reference.draft(2, random.Random(i), slots)
+        reference.finish_round(2)
+        reference.drafter.complete_round()
+        assert torch.equal(tree, reference.verify_tree(slots))
+        assert max(_depths(tree[0, NODES:])) > 0
+        verify_num = int(drafter.policy.verify_num.item())
+    drafter.set_decode_graph_query_extent(None)
+    # The policy counted the drafting rounds alone; the caps every round.
+    assert drafter.policy._rounds == reference.drafter.policy._rounds == 5
+    assert torch.equal(drafter.policy._hist, reference.drafter.policy._hist)
+    assert len(caps.rounds) == 7 and caps.booked == [2, 2]
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_a_w0_prefill_round_keeps_the_decode_batchs_drafted_trees(tmp_path) -> None:
+    """A prefill-only round's requests join the decode batch whose trees an
+    earlier round drafted: the next verify holds every tree's width, whether
+    either round drafts or is W=0, and verifies the roots one row each only
+    where every tree is a root alone and the next round stays W=0."""
+    root = str(tmp_path)
+    _write_cost_data(root, verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31))
+    rounds = _rounds(
+        root,
+        late=None,
+        forward_cycles=0,
+        shape=_TREE,
+        packed=True,
+        root_verify=True,
+    )
+    drafter = rounds.drafter
+    caps = _RootCaps()
+    assert drafter.use_round_caps(caps, root_verify=True)
+    rounds.capture((2,))
+    rng = random.Random(11)
+    capacities = drafter.decode_graph_query_capacities(4)
+    cases = [(8, 8, 8), (8, 0, 8), (0, 0, 8), (0, 8, 0), (0, 0, 0)]
+    for decode_cap, prefill_cap, next_cap in cases:
+        slots = rng.sample(range(POOL), 3)
+        decode, prefill = slots[:2], slots[2:]
+        caps.cap = decode_cap
+        rounds.draft(2, rng, decode)
+        rounds.finish_round(2)
+        drafter.complete_round()
+        decode_num = 1 if decode_cap == 0 else drafter._wait_verify_num()
+        # A prefill-only forward runs eagerly (no graph), as served.
+        caps.cap = prefill_cap
+        rounds.draft(1, rng, prefill)
+        drafter.prepare_round_sampling([SamplingParams(temperature=0.0)])
+        drafter.finish_round(replace(rounds.decode_ctx(1), num_extends=1), None)
+        drafter.complete_round()
+        assert drafter._skip_inputs == (prefill_cap == 0)
+        prefill_num = 1 if prefill_cap == 0 else drafter._wait_verify_num()
+        caps.cap = next_cap
+        rounds.buffers.req_pool_indices_host = tuple(slots)
+        width = (
+            drafter.prepare_decode_graph_token_layout(
+                rounds.decode_ctx(3), actual_bs=3, padded_bs=4
+            )
+            // 4
+        )
+        verify_num = max(decode_num, prefill_num)
+        expect = next(c // 4 for c in capacities if c >= 4 * verify_num)
+        if expect == 1 and next_cap:
+            expect = capacities[1] // 4
+        assert width == expect and drafter._kv_only_round == (width == 1)
+        assert (width == 1) == (decode_cap == prefill_cap == next_cap == 0)
+        parents = rounds.verify_tree(slots)[:, NODES:]
+        assert (parents[:, width:] == -1).all()
+    assert not caps.booked
 
 
 # The confidence rule below 3 requests, then widths 5, 2 (depth 1 still runs) and the full 16.
