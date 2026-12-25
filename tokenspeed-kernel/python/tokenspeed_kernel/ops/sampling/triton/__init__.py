@@ -40,6 +40,7 @@ from tokenspeed_kernel.ops.sampling.triton.domino_rollout import (
 from tokenspeed_kernel.ops.sampling.triton.draft_prob_verify import (
     chain_verify_draft_probs,
     target_probs_from_pools,
+    target_probs_top_k_compact,
     tree_verify_coins,
 )
 from tokenspeed_kernel.ops.sampling.triton.draft_tree import (
@@ -91,6 +92,7 @@ from tokenspeed_kernel.ops.sampling.triton.rejection import (
     verify_rows_no_filter_from_pools,
     verify_rows_no_filter_scratch_shape,
 )
+from tokenspeed_kernel.ops.sampling.triton.softmax import softmax_row_stats
 from tokenspeed_kernel.ops.sampling.triton.spec_path import (
     dflash2_sample_path,
     dflash2_sample_step,
@@ -115,7 +117,9 @@ from tokenspeed_kernel.ops.sampling.triton.verify import (
 __all__ = [
     "_QRITA_PERCENTILE_TO_STD_TABLE",
     "chain_verify_draft_probs",
+    "softmax_row_stats",
     "target_probs_from_pools",
+    "target_probs_top_k_compact",
     "tree_verify_coins",
     "gather_and_expand_scalars",
     "gumbel_sample_from_pools",
