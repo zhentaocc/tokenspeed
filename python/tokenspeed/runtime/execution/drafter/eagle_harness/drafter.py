@@ -734,8 +734,8 @@ class EagleHarness(Eagle4):
         if self._graph_query_tokens == bs:
             # A one-row verify graph (a capacity only where rounds may be
             # W=0): its round is W=0 (finish_round), whose tree is the root
-            # alone. The step keeps its K/V and drops its outputs.
-            self._run_first_step(bs, draft_input, narrowing)
+            # alone. The step writes its K/V and computes no outputs.
+            self._run_first_step(bs, draft_input, narrowing, kv_only=True)
             pool["tokens"][:bs, 0] = next_tokens[:, 0]
             state["rows"][:bs].copy_(
                 self.input_buffers.state_write_req_pool_indices_buf[:bs]
