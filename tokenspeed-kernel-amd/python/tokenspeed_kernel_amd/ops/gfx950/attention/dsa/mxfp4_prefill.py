@@ -504,6 +504,23 @@ def _mxfp4_sparse_prefill_kernel(
         )
 
 
+def _check_32bit_offsets(*buffers: tuple[str, torch.Tensor | None]) -> None:
+    """Refuse a buffer whose strided extent reaches 2**31 bytes: the kernels
+    address it with 32-bit buffer offsets. Host shape and stride arithmetic
+    only (no device sync), so it holds under graph capture."""
+    for name, tensor in buffers:
+        if tensor is None or tensor.numel() == 0:
+            continue
+        last = sum(
+            (size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())
+        )
+        span = (last + 1) * tensor.element_size()
+        if span >= 2**31:
+            raise ValueError(
+                f"{name} spans {span} bytes; the kernel's buffer offsets are 32-bit"
+            )
+
+
 def _num_kv_splits(tokens: int, heads: int, topk: int) -> int:
     base_ctas = tokens * triton.cdiv(heads, _BLOCK_H)
     work_tiles = triton.cdiv(topk, 32)
@@ -593,13 +610,15 @@ def launch_gluon_mxfp4_sparse_mla_prefill_gfx950(
         raise ValueError(f"lse must be FP32 [{tokens}, {heads}]")
     if tokens == 0:
         return out
-    if tokens * heads * (_KV_LORA_RANK + _ROPE_DIM) >= 2**31:
-        raise ValueError("the query exceeds the kernel's 32-bit buffer offsets")
+    _check_32bit_offsets(
+        ("q", q), ("topk_slots", topk_slots), ("out", out), ("lse", lse)
+    )
 
     q_fp8 = torch.empty(
         (tokens * heads, _KV_LORA_RANK), dtype=torch.float8_e4m3fn, device=q.device
     )
     q_scale = torch.empty((tokens * heads, _GROUPS), dtype=torch.uint8, device=q.device)
+    _check_32bit_offsets(("q_fp8", q_fp8))
     _mxfp8_query_kernel[(tokens * heads,)](
         q,
         q_fp8,
@@ -628,6 +647,7 @@ def launch_gluon_mxfp4_sparse_mla_prefill_gfx950(
         partial_lse = torch.empty(
             (tokens, heads, num_kv_splits), dtype=torch.float32, device=q.device
         )
+        _check_32bit_offsets(("stage_out", stage_out), ("partial_lse", partial_lse))
         stride_o_t, stride_o_h, stride_o_s = stage_out.stride()[:3]
         stride_lse_t, stride_lse_h, stride_lse_s = partial_lse.stride()
 

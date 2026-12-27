@@ -653,6 +653,81 @@ def test_gluon_decode_refuses_other_geometries():
         )
 
 
+def _far_apart(t: torch.Tensor) -> torch.Tensor:
+    """``t``'s values with its rows 2 GiB apart: a small element count whose
+    strided byte span passes 32-bit offsets."""
+    row = 2**31 // t.element_size()
+    flat = torch.empty(row + t[0].numel(), dtype=t.dtype, device=t.device)
+    far = flat.as_strided(t.shape, (row, *t.stride()[1:]))
+    far.copy_(t)
+    return far
+
+
+@_gfx950
+@pytest.mark.parametrize("prefill", [False, True])
+@pytest.mark.parametrize("buffer", ["q", "topk_slots", "out"])
+def test_gluon_launchers_bound_the_byte_span_not_the_element_count(prefill, buffer):
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.mxfp4_decode import (
+        launch_gluon_mxfp4_sparse_mla_decode_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.mxfp4_prefill import (
+        launch_gluon_mxfp4_sparse_mla_prefill_gfx950,
+    )
+
+    tokens, heads = 2, 12
+    cache, q, topk_slots, topk_lens, scale = _attention_inputs(tokens, heads, 64, False)
+    args = dict(
+        q=q,
+        topk_slots=topk_slots,
+        out=torch.empty(tokens, heads, RANK, dtype=torch.bfloat16, device="cuda"),
+    )
+    args[buffer] = _far_apart(args[buffer])
+    launch = (
+        launch_gluon_mxfp4_sparse_mla_prefill_gfx950
+        if prefill
+        else launch_gluon_mxfp4_sparse_mla_decode_gfx950
+    )
+    with pytest.raises(ValueError, match=f"{buffer} spans"):
+        launch(
+            args["q"],
+            cache,
+            args["topk_slots"],
+            topk_lens,
+            page_size=1,
+            page_stride=ROW,
+            row_stride=ROW,
+            softmax_scale=scale,
+            out=args["out"],
+        )
+
+
+@_gfx950
+def test_gluon_decode_reads_top_k_rows_at_any_offset_without_recompiling():
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import mxfp4_decode
+
+    tokens, heads, topk = 4, 12, 2048
+    cache, q, topk_slots, topk_lens, scale = _attention_inputs(
+        tokens, heads, topk, True
+    )
+    kwargs = dict(kv_lora_rank=RANK, softmax_scale=scale)
+    expected = mxfp4_sparse_mla_decode(q, cache, topk_slots, topk_lens, **kwargs)
+    compiled = mxfp4_decode._mxfp4_sparse_decode_kernel.device_caches[
+        torch.cuda.current_device()
+    ][0]
+    variants = len(compiled)
+    assert variants
+    # A mixed batch's decode rows: the top-k rows one int32 past 16 bytes.
+    slots = torch.empty(tokens * topk + 1, dtype=torch.int32, device="cuda")
+    lens = torch.empty(tokens + 1, dtype=torch.int32, device="cuda")
+    slots = slots[1:].view(tokens, topk)
+    lens = lens[1:]
+    slots.copy_(topk_slots)
+    lens.copy_(topk_lens)
+    out = mxfp4_sparse_mla_decode(q, cache, slots, lens, **kwargs)
+    assert len(compiled) == variants
+    assert torch.equal(out, expected)
+
+
 _VALUE = 128
 
 

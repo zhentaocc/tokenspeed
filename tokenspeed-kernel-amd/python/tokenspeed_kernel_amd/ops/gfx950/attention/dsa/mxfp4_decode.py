@@ -56,6 +56,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.attention import (
     _load_selected,
 )
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.mxfp4_prefill import (
+    _check_32bit_offsets,
     _row_offset,
 )
 
@@ -295,13 +296,16 @@ def _attend_tile(
     return m_i, l_i, acc0, acc1, acc2, acc3
 
 
+# A mixed batch's decode rows read their top-k rows from its first decode
+# row on, at any offset of the forward's workspace.
 @gluon.jit(
     do_not_specialize=(
         "stride_lse_t",
         "stride_lse_h",
         "stride_lse_s",
         "num_kv_splits",
-    )
+    ),
+    do_not_specialize_on_alignment=("topk_indices", "topk_lens"),
 )
 def _mxfp4_sparse_decode_kernel(
     q,  # bf16 [tokens, heads, 576], or uint8 packed MXFP8 rows (Q_PACKED)
@@ -696,8 +700,7 @@ def _check_decode_inputs(
         )
     if topk_lens.dtype != torch.int32 or topk_lens.shape != (tokens,):
         raise ValueError(f"topk_lens must be int32 [{tokens}]")
-    if tokens * heads * head_dim >= 2**31:
-        raise ValueError("the query exceeds the kernel's 32-bit buffer offsets")
+    _check_32bit_offsets(("q", q), ("topk_slots", topk_slots))
     return tokens, heads
 
 
@@ -779,6 +782,7 @@ def _launch_decode_partials(
     partial_lse = torch.empty(
         (tokens, heads, num_kv_splits), dtype=torch.float32, device=q.device
     )
+    _check_32bit_offsets(("stage_out", stage_out), ("partial_lse", partial_lse))
     _launch_decode_core(
         q,
         kv_cache,
@@ -859,6 +863,7 @@ def launch_gluon_mxfp4_sparse_mla_decode_gfx950(
         raise ValueError(f"lse must be FP32 [{tokens}, {heads}]")
     if tokens == 0:
         return out
+    _check_32bit_offsets(("out", out), ("lse", lse))
 
     topk = topk_slots.shape[1]
     if num_kv_splits is None:
@@ -1058,6 +1063,7 @@ def launch_gluon_mxfp4_sparse_mla_decode_projected_value_gfx950(
         raise ValueError(f"partial_dtype must be FP32 or BF16, got {partial_dtype}")
     if tokens == 0:
         return out
+    _check_32bit_offsets(("out", out), ("gate", gate))
     topk = topk_slots.shape[1]
     if num_kv_splits is None:
         num_kv_splits = mxfp4_sparse_mla_decode_num_kv_splits(tokens, heads, topk)
