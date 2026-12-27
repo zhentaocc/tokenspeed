@@ -797,6 +797,18 @@ def _create_attn_config(
         else:
             config_cls = _CONFIG_CLS[arch]
         config = config_cls.generate(server_args, model_config, is_draft)
+    if (
+        not is_draft
+        and server_args.kv_cache_dtype == "mxfp4"
+        and not config.kv_cache_mxfp4
+    ):
+        # A config with its own KV format (DeepSeek V4.1's packed uint8 rows)
+        # would otherwise drop the flag silently.
+        raise ValueError(
+            "--kv-cache-dtype mxfp4 stores DSA sparse-MLA latent rows; this "
+            f"model's {type(config.component(SoftmaxAttnConfig)).__name__} keeps "
+            "its own KV cache format"
+        )
     # Extra components are built through the same generate() protocol and
     # composed into config.components (consumers look them up by class via
     # ``component()``).

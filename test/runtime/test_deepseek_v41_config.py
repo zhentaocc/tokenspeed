@@ -450,6 +450,14 @@ def test_config_selects_flash_recipe_and_checks_geometry(runtime_config, overlap
         recipe.check_layout(replace(layout, lcm_block_bytes=rows.lcm_block_bytes + 256))
 
 
+def test_config_refuses_an_mxfp4_kv_cache_it_would_not_store(runtime_config):
+    # V4.1 keeps its packed uint8 rows whatever --kv-cache-dtype says.
+    args, model = runtime_config
+    args.kv_cache_dtype = "mxfp4"
+    with pytest.raises(ValueError, match="DeepseekV41Config keeps its own"):
+        _create_attn_config(args, model, is_draft=False)
+
+
 @pytest.mark.parametrize("overlap_depth", [0, 1])
 def test_real_server_args_prepare_cache_pool_and_backend(runtime_config, overlap_depth):
     args, model = runtime_config
