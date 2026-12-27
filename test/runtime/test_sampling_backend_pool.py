@@ -344,6 +344,40 @@ class TestTritonRouteSelection:
         )
         assert (self.backend._top_k_top_p_pad) == (128)
 
+    def test_greedy_step_ignores_top_p(self):
+        # A top-k 1 row keeps its best token under any top-p, so greedy rows
+        # (temperature 0 normalizes to top-k 1) leave the batch on top-k.
+        self.backend.prepare_step(
+            admission_ids=[1, 2],
+            request_pool_indices=[1, 2],
+            sampling_params_list=[
+                _sp("a", temperature=0.0, top_p=0.95),
+                _sp("b", top_k=1, top_p=0.5),
+            ],
+        )
+        assert (self.backend._sample_route) == (_SAMPLE_ROUTE_GUMBEL_TOP_K)
+
+        # Next to a row whose top-p does cut, the batch still takes top-p.
+        self.backend.prepare_step(
+            admission_ids=[3, 4],
+            request_pool_indices=[1, 2],
+            sampling_params_list=[
+                _sp("c", temperature=0.0, top_p=0.95),
+                _sp("d", top_k=50, top_p=0.9),
+            ],
+        )
+        assert (self.backend._sample_route) == (_SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P)
+
+        self.backend.prepare_step(
+            admission_ids=[5, 6],
+            request_pool_indices=[1, 2],
+            sampling_params_list=[
+                _sp("e", temperature=0.0, top_p=0.95),
+                _sp("f", top_k=50, top_p=1.0),
+            ],
+        )
+        assert (self.backend._sample_route) == (_SAMPLE_ROUTE_GUMBEL_TOP_K)
+
     def test_top_p_only_step_selects_top_p_triton_gumbel(self):
         self.backend.prepare_step(
             admission_ids=[1],

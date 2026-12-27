@@ -716,7 +716,13 @@ class TritonSamplingBackend(SamplingBackend):
             return _SAMPLE_ROUTE_GUMBEL_GENERIC
 
         top_ks = [int(sp.top_k) for sp in sampling_params_list]
-        top_ps = [float(sp.top_p) for sp in sampling_params_list]
+        # A top-k 1 row keeps its best token under any top-p (the cut keeps
+        # the first rank), so its top-p filters nothing: a greedy batch
+        # (temperature 0 normalizes to top-k 1) takes the top-k route.
+        top_ps = [
+            1.0 if k == 1 else float(sp.top_p)
+            for k, sp in zip(top_ks, sampling_params_list)
+        ]
         all_top_p_one = all(abs(p - 1.0) <= _SAMPLING_EPS for p in top_ps)
         all_top_k_disabled = all(k == _TOP_K_DISABLED for k in top_ks)
         all_top_k_finite = all(k != _TOP_K_DISABLED for k in top_ks)
