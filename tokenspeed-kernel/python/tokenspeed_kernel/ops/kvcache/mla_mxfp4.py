@@ -54,9 +54,13 @@ __all__ = [
 ]
 
 MXFP4_LATENT_GROUP = 32
-# torch.finfo(torch.bfloat16).max: a sanitizing write stores +-inf as this,
-# as set_mla_kv_buffer_triton does for a BF16 cache.
+# torch.finfo(torch.bfloat16).max: a sanitizing write stores the RoPE key's
+# +-inf as this, as set_mla_kv_buffer_triton does for a BF16 cache.
 _BF16_MAX = tl.constexpr(3.3895313892515355e38)
+# The largest latent value that decodes finite: E2M1's 6 at the scale 2**125.
+# A sanitizing write clamps the latent here; BF16 max would round to the code
+# 4 at the scale 2**126 and decode as 2**128, which is inf.
+_MXFP4_MAX = tl.constexpr(6.0 * 2.0**125)
 
 
 def mla_mxfp4_row_bytes(kv_lora_rank: int, rope_dim: int) -> int:
@@ -122,6 +126,8 @@ def _quantize_store_mla_latent_mxfp4_kernel(
     query_ptr,  # [T, H, RANK + ROPE] query (RoPE written when COPY_Q_PE)
     qmx_ptr,  # [T, H, mla_mxfp8_query_bytes] u8 packed query (when QUANT_Q)
     num_slots,
+    slots_stride,
+    mask_stride,
     kv_stride,
     pe_stride,
     page_size,
@@ -225,9 +231,9 @@ def _quantize_store_mla_latent_mxfp4_kernel(
     if tok >= num_slots:
         return
     if HAS_MASK:
-        if tl.load(mask_ptr + tok).to(tl.int1) == 0:
+        if tl.load(mask_ptr + tok * mask_stride).to(tl.int1) == 0:
             return
-    slot = tl.load(slots_ptr + tok).to(tl.int64)
+    slot = tl.load(slots_ptr + tok * slots_stride).to(tl.int64)
     row = (
         cache_ptr + (slot // page_size) * page_stride + (slot % page_size) * row_stride
     )
@@ -235,7 +241,7 @@ def _quantize_store_mla_latent_mxfp4_kernel(
     x = tl.load(kv_ptr + tok * kv_stride + tl.arange(0, RANK)).to(tl.float32)
     if SANITIZE:
         x = tl.where(x != x, 0.0, x)
-        x = tl.minimum(tl.maximum(x, -_BF16_MAX), _BF16_MAX)
+        x = tl.minimum(tl.maximum(x, -_MXFP4_MAX), _MXFP4_MAX)
     x = tl.reshape(x, (groups, 32))
     amax = tl.max(tl.abs(x), 1)
     # Floor amax at 6 * 2**-126 so the scale stays a normal FP32 number.
@@ -279,11 +285,12 @@ def quantize_store_mla_latent_mxfp4(
         k_pe: ``[T, rope_dim]`` RoPE key rows (trailing stride 1).
         cache: uint8 ``[slots, 1, row_bytes]`` or ``[pages, page_size, 1,
             row_bytes]`` view, ``row_bytes = mla_mxfp4_row_bytes(...)``.
-        slots: ``[S]`` destination slots, ``S <= T``; rows past ``S`` are not
-            stored.
-        write_mask: optional ``[S]`` bool; rows where it is False are not
-            written.
-        sanitize: store NaN as 0 and +-inf as +-BF16 max before quantizing.
+        slots: ``[S]`` destination slots, ``S <= T``, any stride; rows past
+            ``S`` are not stored.
+        write_mask: optional ``[S]`` bool, any stride; rows where it is
+            False are not written.
+        sanitize: store NaN as 0, clamp the latent to +-3 * 2**126 (the
+            largest value that decodes finite) and the RoPE key to +-BF16 max.
         q_pe: optional ``[T, heads, rope_dim]`` query RoPE rows, copied into
             ``query[..., kv_lora_rank:]`` (or ``query_mxfp8``) for all ``T``
             rows.
@@ -294,8 +301,9 @@ def quantize_store_mla_latent_mxfp4(
             codes and UE8M0 exponents, then ``q_pe`` as BF16. ``query``'s
             own RoPE channels are then not written.
     """
-    kv_c = kv_c.reshape(kv_c.shape[0], -1)
-    k_pe = k_pe.reshape(k_pe.shape[0], -1)
+    # flatten(1), not reshape(T, -1): an empty batch has no -1 to infer.
+    kv_c = kv_c.flatten(1)
+    k_pe = k_pe.flatten(1)
     t, rank = kv_c.shape
     rope = k_pe.shape[1]
     num_slots = slots.numel()
@@ -361,6 +369,8 @@ def quantize_store_mla_latent_mxfp4(
         query if copy_q_pe else kv_c,
         query_mxfp8 if quant_q else cache,
         num_slots,
+        slots.stride(0),
+        slots.stride(0) if write_mask is None else write_mask.stride(0),
         kv_c.stride(0),
         k_pe.stride(0),
         page_size,
@@ -389,6 +399,7 @@ def _dequant_gather_mla_latent_mxfp4_kernel(
     cache_ptr,
     slots_ptr,  # [N] source slots, < 0 reads as a zero row
     out_ptr,  # [N, RANK + ROPE]
+    slots_stride,
     out_stride,
     page_size,
     page_stride,
@@ -397,7 +408,7 @@ def _dequant_gather_mla_latent_mxfp4_kernel(
     ROPE: tl.constexpr,
 ):
     i = tl.program_id(0).to(tl.int64)
-    slot = tl.load(slots_ptr + i).to(tl.int64)
+    slot = tl.load(slots_ptr + i * slots_stride).to(tl.int64)
     valid = slot >= 0
     slot = tl.maximum(slot, 0)
     row = (
@@ -431,13 +442,17 @@ def dequant_gather_mla_latent_mxfp4(
 
     Args:
         cache: the uint8 view ``quantize_store_mla_latent_mxfp4`` writes.
-        slots: ``[N]`` source slots; negative slots give zero rows.
+        slots: ``[N]`` source slots, any stride; negative slots give zero
+            rows.
         out: ``[N, kv_lora_rank + rope_dim]`` BF16, FP16 or FP32 rows
             (trailing stride 1), latent first.
         kv_lora_rank: latent width.
     """
     n = slots.shape[0]
-    out2 = out.reshape(n, -1)
+    # flatten(1), not reshape(N, -1): an empty batch has no -1 to infer.
+    out2 = out.flatten(1)
+    if out2.shape[0] != n:
+        raise ValueError(f"out {tuple(out.shape)} does not hold {n} rows")
     rope = out2.shape[1] - kv_lora_rank
     page_size, page_stride, row_stride = mla_latent_mxfp4_geometry(
         cache, mla_mxfp4_row_bytes(kv_lora_rank, rope)
@@ -450,6 +465,7 @@ def dequant_gather_mla_latent_mxfp4(
         cache,
         slots,
         out2,
+        slots.stride(0),
         out2.stride(0),
         page_size,
         page_stride,

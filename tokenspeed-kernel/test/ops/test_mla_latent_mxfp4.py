@@ -52,6 +52,8 @@ ROW = mla_mxfp4_row_bytes(RANK, ROPE)
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _FLT_MIN = torch.finfo(torch.float32).tiny
 _BF16_MAX = torch.finfo(torch.bfloat16).max
+# E2M1's 6 at the scale 2**125: the largest latent that decodes finite.
+_MXFP4_MAX = 6.0 * 2.0**125
 _QK_FORMATS = [
     "bf16",
     pytest.param(
@@ -182,10 +184,13 @@ def test_store_writes_only_masked_in_leading_rows():
     assert int(cache.count_nonzero()) == int(expected[mask].count_nonzero())
 
 
-def test_sanitized_store_writes_nan_as_zero_and_inf_as_bf16_max():
+def test_sanitized_store_reads_back_finite():
     latent = _latent(2, seed=3, dtype=torch.float32)
     latent[0, 100] = float("nan")
     latent[0, 200] = float("inf")
+    latent[1, 300] = float("-inf")
+    # Finite, but past that largest value: it would round up to 2**128.
+    latent[1, 400] = _BF16_MAX
     latent[1, RANK + 3] = float("-inf")
     latent[1, RANK + 4] = float("nan")
     cache = _cache(8, paged=True)
@@ -198,9 +203,67 @@ def test_sanitized_store_writes_nan_as_zero_and_inf_as_bf16_max():
         write_mask=None,
         sanitize=True,
     )
-    clean = latent.nan_to_num(nan=0.0, posinf=_BF16_MAX, neginf=-_BF16_MAX)
+    # NaN as 0; the latent clamped to the largest that decodes finite, the BF16
+    # RoPE key to BF16's.
+    clean = latent.nan_to_num(nan=0.0)
+    clean[:, :RANK] = clean[:, :RANK].clamp(-_MXFP4_MAX, _MXFP4_MAX)
+    clean[:, RANK:] = clean[:, RANK:].clamp(-_BF16_MAX, _BF16_MAX)
     assert torch.equal(
         _rows(cache, slots), _reference_rows(clean[:, :RANK], clean[:, RANK:])
+    )
+    out = torch.empty(2, RANK + ROPE, device="cuda")
+    dequant_gather_mla_latent_mxfp4(cache, slots, out, kv_lora_rank=RANK)
+    assert out.isfinite().all()
+    assert out[0, 200] == _MXFP4_MAX
+    assert out[1, 300] == -_MXFP4_MAX
+    assert out[1, 400] == _MXFP4_MAX
+    assert out[0, 100] == 0 and out[1, RANK + 4] == 0
+    assert out[1, RANK + 3] == -_BF16_MAX
+
+
+def test_store_and_gather_read_strided_slots_and_mask():
+    tokens = 6
+    latent = _latent(tokens, seed=12)
+    # Every other element; the skipped ones are other valid slots and a
+    # True mask entry, so a kernel reading them contiguously writes and reads
+    # the wrong rows.
+    slots = torch.tensor([3, 40, 17, 41, 9, 42, 30, 43, 22, 44, 5, 45], device="cuda")
+    mask = torch.tensor([1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1], device="cuda").bool()
+    slots, mask = slots[::2], mask[::2]
+    assert slots.stride(0) == mask.stride(0) == 2
+    cache = _cache(64, paged=True)
+    quantize_store_mla_latent_mxfp4(
+        latent[:, :RANK],
+        latent[:, RANK:],
+        cache,
+        slots,
+        write_mask=mask,
+        sanitize=False,
+    )
+    expected = _reference_rows(latent[:, :RANK], latent[:, RANK:])
+    assert torch.equal(_rows(cache, slots[mask]), expected[mask])
+    assert int(cache.count_nonzero()) == int(expected[mask].count_nonzero())
+    out = torch.full((tokens, RANK + ROPE), float("nan"), device="cuda")
+    dequant_gather_mla_latent_mxfp4(cache, slots, out, kv_lora_rank=RANK)
+    assert torch.equal(out[mask], _decode_rows(expected[mask]))
+    assert not out[~mask].any()
+
+
+@pytest.mark.parametrize("shape", [(0, 1), (0,)])
+def test_store_and_gather_take_an_empty_batch(shape):
+    cache = _cache(8, paged=False)
+    quantize_store_mla_latent_mxfp4(
+        torch.empty(*shape, RANK, dtype=torch.bfloat16, device="cuda"),
+        torch.empty(*shape, ROPE, dtype=torch.bfloat16, device="cuda"),
+        cache,
+        torch.empty(0, dtype=torch.int64, device="cuda"),
+        write_mask=None,
+        sanitize=True,
+    )
+    assert not cache.any()
+    out = torch.empty(*shape, RANK + ROPE, dtype=torch.bfloat16, device="cuda")
+    dequant_gather_mla_latent_mxfp4(
+        cache, torch.empty(0, dtype=torch.int64, device="cuda"), out, kv_lora_rank=RANK
     )
 
 
