@@ -25,6 +25,7 @@ reads."""
 from __future__ import annotations
 
 import dataclasses
+import logging
 import os
 import sys
 
@@ -50,6 +51,7 @@ from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
 from tokenspeed.runtime.layers.attention.kv_cache.hybrid_kda import (
     HybridKDADSATokenToKVPool,
 )
+from tokenspeed.runtime.layers.attention.kv_cache.recipes import kimi_k3
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
     mla_layer_fields,
 )
@@ -163,6 +165,76 @@ def test_the_kimi_cache_sizes_400_byte_latent_rows():
     assert bytes_per_full_attention_token(layout) < 0.8 * (
         bytes_per_full_attention_token(fp8_layout)
     )
+
+
+def _recipe_warnings(caplog):
+    return [record for record in caplog.records if record.name == kimi_k3.__name__]
+
+
+def _widest_latent_view_bytes(plan):
+    """The bytes a latent view spans, from the null page to its last row."""
+    return max(
+        plan.field_page_byte_offset(
+            field.field_id, plan.group(field.group_id).page_count - 1
+        )
+        - plan.field_page_byte_offset(field.field_id, 0)
+        + field.payload_bytes
+        for field in plan.fields
+        if field.field_id.endswith(".latent_kv")
+    )
+
+
+@pytest.mark.parametrize("mxfp4", [True, False])
+def test_the_kimi_cache_caps_parents_at_the_kernels_32_bit_latent_view(mxfp4, caplog):
+    """A budget whose MXFP4 latent views would reach 2 GiB plans the parents
+    the gfx950 kernels' 32-bit offsets address and warns with both capacities;
+    FP8 rows keep every parent the budget affords."""
+    recipe = _mxfp4_recipe() if mxfp4 else kimi_recipe(dsa_index_k_format="fp8_scaled")
+    recipe.cache_budget_bytes = 1 << 41
+    _, layout = kimi_layout(recipe)
+    budgeted = min(
+        (recipe.cache_budget_bytes - recipe.workspace_bytes()) // layout.lcm_block_bytes
+        - 1,
+        recipe.parent_id_limit(layout),
+    )
+    with caplog.at_level(logging.WARNING, logger=kimi_k3.__name__):
+        spec = recipe.setup().spec
+    parents = spec.memory_plan.num_lcm_blocks
+    if not mxfp4:
+        assert parents == budgeted
+        assert not _recipe_warnings(caplog)
+        return
+    assert parents < budgeted
+    assert _widest_latent_view_bytes(layout.bind(parents)) < 2**31
+    assert _widest_latent_view_bytes(layout.bind(parents + 1)) >= 2**31
+    slots = (
+        parents * dict(layout.group_packing)[FULL_ATTENTION] * layout.prefix_granularity
+    )
+    (record,) = _recipe_warnings(caplog)
+    assert (
+        f"{parents} LCM parents ({spec.token_capacity} tokens, {slots} latent "
+        f"slots per layer) instead of {budgeted} "
+        f"({recipe.token_capacity(layout, budgeted)} tokens)"
+    ) in record.getMessage()
+
+
+def test_the_kimi_cache_keeps_the_mi355x_tp8_capacity(caplog):
+    """The 3,334,144 tokens an MI355X TP8 server holds over MXFP4 rows take
+    fewer parents than the latent view's bound: the budget's parents stand,
+    without a warning."""
+    recipe = _mxfp4_recipe()
+    _, layout = kimi_layout(recipe)
+    parent_tokens = (
+        dict(layout.group_packing)[FULL_ATTENTION] * layout.prefix_granularity
+    )
+    parents = -(-3_334_144 // parent_tokens)
+    recipe.cache_budget_bytes = (
+        recipe.workspace_bytes() + (parents + 1) * layout.lcm_block_bytes
+    )
+    with caplog.at_level(logging.WARNING, logger=kimi_k3.__name__):
+        spec = recipe.setup().spec
+    assert spec.memory_plan.num_lcm_blocks == parents
+    assert not _recipe_warnings(caplog)
 
 
 def test_the_ordinary_mla_recipe_refuses_mxfp4_rows():

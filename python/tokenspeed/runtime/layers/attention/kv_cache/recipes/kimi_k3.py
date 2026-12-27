@@ -41,6 +41,7 @@ two, padded to the page stride their own packing gives them there.
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Mapping
 from dataclasses import replace
@@ -77,6 +78,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     CacheFieldSpec,
     CacheLayout,
+    cache_field_layer_id,
     scatter_stored_dtype_name,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
@@ -87,6 +89,8 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     CacheGroupDeclaration,
     SlidingWindowTokens,
 )
+
+logger = logging.getLogger(__name__)
 
 _DRAFT_PAGE_STRIDE_ALIGNMENT_BYTES = 16
 
@@ -333,11 +337,7 @@ class KimiK3Recipe(CacheRecipe):
                 + fields[2:]
             )
         if group_id == FULL_ATTENTION:
-            config = (
-                self.attn_config
-                if layer_id < self.num_target_layers
-                else self.draft_attn_config
-            )
+            config = self._layer_attn_config(layer_id)
             if isinstance(config.component(SoftmaxAttnConfig), MHAConfig):
                 # A GQA block draft (the target's layers are always MLA): K
                 # and V pages in planes of their own, at this plan's page size.
@@ -501,12 +501,58 @@ class KimiK3Recipe(CacheRecipe):
 
     @override
     def select_num_lcm_blocks(self, layout: CacheLayout, *, max_lcm_blocks: int) -> int:
-        if self.token_limit is None:
-            return max_lcm_blocks
-        # A token limit caps history, not the unsharded KDA working set.
-        # Use the same per-group demand as the inverse capacity calculation.
+        selected = max_lcm_blocks
+        if self.token_limit is not None:
+            # A token limit caps history, not the unsharded KDA working set.
+            # Use the same per-group demand as the inverse capacity calculation.
+            selected = min(
+                selected, max(1, self.parents_needed(layout, self.token_limit))
+            )
+        limit = self._mxfp4_latent_parent_limit(layout)
+        if limit is None or selected <= limit:
+            return selected
+        # Planned once, at startup: say so rather than shrink the pool silently.
+        logger.warning(
+            "Kimi-K3.1 MXFP4 KV cache: %d LCM parents (%d tokens, %d latent "
+            "slots per layer) instead of %d (%d tokens); the gfx950 MXFP4 "
+            "sparse MLA kernels address a layer's latent view with 32-bit "
+            "byte offsets",
+            limit,
+            self.token_capacity(layout, limit),
+            limit
+            * dict(layout.group_packing)[FULL_ATTENTION]
+            * layout.prefix_granularity,
+            selected,
+            self.token_capacity(layout, selected),
+        )
+        return limit
+
+    def _mxfp4_latent_parent_limit(self, layout: CacheLayout) -> int | None:
+        """The most parents whose MXFP4 latent views stay below 2**31 bytes.
+
+        A layer's view runs from the null page to its last page's rows: N
+        parents span N * packing * page_stride + one page. None without MXFP4
+        rows (FP8 rows are uint8 in the plan too, so ask the layer's config).
+        """
+        packing = dict(layout.group_packing)
         return min(
-            max_lcm_blocks, max(1, self.parents_needed(layout, self.token_limit))
+            (
+                ((1 << 31) - 1 - field.payload_bytes)
+                // (packing[field.group_id] * field.page_stride_bytes)
+                for field in layout.fields
+                if field.field_id.endswith(".latent_kv")
+                and self._layer_attn_config(
+                    cache_field_layer_id(field.field_id)
+                ).kv_cache_mxfp4
+            ),
+            default=None,
+        )
+
+    def _layer_attn_config(self, layer_id: int):
+        return (
+            self.attn_config
+            if layer_id < self.num_target_layers
+            else self.draft_attn_config
         )
 
     @override
