@@ -82,6 +82,7 @@ def test_the_dtype_string_names_no_torch_dtype():
         ({"kv_cache_dtype": torch.bfloat16}, "uint8"),
         ({"kv_cache_quant_method": "per_token_head"}, "carries its own scales"),
         ({"kvp_size": 2}, "kv-parallel-size"),
+        ({"dtype": torch.float16}, "requires --dtype bfloat16"),
     ],
 )
 def test_attn_config_refuses_what_the_mxfp4_rows_cannot_serve(change, message):

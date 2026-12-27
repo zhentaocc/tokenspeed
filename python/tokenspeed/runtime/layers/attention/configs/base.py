@@ -299,6 +299,13 @@ class AttnConfig:
                     "--kv-cache-dtype mxfp4 carries its own scales; got "
                     f"--kv-cache-quant-method {self.kv_cache_quant_method!r}"
                 )
+            if self.dtype != torch.bfloat16:
+                # The gfx950 MXFP4 sparse cores read BF16 queries and write
+                # BF16 outputs.
+                raise ValueError(
+                    "--kv-cache-dtype mxfp4 requires --dtype bfloat16, got "
+                    f"{self.dtype}"
+                )
             if self.kvp_size > 1:
                 # The DCP decode, history gathers and partial combines read
                 # BF16/FP8 latent rows.
