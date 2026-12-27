@@ -797,6 +797,18 @@ def _create_attn_config(
         else:
             config_cls = _CONFIG_CLS[arch]
         config = config_cls.generate(server_args, model_config, is_draft)
+    if (
+        not is_draft
+        and server_args.kv_cache_dtype == "mxfp4"
+        and not config.kv_cache_mxfp4
+    ):
+        # A config with its own KV format (DeepSeek V4.1's packed uint8 rows)
+        # would otherwise drop the flag silently.
+        raise ValueError(
+            "--kv-cache-dtype mxfp4 stores DSA sparse-MLA latent rows; this "
+            f"model's {type(config.component(SoftmaxAttnConfig)).__name__} keeps "
+            "its own KV cache format"
+        )
     # Extra components are built through the same generate() protocol and
     # composed into config.components (consumers look them up by class via
     # ``component()``).
@@ -1326,6 +1338,16 @@ def _validate_mla_dcp_backend(
         )
 
 
+def _validate_mxfp4_kv_backend(name: str | None, arch: AttentionArch) -> None:
+    """MXFP4 latent rows are read by the GPU DSA sparse MLA leaf only."""
+    resolved = name or _get_default_backend_name(arch)
+    if resolved != "dsa":
+        raise ValueError(
+            "--kv-cache-dtype mxfp4 is read by the GPU DSA sparse MLA attention "
+            f"only; the full-attention layers resolve to {resolved!r}"
+        )
+
+
 def _draft_only_group_ids(
     spec: CachePoolSpec, *, num_target_layers: int
 ) -> frozenset[str]:
@@ -1442,6 +1464,10 @@ def create_attn_components(
     target_full_attn_backend_name = _resolve_full_attn_backend_name(
         target, softmax_attn, hybrid_request=target.requested_backend
     )
+    if config.kv_cache_mxfp4:
+        _validate_mxfp4_kv_backend(
+            target_full_attn_backend_name, model_config.attention_arch
+        )
     if (
         config.kvp_size > 1
         # V4.1 validates KVP in its config and specialized recipe.
