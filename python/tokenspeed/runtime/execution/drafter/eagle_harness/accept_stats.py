@@ -19,7 +19,8 @@
 # SOFTWARE.
 
 """EAGLE-Harness acceptance curves per verify width
-(``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS``), logged with the round stats."""
+(``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS``), logged with the round stats. W=0
+rounds book their host time at width 1 (``bs<B> w1``), offline_w's W=0 cost."""
 
 from __future__ import annotations
 
@@ -71,7 +72,7 @@ class AcceptStats:
         # The round before the pending one was clean (same batch, no prefill).
         self._settled = False
 
-    def open_round(self, bs: int, extends: bool) -> None:
+    def open_round(self, bs: int, extends: bool, skip: bool) -> None:
         now = time.perf_counter()
         # Consumed: a verify that sets no width books nothing, not a stale one.
         width, self._verify_width = self._verify_width, None
@@ -86,7 +87,8 @@ class AcceptStats:
                 t[0] += 1
                 t[1] += now - last[0]
         self._settled = clean
-        self._tree_bs = None if extends else bs
+        # A W=0 round (skip) books its time but has no tree to book a curve of.
+        self._tree_bs = None if extends or skip else bs
 
     def interrupt(self) -> None:
         """Host work ran since the open (a mid-chunk prefill, a log sync): neither
