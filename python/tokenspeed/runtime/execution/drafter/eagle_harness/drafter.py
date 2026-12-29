@@ -700,8 +700,9 @@ class EagleHarness(Eagle4):
         frontier = self._accepted_frontier(bs, draft_input)
         narrowing = AcceptedPrefixPublisher(self.attn_backend, frontier)
         if self._root_verify and self._graph_query_tokens == bs:
-            # Its round is W=0 (_kv_only_round), whose tree is the root alone.
-            self._run_first_step(bs, draft_input, narrowing)
+            # Its round is W=0 (_kv_only_round), whose tree is the root alone:
+            # the step writes its K/V and computes no outputs.
+            self._run_first_step(bs, draft_input, narrowing, kv_only=True)
             pool["tokens"][:bs, 0] = next_tokens[:, 0]
             state["rows"][:bs].copy_(
                 self.input_buffers.state_write_req_pool_indices_buf[:bs]
