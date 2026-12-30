@@ -695,15 +695,16 @@ def main(argv: list[str] | None = None) -> None:
         except ValueError as e:
             raise SystemExit(str(e)) from None
 
-    from transformers import AutoConfig, AutoTokenizer
-
     from tokenspeed.runtime.configs.model_config import get_hf_text_config
-    from tokenspeed.runtime.utils.hf_transformers_utils import get_config
+    from tokenspeed.runtime.utils.hf_transformers_utils import (
+        get_config,
+        get_tokenizer,
+    )
 
     # Read as serving does: a multimodal checkpoint's config class may not load without remote code.
     target_cfg = get_hf_text_config(get_config(args.model, trust_remote_code=True))
-    draft_cfg = AutoConfig.from_pretrained(args.draft_model, trust_remote_code=True)
-    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    draft_cfg = get_config(args.draft_model, trust_remote_code=True)
+    tokenizer = get_tokenizer(args.model)
     input_ids = list(tokenizer(_PROMPT, add_special_tokens=False)["input_ids"])
     if args.passes in ("all", "model"):
         measure_models(args, input_ids, target_cfg, draft_cfg)
