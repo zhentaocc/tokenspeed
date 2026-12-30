@@ -40,8 +40,8 @@ contexts. Rounds that another job on the host disturbed are left out.
             "samples": rounds fitted}
 
 ``config``: what the measuring server ran (window, models, draft shape,
-platform, TP, dtypes, backends, decode graphs; the sweep's :class:`RoundTimer`
-header holds it). A file merges only rounds of its own config, and a server
+compute intensity, platform, TP, dtypes, backends, decode graphs; the sweep's
+:class:`RoundTimer` header holds it). A file merges only rounds of its own config, and a server
 of another config reads none of it. ``caps``: the measured rounds' depth and
 verify widths per verify cap, the controller's priors.
 """
@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import bisect
 import collections
+import fcntl
 import json
 import logging
 import os
@@ -235,7 +236,9 @@ def load_round_costs(cost_dir: str, config: dict) -> RoundCosts | None:
 def write_round_costs(cost_dir: str, fitted: dict) -> str:
     """Write ``fitted`` (:func:`fit_round_costs`), merged into the existing
     file of its config (a key measured again replaces its entry, the others
-    stay); a file of another config is replaced.
+    stay); a file of another config is replaced. Writers merge one at a time
+    (an exclusive lock on ``round_costs.json.lock``): round passes splitting
+    a run across GPUs (``--round-batch-sizes``) each add their keys.
 
     Raises:
         ValueError: ``fitted`` prices no decode graph.
@@ -245,22 +248,25 @@ def write_round_costs(cost_dir: str, fitted: dict) -> str:
     path = os.path.join(cost_dir, ROUND_COSTS_FILE)
     # As the file holds it: JSON has no tuples.
     config = json.loads(json.dumps(fitted["config"]))
-    data = {"version": _VERSION, "config": config, "graph": {}}
-    if os.path.exists(path):
-        with open(path) as f:
-            old = json.load(f)
-        if old.get("version") == _VERSION and old.get("config") == config:
-            data = old
-        else:
-            logger.warning(
-                f"EAGLE-Harness round costs: replacing {path} of another config"
-            )
-    data["graph"].update(fitted["graph"])
     os.makedirs(cost_dir, exist_ok=True)
-    tmp = f"{path}.{os.getpid()}"
-    with open(tmp, "w") as f:
-        json.dump(data, f, indent=1, sort_keys=True)
-    os.replace(tmp, path)
+    # Released when the file closes.
+    with open(f"{path}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = {"version": _VERSION, "config": config, "graph": {}}
+        if os.path.exists(path):
+            with open(path) as f:
+                old = json.load(f)
+            if old.get("version") == _VERSION and old.get("config") == config:
+                data = old
+            else:
+                logger.warning(
+                    f"EAGLE-Harness round costs: replacing {path} of another config"
+                )
+        data["graph"].update(fitted["graph"])
+        tmp = f"{path}.{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=1, sort_keys=True)
+        os.replace(tmp, path)
     return path
 
 
@@ -466,7 +472,8 @@ class RoundTimer:
     forward's start, from CUDA events read back once the next forward has
     started (``Event.query``, never a synchronization). Writes JSON lines to
     ``<directory>/samples_<pid>.jsonl``: a header (``"t": "h"``, the time and
-    the server's ``config``) and a round (``"r"``) per timed forward."""
+    ``header``: the server's ``config``, the ``sweep`` id) and a round
+    (``"r"``) per timed forward."""
 
     def __init__(self, directory: str, header: dict) -> None:
         os.makedirs(directory, exist_ok=True)

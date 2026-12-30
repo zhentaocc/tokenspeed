@@ -26,6 +26,7 @@ sweep (host only), and the accepted counts per cap and the round timer
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import logging
 import os
@@ -391,6 +392,18 @@ def test_write_round_costs_merges_its_configs_rounds_and_loads(tmp_path) -> None
     path = tmp_path / "samples_1.jsonl"
     path.write_text("\n".join(json.dumps(r) for r in _records()) + "\n")
     assert read_round_samples([str(path)]) == _records()
+
+
+def test_write_round_costs_writers_at_once_keep_every_key(tmp_path) -> None:
+    """Writers at once (round passes splitting a run across GPUs) merge one
+    at a time: every writer's key stays."""
+    cost_dir = str(tmp_path)
+    keys = [4, 8, 16, 24, 32, 40, 48, 56]
+    fits = [fit_round_costs(_records(key)) for key in keys]
+    with concurrent.futures.ThreadPoolExecutor(len(fits)) as pool:
+        list(pool.map(lambda fitted: write_round_costs(cost_dir, fitted), fits))
+    with open(os.path.join(cost_dir, ROUND_COSTS_FILE)) as f:
+        assert sorted(json.load(f)["graph"], key=int) == [str(key) for key in keys]
 
 
 def _costs() -> RoundCosts:
