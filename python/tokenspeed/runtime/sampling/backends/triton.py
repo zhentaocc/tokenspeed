@@ -122,11 +122,18 @@ _POOL_TARGET_ROUTES = (
     _SAMPLE_ROUTE_GUMBEL_TOP_K,
     _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P,
 )
+# Of those, the routes that build p' from each row's best candidates.
+_TOP_K_TARGET_ROUTES = (_SAMPLE_ROUTE_GUMBEL_TOP_K, _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P)
 CUDA_GRAPH_VARIANT_TRITON_NO_FILTER = "triton_no_filter"
 CUDA_GRAPH_VARIANT_TRITON_TOP_K = "triton_top_k"
 CUDA_GRAPH_VARIANT_TRITON_TOP_K_TOP_P = "triton_top_k_top_p"
 CUDA_GRAPH_VARIANT_TRITON_TOP_P = "triton_top_p"
 CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER = "triton_verify_no_filter"
+# A sampled-tree verify whose rows are all greedy (top-k 1): it needs each live
+# row's best token only, so it keeps two candidates per vocabulary block
+# instead of the top-k routes' list, and builds no p' table.
+CUDA_GRAPH_VARIANT_TRITON_GREEDY_TREE = "triton_greedy_tree"
+_GREEDY_TREE_TOP_K_PAD = 2
 
 _CUDA_GRAPH_VARIANT_SAMPLE_ROUTES = {
     CUDA_GRAPH_VARIANT_TRITON_NO_FILTER: _SAMPLE_ROUTE_GUMBEL_NO_FILTER,
@@ -295,7 +302,10 @@ class TritonSamplingBackend(SamplingBackend):
         # Route/pad aggregate only the batch's sampling-params mix, so they
         # cache against the batch-composition epoch and recompute only when
         # membership moves; a steady decode batch pays nothing here.
-        self._route_cache: tuple[int, int] | None = None
+        self._route_cache: tuple[int, int, bool] | None = None
+        # Whether every row is greedy on a sampled-tree verify
+        # (CUDA_GRAPH_VARIANT_TRITON_GREEDY_TREE).
+        self._greedy_tree = False
         self._route_cache_epoch: int | None = None
         # Set while _warm_sampling_variants re-enters sample / verify.
         self._warming_sampling_variants = False
@@ -678,6 +688,7 @@ class TritonSamplingBackend(SamplingBackend):
         self._target_probs: torch.Tensor | None = None
         self._tree_coins: torch.Tensor | None = None
         self._tree_final_coins: torch.Tensor | None = None
+        self._tree_argmax: torch.Tensor | None = None
         self._tree_sampler: TreeRejectionSampler | None = None
         verify_rows = max(config.max_bs * config.max_draft_tokens_per_req, 1)
         if (
@@ -694,6 +705,9 @@ class TritonSamplingBackend(SamplingBackend):
             )
             self._tree_final_coins = torch.empty(
                 (config.max_bs,), dtype=torch.float32, device=config.device
+            )
+            self._tree_argmax = torch.zeros(
+                (verify_rows,), dtype=torch.int64, device=config.device
             )
             self._tree_sampler = TreeRejectionSampler(config.max_bs, config.device)
         if (
@@ -761,7 +775,13 @@ class TritonSamplingBackend(SamplingBackend):
             return _SAMPLE_ROUTE_GUMBEL_GENERIC
 
         top_ks = [int(sp.top_k) for sp in sampling_params_list]
-        top_ps = [float(sp.top_p) for sp in sampling_params_list]
+        # A top-k 1 row keeps its best token under any top-p (the cut keeps
+        # the first rank), so its top-p filters nothing: a greedy batch
+        # (temperature 0 normalizes to top-k 1) takes the top-k route.
+        top_ps = [
+            1.0 if k == 1 else float(sp.top_p)
+            for k, sp in zip(top_ks, sampling_params_list)
+        ]
         all_top_p_one = all(abs(p - 1.0) <= _SAMPLING_EPS for p in top_ps)
         all_top_k_disabled = all(k == _TOP_K_DISABLED for k in top_ks)
         all_top_k_finite = all(k != _TOP_K_DISABLED for k in top_ks)
@@ -807,14 +827,18 @@ class TritonSamplingBackend(SamplingBackend):
             num_tokens_per_req=num_tokens_per_req,
         )
         if self._route_cache_epoch != self._batch_composition_epoch:
+            route = self._select_sample_route(sampling_params_list)
             self._route_cache = (
-                self._select_sample_route(sampling_params_list),
+                route,
                 self._select_top_k_top_p_pad(sampling_params_list),
+                self._tree_sampler is not None
+                and route in _TOP_K_TARGET_ROUTES
+                and all(int(sp.top_k) == 1 for sp in sampling_params_list),
             )
             self._route_cache_epoch = self._batch_composition_epoch
         # Restore from cache rather than skip: capture variants set the route
         # directly, and the next real step must win over what capture left.
-        self._sample_route, self._top_k_top_p_pad = self._route_cache
+        self._sample_route, self._top_k_top_p_pad, self._greedy_tree = self._route_cache
 
     @staticmethod
     def _select_top_k_top_p_pad(sampling_params_list: list[SamplingParams]) -> int:
@@ -843,6 +867,7 @@ class TritonSamplingBackend(SamplingBackend):
     def prepare_capture(self, bs: int, num_tokens_per_req: int = 1) -> None:
         self._sample_route = _SAMPLE_ROUTE_GUMBEL_GENERIC
         self._top_k_top_p_pad = _TOP_K_TOP_P_PAD
+        self._greedy_tree = False
         SamplingBackend.prepare_capture(
             self, bs=bs, num_tokens_per_req=num_tokens_per_req
         )
@@ -857,7 +882,10 @@ class TritonSamplingBackend(SamplingBackend):
         )
         if num_tokens_per_req <= 1:
             return variants
-        return (*variants, CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER)
+        variants = (*variants, CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER)
+        if self._tree_sampler is None:
+            return variants
+        return (*variants, CUDA_GRAPH_VARIANT_TRITON_GREEDY_TREE)
 
     def prepare_capture_variant(
         self,
@@ -865,6 +893,17 @@ class TritonSamplingBackend(SamplingBackend):
         num_tokens_per_req: int,
         variant: str,
     ) -> None:
+        self._greedy_tree = False
+        if variant == CUDA_GRAPH_VARIANT_TRITON_GREEDY_TREE:
+            self._sample_route = _SAMPLE_ROUTE_GUMBEL_TOP_K
+            self._top_k_top_p_pad = _TOP_K_TOP_P_PAD
+            self._greedy_tree = True
+            SamplingBackend.prepare_capture(
+                self,
+                bs=bs,
+                num_tokens_per_req=num_tokens_per_req,
+            )
+            return
         sample_route = _CUDA_GRAPH_VARIANT_SAMPLE_ROUTES.get(variant)
         if sample_route is not None:
             self._sample_route = sample_route
@@ -889,6 +928,8 @@ class TritonSamplingBackend(SamplingBackend):
             if num_tokens_per_req > 1:
                 return CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER
             return CUDA_GRAPH_VARIANT_TRITON_NO_FILTER
+        if self._greedy_tree and num_tokens_per_req > 1:
+            return CUDA_GRAPH_VARIANT_TRITON_GREEDY_TREE
         if self._sample_route == _SAMPLE_ROUTE_GUMBEL_TOP_K:
             return CUDA_GRAPH_VARIANT_TRITON_TOP_K
         if self._sample_route == _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P:
@@ -1270,10 +1311,11 @@ class TritonSamplingBackend(SamplingBackend):
         and window as serving, compiles them before serving starts.
         """
         logits = logits_output.next_token_logits
-        saved = (self._sample_route, self._top_k_top_p_pad)
+        saved = (self._sample_route, self._top_k_top_p_pad, self._greedy_tree)
         self._warming_sampling_variants = True
         try:
             self._sample_route = _SAMPLE_ROUTE_GUMBEL_TOP_K
+            self._greedy_tree = False
             for pad in (_TOP_K_TOP_P_SMALL_PAD, _TOP_K_TOP_P_PAD):
                 self._top_k_top_p_pad = pad
                 self.sample(
@@ -1281,8 +1323,11 @@ class TritonSamplingBackend(SamplingBackend):
                     sampling_info[:1],
                 )
                 self.verify(logits_output, sampling_info, candidates, tree=tree)
+            if tree is not None and self._tree_sampler is not None:
+                self._greedy_tree = True
+                self.verify(logits_output, sampling_info, candidates, tree=tree)
         finally:
-            self._sample_route, self._top_k_top_p_pad = saved
+            self._sample_route, self._top_k_top_p_pad, self._greedy_tree = saved
             self._warming_sampling_variants = False
 
     supports_packed_verify = True
@@ -1333,9 +1378,16 @@ class TritonSamplingBackend(SamplingBackend):
         logits: torch.Tensor,
         req_pool_indices: torch.Tensor,
         num_tokens_per_req: int,
+        tree_parents: torch.Tensor | None = None,
+        argmax_out: torch.Tensor | None = None,
+        greedy_tree: bool = False,
     ) -> torch.Tensor:
         """Each verify row's target p': the distribution this route samples
-        plain rows from (``target_probs_from_pools``)."""
+        plain rows from (``target_probs_from_pools``, which takes the tree
+        arguments on the top-k routes). A ``greedy_tree`` (every row top-k 1,
+        a top-k route) reads each row's best token (``argmax_out``) and no
+        p': two candidates per block give the same token (highest logit,
+        lowest id first)."""
         if self._target_probs is None:
             raise RuntimeError(
                 "verify received a draft distribution but the triton sampling "
@@ -1366,8 +1418,10 @@ class TritonSamplingBackend(SamplingBackend):
             self._target_probs[:rows],
             top_k_filter=self._sample_route != _SAMPLE_ROUTE_GUMBEL_NO_FILTER,
             block_size=_TOP_K_TOP_P_SMALL_BLOCK_SIZE,
-            top_k_pad=self._top_k_top_p_pad,
+            top_k_pad=_GREEDY_TREE_TOP_K_PAD if greedy_tree else self._top_k_top_p_pad,
             num_tokens_per_req=num_tokens_per_req,
+            tree_parents=tree_parents,
+            argmax_out=argmax_out,
         )
 
     def _verify_dense_chain(
@@ -1430,7 +1484,21 @@ class TritonSamplingBackend(SamplingBackend):
                 "backend was built without draft_tree"
             )
         bs, n = candidates.shape
-        target_probs = self._verify_target_probs(logits, req_pool_indices, n)
+        argmax = tree_parents = None
+        if self._sample_route in _TOP_K_TARGET_ROUTES:
+            # These routes skip the rows the tree sampler never reads (greedy
+            # rows and the nodes past each tree) and give the greedy rows'
+            # token, the same one sample() draws.
+            argmax = self._tree_argmax[: bs * n]
+            tree_parents = tree.parents
+        target_probs = self._verify_target_probs(
+            logits,
+            req_pool_indices,
+            n,
+            tree_parents=tree_parents,
+            argmax_out=argmax,
+            greedy_tree=self._greedy_tree,
+        )
         _, top_ks, _, _, _, _ = gather_and_expand_scalars(
             req_pool_indices,
             temperature=self._temperature_pool,
@@ -1460,6 +1528,7 @@ class TritonSamplingBackend(SamplingBackend):
             path=path,
             predict=predict,
             accept_length=accept_length,
+            argmax=argmax,
         )
 
     @nvtx_range("sampling:verify", color="yellow")
