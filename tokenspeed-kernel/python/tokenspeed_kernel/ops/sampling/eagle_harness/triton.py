@@ -1041,8 +1041,9 @@ def triton_eagle_harness_tree_reject_sample(
     last accepted node's probas row). Grid: one program per node, then one
     per request for the path.
 
-    Logit rows (``logits`` given): the target rows are ``softmax(logits /
-    T)`` (``[>= bs * N, V]``, unit column stride) with ``row_stats``
+    Logit rows (``logits``, ``row_stats`` and ``overrides``: all three or
+    none): the target rows are ``softmax(logits / T)`` (``[>= bs * N,
+    V]``, unit column stride) with ``row_stats``
     (``softmax_row_stats``, fp32 ``[>= bs * N, 3]`` contiguous), ``probas``
     is not read, and each row's rewrites go to its row of ``overrides``
     (int32 ids and fp32 values, ``[>= bs * N, NC + N + 1]``, unit column
@@ -1051,7 +1052,7 @@ def triton_eagle_harness_tree_reject_sample(
     if not (probas.stride(1) == 1 and coins.stride(1) == 1):
         raise ValueError("eagle_harness_tree_reject_sample: unit column strides")
     batch_size, num_nodes = tokens.shape
-    logit_rows = logits is not None
+    logit_rows = not (logits is None and row_stats is None and overrides is None)
     if logit_rows:
         _check_logit_rows(
             "eagle_harness_tree_reject_sample",
@@ -1184,7 +1185,7 @@ def triton_eagle_harness_residual_sample(
         and accept_length.size(0) >= batch_size
     ):
         raise ValueError("eagle_harness_residual_sample: output rows")
-    logit_rows = logits is not None
+    logit_rows = not (logits is None and row_stats is None and overrides is None)
     if logit_rows:
         _check_logit_rows(
             "eagle_harness_residual_sample",
@@ -1246,7 +1247,7 @@ triton_eagle_harness_residual_sample.logit_rows = True
 
 def _check_logit_rows(
     op: str,
-    logits: torch.Tensor,
+    logits: torch.Tensor | None,
     row_stats: torch.Tensor | None,
     overrides: tuple[torch.Tensor, torch.Tensor] | None,
     rows: int,
@@ -1254,8 +1255,8 @@ def _check_logit_rows(
 ) -> None:
     """Logit rows: ``rows`` logits rows with their stats and override rows
     (``width`` columns when given)."""
-    if row_stats is None or overrides is None:
-        raise ValueError(f"{op}: logit rows need row_stats and overrides")
+    if logits is None or row_stats is None or overrides is None:
+        raise ValueError(f"{op}: logit rows need logits, row_stats and overrides")
     ov_ids, ov_vals = overrides
     if not (
         logits.dim() == 2
