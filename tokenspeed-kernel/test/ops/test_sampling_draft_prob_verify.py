@@ -35,6 +35,7 @@ from tokenspeed_kernel.ops.sampling.triton import draft_prob_verify as dpv
 from tokenspeed_kernel.ops.sampling.triton import softmax as triton_softmax_module
 from tokenspeed_kernel.ops.sampling.triton import (
     target_probs_from_pools,
+    target_probs_top_k_compact,
     tree_verify_coins,
 )
 from tokenspeed_kernel.ops.sampling.triton.rejection import COIN_OFFSET_SALT
@@ -134,6 +135,65 @@ def test_softmax_matches_torch(dtype: torch.dtype, device: str) -> None:
     torch.testing.assert_close(got.double().cpu(), want, rtol=1e-5, atol=1e-7)
 
 
+@triton.jit
+def _softmax_value_kernel(
+    logits_ptr, stats_ptr, cols_ptr, out_ptr, vocab, BLOCK: tl.constexpr
+):
+    """Row ``r``'s entries at ``cols[r]`` (a gather, as the tree verify reads
+    them) recomputed with ``softmax_value`` from the row's stats."""
+    row = tl.program_id(0).to(tl.int64)
+    row_max = tl.load(stats_ptr + row * 3)
+    inv_sum = tl.load(stats_ptr + row * 3 + 1)
+    inv_temp = tl.load(stats_ptr + row * 3 + 2)
+    for start in range(0, vocab, BLOCK):
+        k = start + tl.arange(0, BLOCK)
+        cols = tl.load(cols_ptr + row * vocab + k, mask=k < vocab, other=0)
+        x = tl.load(logits_ptr + row * vocab + cols, mask=k < vocab, other=0.0)
+        value = triton_softmax_module.softmax_value(x, inv_temp, row_max, inv_sum)
+        tl.store(out_ptr + row * vocab + k, value, mask=k < vocab)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("vocab", [5000, 248320])
+def test_softmax_value_recomputes_softmax_rows_bit_for_bit(
+    dtype: torch.dtype, vocab: int, device: str
+) -> None:
+    """``softmax_value`` from ``softmax_row_stats`` recomputes every entry
+    ``softmax_rows`` writes, bit for bit: per-request temperatures (0
+    included) through the pool index, ties at the max, a row of one finite
+    logit."""
+    generator = torch.Generator().manual_seed(vocab)
+    n = 3
+    temperature = torch.tensor([1.0, 0.7, 0.0, 1.3, 0.25, 2.0, 0.6])
+    index = torch.tensor([5, 0, 2, 3, 1, 4, 6], dtype=torch.int32)
+    rows = index.numel() * n
+    logits = torch.randn(rows, vocab, generator=generator) * 4
+    logits[4, :] = float("-inf")  # temperature 1.0
+    logits[4, 17] = 2.0
+    logits[9, :64] = 30.0  # temperature 1.3
+    logits = logits.to(dtype).to(device)
+    temperature, index = temperature.to(device), index.to(device)
+    want = triton_softmax_module.softmax_rows(
+        logits, temperature, torch.empty(rows, vocab, device=device), index=index,
+        rows_per_index=n,
+    )  # fmt: skip
+    stats = triton_softmax_module.softmax_row_stats(
+        logits, temperature, torch.empty(rows, 3, device=device), index=index,
+        rows_per_index=n,
+    )  # fmt: skip
+    inv = torch.where(temperature == 0, 0.0, 1.0 / temperature)
+    assert torch.equal(stats[:, 2], inv[index.long()].repeat_interleave(n))
+    cols = torch.stack(
+        [torch.randperm(vocab, generator=generator) for _ in range(rows)]
+    )
+    cols = cols.to(torch.int32).to(device)
+    got = torch.empty(rows, vocab, device=device)
+    _softmax_value_kernel[(rows,)](logits, stats, cols, got, vocab, BLOCK=1024)
+    want = want.gather(1, cols.long())
+    assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+    assert float(want[4].max()) == 1.0
+
+
 @pytest.mark.parametrize("route", ["no_filter", "top_k", "top_k_top_p"])
 @pytest.mark.parametrize("pad", [64, 128])
 def test_target_probs_match_the_route_distribution(
@@ -185,6 +245,62 @@ def test_target_probs_match_the_route_distribution(
         torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-7)
 
 
+@pytest.mark.parametrize("route", ["top_k", "top_k_top_p"])
+@pytest.mark.parametrize("pad", [64, 128])
+def test_compact_target_probs_list_the_dense_rows(
+    route: str, pad: int, device: str
+) -> None:
+    """The compact p' of a row lists its kept ids in ascending order, then
+    int32 max, with the dense row's values bit for bit, then 0."""
+    generator = torch.Generator().manual_seed(5)
+    bs, n, vocab, pool = 3, 4, 3000, 6
+    logits = torch.randn(bs * n, vocab, generator=generator) * 3
+    # Ties straddling the cut, and a flat row: the lowest ids are kept.
+    logits[0, 10:20] = 9.0
+    logits[5] = 0.0
+    temperature = torch.tensor([1.0, 0.7, 1.0, 1.3, 0.9, 0.5])
+    top_k = torch.tensor([1, 5, 20, 1, 300, 64], dtype=torch.int32)
+    top_p = (
+        torch.ones(pool)
+        if route == "top_k"
+        else torch.tensor([1.0, 0.9, 0.5, 1.0, 0.95, 0.3])
+    )
+    req = torch.tensor([4, 1, 5], dtype=torch.int32).to(device)
+    pools = [t.to(device) for t in (temperature, top_k, top_p)]
+    shape = (bs * n, triton.cdiv(vocab, _BLOCK) * 128)
+    scratch = [
+        torch.empty(shape, dtype=dtype, device=device)
+        for dtype in (torch.int32, torch.float32)
+    ]
+    dense = torch.full((bs * n, vocab), float("nan"), device=device)
+    target_probs_from_pools(
+        logits.to(device), req, *pools, *scratch, dense, top_k_filter=True,
+        block_size=_BLOCK, top_k_pad=pad, num_tokens_per_req=n,
+    )  # fmt: skip
+    ids = torch.full((bs * n, pad), -7, dtype=torch.int32, device=device)
+    probs = torch.full((bs * n, pad), float("nan"), device=device)
+    target_probs_top_k_compact(
+        logits.to(device), req, *pools, *scratch, ids, probs, block_size=_BLOCK,
+        top_k_pad=pad, num_tokens_per_req=n,
+    )  # fmt: skip
+    dense, ids, probs = dense.cpu(), ids.cpu(), probs.cpu()
+    for row in range(bs * n):
+        slot = int(req[row // n])
+        kept = min(int(top_k[slot]), pad) if route == "top_k" else None
+        listed = int((ids[row] != 2**31 - 1).sum())
+        assert kept is None or listed == kept, f"row {row}"
+        assert torch.equal(ids[row, :listed], torch.sort(ids[row, :listed]).values)
+        assert (ids[row, listed:] == 2**31 - 1).all()
+        assert (probs[row, listed:] == 0).all()
+        at = ids[row, :listed].long()
+        assert torch.equal(
+            probs[row, :listed].view(torch.int32), dense[row, at].view(torch.int32)
+        ), f"row {row}"
+        rest = torch.ones(vocab, dtype=torch.bool)
+        rest[at] = False
+        assert (dense[row, rest] == 0).all(), f"row {row}"
+
+
 def test_top_k_clears_reused_rows_without_touching_padding(device: str) -> None:
     vocab, pad = 8 * _BLOCK + 1, 64
     logits = torch.empty(2, vocab, dtype=torch.bfloat16, device=device)
@@ -216,6 +332,158 @@ def test_top_k_clears_reused_rows_without_touching_padding(device: str) -> None:
             expected[1, first] = expected[1, second] = 0.5
             torch.testing.assert_close(out, expected, rtol=1e-6, atol=0)
             assert (storage[:, vocab:] == -1.0).all()
+
+
+@pytest.mark.parametrize("route", ["top_k", "top_k_top_p"])
+def test_tree_verify_skips_the_rows_it_never_reads(route: str, device: str) -> None:
+    """With a tree, a sampled node's p' is the plain one bit for bit, greedy
+    rows keep no p', nodes past the tree are untouched, and each node's
+    argmax is its best logit, lowest id first."""
+    generator = torch.Generator().manual_seed(5)
+    bs, n, vocab, pad = 6, 5, 3000, 128
+    logits = torch.randn(bs * n, vocab, generator=generator) * 3
+    # Tied best logits across vocabulary blocks.
+    logits[[0, 5, 6, 16], 2900] = logits[[0, 5, 6, 16], 1500] = 30.0
+    temperature = torch.tensor([1.0, 0.7, 1.0, 1.3, 0.9, 0.5, 1.0, 1.1])
+    top_k = torch.tensor([1, 5, 20, 1, 300, 64, 1, 2], dtype=torch.int32)
+    top_p = (
+        torch.ones(8)
+        if route == "top_k"
+        else torch.tensor([1.0, 0.9, 0.5, 1.0, 0.95, 0.3, 1.0, 0.8])
+    )
+    # Requests 3, 4 and 5 are greedy; 0 and 4 have only a root.
+    req = torch.tensor([4, 1, 5, 0, 6, 3], dtype=torch.int32)
+    parents = torch.tensor(
+        [
+            [-1, -1, -1, -1, -1],
+            [-1, 0, 0, 1, 2],
+            [-1, 0, 1, -1, -1],
+            [-1, 0, 0, 1, -1],
+            [-1, -1, -1, -1, -1],
+            [-1, 0, 1, 2, 3],
+        ],
+        dtype=torch.int32,
+    )
+    live = ((parents >= 0) | (torch.arange(n) == 0)).view(-1)
+    greedy = (top_k[req.long()] == 1).repeat_interleave(n)
+    blocks = triton.cdiv(vocab, _BLOCK)
+
+    def run(out, **tree):
+        ids = torch.empty(bs * n, blocks * pad, dtype=torch.int32, device=device)
+        values = torch.empty(bs * n, blocks * pad, device=device)
+        target_probs_from_pools(
+            logits.to(device), req.to(device), temperature.to(device),
+            top_k.to(device), top_p.to(device), ids, values, out,
+            top_k_filter=True, block_size=_BLOCK, top_k_pad=pad,
+            num_tokens_per_req=n, **tree,
+        )  # fmt: skip
+        return out.cpu()
+
+    want = run(torch.full((bs * n, vocab), float("nan"), device=device))
+    argmax = torch.full((bs * n,), -7, dtype=torch.int64, device=device)
+    got = run(
+        torch.full((bs * n, vocab), -1.0, device=device),
+        tree_parents=parents.to(device),
+        argmax_out=argmax,
+    )
+    argmax = argmax.cpu()
+    read = live & ~greedy
+    assert torch.equal(got[read], want[read])
+    assert (got[~read] == -1.0).all()
+    best = logits.argmax(-1)
+    assert torch.equal(argmax[live], best[live])
+    assert (argmax[~live] == -7).all()
+    # The plain p' of a greedy row is one-hot at the same token.
+    assert torch.equal(want[greedy].argmax(-1), best[greedy])
+    assert (want[greedy].sum(-1) == 1.0).all()
+    assert int(best[0]) == 1500 and int(best[16]) == 1500
+
+
+@pytest.mark.parametrize("route", ["top_k", "top_k_top_p"])
+def test_compact_tree_verify_skips_the_rows_it_never_reads(
+    route: str, device: str
+) -> None:
+    """With a tree, a sampled node's compact table is the plain one bit for
+    bit, greedy rows list no token, nodes past the tree are untouched, and
+    each node's argmax is its best logit."""
+    generator = torch.Generator().manual_seed(6)
+    bs, n, vocab, pad = 4, 5, 3000, 64
+    logits = torch.randn(bs * n, vocab, generator=generator) * 3
+    temperature = torch.tensor([1.0, 0.7, 1.0, 1.3])
+    top_k = torch.tensor([1, 5, 20, 300], dtype=torch.int32)
+    top_p = torch.ones(4) if route == "top_k" else torch.tensor([1.0, 0.9, 0.5, 0.95])
+    # Request 2 is greedy; request 3 has only a root.
+    req = torch.tensor([1, 3, 0, 2], dtype=torch.int32)
+    parents = torch.tensor(
+        [
+            [-1, 0, 0, 1, 2],
+            [-1, 0, 1, -1, -1],
+            [-1, 0, 0, 1, -1],
+            [-1, -1, -1, -1, -1],
+        ],
+        dtype=torch.int32,
+    )
+    live = ((parents >= 0) | (torch.arange(n) == 0)).view(-1)
+    greedy = (top_k[req.long()] == 1).repeat_interleave(n)
+    blocks = triton.cdiv(vocab, _BLOCK)
+
+    def run(**tree):
+        ids = torch.empty(bs * n, blocks * pad, dtype=torch.int32, device=device)
+        values = torch.empty(bs * n, blocks * pad, device=device)
+        out_ids = torch.full((bs * n, pad), -7, dtype=torch.int32, device=device)
+        out_probs = torch.full((bs * n, pad), -1.0, device=device)
+        target_probs_top_k_compact(
+            logits.to(device), req.to(device), temperature.to(device),
+            top_k.to(device), top_p.to(device), ids, values, out_ids, out_probs,
+            block_size=_BLOCK, top_k_pad=pad, num_tokens_per_req=n, **tree,
+        )  # fmt: skip
+        return out_ids.cpu(), out_probs.cpu()
+
+    want_ids, want_probs = run()
+    argmax = torch.full((bs * n,), -7, dtype=torch.int64, device=device)
+    got_ids, got_probs = run(tree_parents=parents.to(device), argmax_out=argmax)
+    argmax = argmax.cpu()
+    read = live & ~greedy
+    assert torch.equal(got_ids[read], want_ids[read])
+    assert torch.equal(
+        got_probs[read].view(torch.int32), want_probs[read].view(torch.int32)
+    )
+    assert (got_ids[live & greedy] == 2**31 - 1).all()
+    assert (got_probs[live & greedy] == 0).all()
+    assert (got_ids[~live] == -7).all() and (got_probs[~live] == -1.0).all()
+    best = logits.argmax(-1)
+    assert torch.equal(argmax[live], best[live])
+    assert (argmax[~live] == -7).all()
+    with pytest.raises(ValueError, match="go together"):
+        run(tree_parents=parents.to(device))
+
+
+def test_tree_verify_arguments_are_checked(device: str) -> None:
+    rows, vocab = 4, 64
+    logits = torch.zeros(rows, vocab, device=device)
+    req = torch.zeros(2, dtype=torch.int32, device=device)
+    pool = torch.ones(1, device=device)
+    top_k = torch.ones(1, dtype=torch.int32, device=device)
+    ids = torch.empty(rows, 128, dtype=torch.int32, device=device)
+    parents = torch.full((2, 2), -1, dtype=torch.int32, device=device)
+    argmax = torch.empty(rows, dtype=torch.int64, device=device)
+
+    def run(top_k_filter=True, **tree):
+        target_probs_from_pools(
+            logits, req, pool, top_k, pool, ids, ids.float(),
+            torch.empty_like(logits), top_k_filter=top_k_filter,
+            block_size=_BLOCK, top_k_pad=128, num_tokens_per_req=2, **tree,
+        )  # fmt: skip
+
+    with pytest.raises(ValueError, match="go together"):
+        run(tree_parents=parents)
+    with pytest.raises(ValueError, match="top-k routes"):
+        run(top_k_filter=False, tree_parents=parents, argmax_out=argmax)
+    with pytest.raises(ValueError, match="contiguous int32"):
+        run(tree_parents=parents.t(), argmax_out=argmax)
+    with pytest.raises(ValueError, match="contiguous int32"):
+        run(tree_parents=parents, argmax_out=argmax.int())
+    run(tree_parents=parents, argmax_out=argmax)
 
 
 # ---------------------------------------------------------------------------
@@ -461,9 +729,32 @@ def test_kernels_do_not_recompile_across_batches(device: str) -> None:
                 top_k_filter=top_k_filter, block_size=_BLOCK, top_k_pad=128,
                 num_tokens_per_req=n,
             )  # fmt: skip
+        parents = torch.arange(-1, n - 1, dtype=torch.int32, device=device)
+        target_probs_from_pools(
+            logits, req, temperature, top_k, top_p, ids, values, probs,
+            top_k_filter=True, block_size=_BLOCK, top_k_pad=128,
+            num_tokens_per_req=n, tree_parents=parents.repeat(bs, 1),
+            argmax_out=torch.empty(rows, dtype=torch.int64, device=device),
+        )  # fmt: skip
+        for tree in (False, True):
+            target_probs_top_k_compact(
+                logits, req, temperature, top_k, top_p, ids, values,
+                torch.empty(rows, 128, dtype=torch.int32, device=device),
+                torch.empty(rows, 128, device=device), block_size=_BLOCK,
+                top_k_pad=128, num_tokens_per_req=n,
+                tree_parents=parents.repeat(bs, 1) if tree else None,
+                argmax_out=(
+                    torch.empty(rows, dtype=torch.int64, device=device)
+                    if tree else None
+                ),
+            )  # fmt: skip
         triton_softmax_module.softmax_rows(
             logits, torch.ones(rows, device=device), torch.empty_like(probs),
             index=None, rows_per_index=1,
+        )  # fmt: skip
+        triton_softmax_module.softmax_row_stats(
+            logits, temperature, torch.empty(rows, 3, device=device), index=req,
+            rows_per_index=n,
         )  # fmt: skip
         candidates = torch.zeros(bs, n, dtype=torch.int32, device=device)
         predicts = torch.empty(rows, dtype=torch.int32, device=device)
@@ -482,6 +773,7 @@ def test_kernels_do_not_recompile_across_batches(device: str) -> None:
     run(16, 8)
     with assert_no_triton_compile(
         triton_softmax_module._softmax_rows_kernel,
+        triton_softmax_module._softmax_row_stats_kernel,
         dpv._target_probs_top_k_kernel,
         dpv._chain_verify_draft_probs_kernel,
         dpv._tree_verify_coins_kernel,
