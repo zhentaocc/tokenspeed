@@ -51,6 +51,7 @@ from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
     in_forward_state_checkpoints,
 )
 from tokenspeed.runtime.layers.attention.backends.state.utils import row_stride_i32
+from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_PLE_CACHE_GROUP,
     qwen4_exp_ple_conv_field,
@@ -431,6 +432,14 @@ class Qwen4ExpPLEBackend(AttentionBackend):
             ),
             "conv_row_bytes": conv_fields[0][0].numel() * conv_fields[0].element_size(),
         }
+
+    def tree_support(self) -> TreeSupport:
+        return TreeSupport(
+            verify_blocker=None,
+            draft_blocker=super().tree_support().draft_blocker,
+            branch_verify_blocker=f"{type(self).__name__} commits the verify "
+            "window's PLE state by accepted length, not along a branching path",
+        )
 
     def commit_verified_state(self, accepted_lengths: torch.Tensor) -> None:
         """Commit the accepted PLE checkpoint with a fused page resolve."""

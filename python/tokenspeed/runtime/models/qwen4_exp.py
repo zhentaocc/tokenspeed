@@ -152,6 +152,10 @@ class _Qwen4ExpRMSNormGated(nn.Module):
 class _Qwen4ExpDecoderMixin:
     """Hyper-connection and PLE behavior shared by both decoder layer kinds."""
 
+    # The EAGLE3/DFLASH tap (``_prepare_attention``); the entry class sets the
+    # draft's (``set_aux_hidden_state``).
+    aux_hidden_state = "hc_mix"
+
     @staticmethod
     def _uses_sparse_moe(config: Qwen4ExpTextConfig) -> bool:
         return _qwen4_exp_uses_sparse_moe(config)
@@ -209,12 +213,27 @@ class _Qwen4ExpDecoderMixin:
         residuals,
         input_ids: torch.Tensor,
         ctx: ForwardContext,
+        aux_hidden_states: list[torch.Tensor] | None = None,
     ):
+        """Mix the attention input from the residual streams entering the layer.
+
+        With ``aux_hidden_states``, also append this layer's EAGLE3/DFLASH tap
+        (``aux_hidden_state``) to it, on full rows (after the pre-attention
+        gather): ``hc_mix``, the attention input; or ``hc_mean``, the mean of
+        the residual streams before this layer's PLE add.
+        """
+        tap_mean = aux_hidden_states is not None and self.aux_hidden_state == "hc_mean"
         if residuals is not None:
             if self.can_combine_before_attention():
-                return self.attn_hyper_connection.combine_mix(
+                mixed, residuals = self.attn_hyper_connection.combine_mix(
                     hidden_states, residuals, ctx
                 )
+                if aux_hidden_states is not None:
+                    # Clone: the attention may reuse the mixed buffer.
+                    aux_hidden_states.append(
+                        self._hc_mean(residuals[0]) if tap_mean else mixed.clone()
+                    )
+                return mixed, residuals
             hidden_states = self.attn_hyper_connection.combine(hidden_states, residuals)
         expected = self.hc_count * self.hidden_size
         if hidden_states.shape[-1] == self.hidden_size:
@@ -225,10 +244,21 @@ class _Qwen4ExpDecoderMixin:
                 f"{expected}, got {hidden_states.shape[-1]}"
             )
         hidden_states = self.comm_manager.pre_attn_comm(hidden_states, ctx)
+        if tap_mean:
+            aux_hidden_states.append(self._hc_mean(hidden_states))
         if self.ple is not None:
             # The PLE layer folds this residual add into its conv epilogue.
             hidden_states = self.ple(hidden_states, input_ids, ctx)
-        return self.attn_hyper_connection.mix(hidden_states, normalized=None)
+        mixed, residuals = self.attn_hyper_connection.mix(
+            hidden_states, normalized=None
+        )
+        if aux_hidden_states is not None and not tap_mean:
+            aux_hidden_states.append(mixed.clone())
+        return mixed, residuals
+
+    def _hc_mean(self, streams: torch.Tensor) -> torch.Tensor:
+        """The mean of the ``hc_count`` residual streams, at hidden width."""
+        return streams.unflatten(-1, (self.hc_count, self.hidden_size)).mean(dim=-2)
 
     def _finish_attention(
         self,
@@ -267,22 +297,6 @@ class _Qwen4ExpDecoderMixin:
             output = self.mlp(mixed)
             output, _ = self.comm_manager.post_mlp_comm(output, residuals[0], ctx)
         return output, residuals
-
-
-def _capture_attention_input(
-    mixed: torch.Tensor, aux_hidden_states: list[torch.Tensor] | None
-) -> None:
-    """Append a capture layer's attention input to ``aux_hidden_states``.
-
-    The tap of a Qwen4 layer is the hidden-width input of its attention
-    mixer: the gated hyper-connection mix of the normalized residual streams
-    (``_prepare_attention``). EAGLE3 and DFLASH drafts are trained on this
-    state (SGLang captures the attention-stage input of layer ``i + 1`` for
-    target layer ``i``). The rows are full: ``mix`` runs after the
-    pre-attention gather. Clone because the attention may reuse the buffer.
-    """
-    if aux_hidden_states is not None:
-        aux_hidden_states.append(mixed.clone())
 
 
 class Qwen4ExpLinearDecoderLayer(_Qwen4ExpDecoderMixin, Qwen3_5LinearDecoderLayer):
@@ -350,9 +364,8 @@ class Qwen4ExpLinearDecoderLayer(_Qwen4ExpDecoderMixin, Qwen3_5LinearDecoderLaye
     ):
         del kwargs
         mixed, residuals = self._prepare_attention(
-            hidden_states, residual, input_ids, ctx
+            hidden_states, residual, input_ids, ctx, aux_hidden_states
         )
-        _capture_attention_input(mixed, aux_hidden_states)
         attention_output = (
             mixed if ctx.forward_mode.is_idle() else self.linear_attn(mixed, None, ctx)
         )
@@ -496,9 +509,8 @@ class Qwen4ExpAttentionDecoderLayer(
     ):
         del kwargs
         mixed, residuals = self._prepare_attention(
-            hidden_states, residual, input_ids, ctx
+            hidden_states, residual, input_ids, ctx, aux_hidden_states
         )
-        _capture_attention_input(mixed, aux_hidden_states)
         attention_output = (
             mixed
             if ctx.forward_mode.is_idle()
@@ -951,12 +963,25 @@ def load_qwen4_exp_weights(
 class _Qwen4ExpAuxCaptureMixin:
     """EAGLE3/DFLASH tap capture shared by the Qwen4-Exp entry classes.
 
-    A checkpoint names target layer ``i``; its tap is the attention input of
-    layer ``i + 1`` (``_capture_attention_input``). The last layer has no
-    next attention input, so it cannot be named.
+    A checkpoint names target layer ``i``; its tap is taken where layer
+    ``i + 1`` prepares its attention input (``_prepare_attention``). The last
+    layer has no next attention input, so it cannot be named.
     """
 
     supports_aux_capture = True
+    # hc_mix: the attention input, the gated hyper-connection mix of the
+    # normalized residual streams (SGLang's tap). hc_mean: the mean of the
+    # residual streams (vLLM's tap for EAGLE drafts, as TorchSpec exports it).
+    AUX_HIDDEN_STATES = ("hc_mix", "hc_mean")
+
+    def set_aux_hidden_state(self, source: str) -> None:
+        if source not in self.AUX_HIDDEN_STATES:
+            raise ValueError(
+                f"Qwen4-Exp aux_hidden_state must be one of "
+                f"{list(self.AUX_HIDDEN_STATES)}, got {source!r}"
+            )
+        for layer in self.model.layers:
+            layer.aux_hidden_state = source
 
     def require_aux_capture(self) -> None:
         super().require_aux_capture()

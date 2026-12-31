@@ -83,6 +83,19 @@ def _eagle_aux_layer_ids(hf_config) -> list[int] | None:
     return None
 
 
+def _select_aux_hidden_state(model_runner: ModelRunner, draft_hf_config) -> None:
+    """Tap the state the draft was trained on when its config names it.
+
+    ``aux_hidden_state`` is vLLM's draft config key for targets with more than
+    one candidate tap (Qwen4-Exp: ``hc_mix`` or ``hc_mean``). A checkpoint that
+    omits it can be given one with ``--hf-overrides``. Without it the target
+    keeps its default tap.
+    """
+    source = getattr(draft_hf_config, "aux_hidden_state", None)
+    if source is not None:
+        model_runner.model.set_aux_hidden_state(source)
+
+
 def _share_target_embed_and_head(model_runner: ModelRunner, draft_model) -> None:
     """Alias the target's embedding/LM head into an EAGLE-style draft.
 
@@ -214,6 +227,9 @@ def configure_draft_target(
         draft_model.configure_target(
             model_runner.model, model_runner.model_config.hf_text_config
         )
+        _select_aux_hidden_state(
+            model_runner, draft_model_runner.model_config.hf_config
+        )
     if DrafterImpl.shares_target_embed_head:
         _share_target_embed_and_head(model_runner, draft_model)
     if server_args.speculative_draft_lm_head_quantization != "none":
@@ -235,6 +251,9 @@ def configure_draft_target(
             draft_model_runner.model_config.hf_config
         )
         model_runner.model.set_eagle3_layers_to_capture(aux_layer_ids)
+        _select_aux_hidden_state(
+            model_runner, draft_model_runner.model_config.hf_config
+        )
     return DrafterImpl
 
 

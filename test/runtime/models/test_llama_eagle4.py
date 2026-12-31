@@ -350,6 +350,11 @@ def test_eagle4_accepts_the_decode_monokernel_key_startup_sets_on_drafts() -> No
         validate_draft_config(_qwen38_draft_config(decode_monokernel=True))
 
 
+def test_eagle4_accepts_the_aux_hidden_state_key_the_target_reads() -> None:
+    # vLLM's key for the target tap (e.g. Qwen4-Exp hc_mean); the target validates it.
+    validate_draft_config(_qwen38_draft_config(aux_hidden_state="hc_mean"))
+
+
 @pytest.mark.parametrize(
     "overrides,match",
     [

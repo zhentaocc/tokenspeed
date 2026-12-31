@@ -45,7 +45,10 @@ from tokenspeed.runtime.layers.attention.backends.paged.group_tables import (
     GroupTableSpec,
     GroupTableStacks,
 )
-from tokenspeed.runtime.layers.attention.backends.support import CudaGraphSupport
+from tokenspeed.runtime.layers.attention.backends.support import (
+    CudaGraphSupport,
+    TreeSupport,
+)
 from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
     SoftmaxAttnConfig,
@@ -290,6 +293,14 @@ class QSAIndexerBackend(AttentionBackend):
                 "QSA staging requires a speculative target indexer backend"
             )
         return self._verify_state.verify_staging_buffers(layer_id, bs)
+
+    def tree_support(self) -> TreeSupport:
+        return TreeSupport(
+            verify_blocker=None,
+            draft_blocker=super().tree_support().draft_blocker,
+            branch_verify_blocker=f"{type(self).__name__} commits the verify "
+            "window's index keys by accepted length, not along a branching path",
+        )
 
     def commit_after_mtp_verify(
         self, accepted_lengths: torch.Tensor, *, num_extends: int
