@@ -26,7 +26,7 @@ per-aux-state ``fc_norm`` RMSNorms and the ``norm_output`` aux convention.
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import pytest
@@ -34,6 +34,7 @@ import torch
 from transformers import LlamaConfig
 
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.attention.kv_cache.factory import (
@@ -218,6 +219,53 @@ def test_sliding_window_draft_layer_rides_a_sliding_cache_group(
         module for module in model.modules() if isinstance(module, PagedAttention)
     ]
     assert {layer.sliding_window_size for layer in paged_layers} == {127}
+
+
+@dataclass
+class _KVOnlyContext:
+    """The ForwardContext fields a K/V-only draft step's attention reads."""
+
+    attn_backend: object
+    forward_mode: ForwardMode
+    draft_narrowing: object | None
+    draft_kv_only: bool = True
+
+
+@pytest.mark.parametrize("narrowed", [None, False, True])
+def test_kv_only_draft_step_writes_kv_and_attends_nothing(
+    monkeypatch: pytest.MonkeyPatch, narrowed: bool | None
+) -> None:
+    """A K/V-only draft step (an EAGLE-Harness W=0 round's step 0) runs the
+    prologue, which writes every row's K/V, publishes the accepted prefix
+    when it narrows, and attends nothing. The prologue sees DECODE where
+    the backend narrows the draft decode, as ``attend_live_rows`` does."""
+    model = _build_model(monkeypatch, _draft_config())
+    attn = model.model.midlayer.self_attn
+    prologues = []
+    published = []
+
+    def no_attention(*args, **kwargs):
+        raise AssertionError("a K/V-only draft step attends nothing")
+
+    monkeypatch.setattr(
+        attn.attn,
+        "prologue",
+        lambda q, k, v, positions, ctx: prologues.append(ctx.forward_mode),
+    )
+    monkeypatch.setattr(attn.attn, "forward", no_attention)
+    monkeypatch.setattr(attn.attn, "attend_live_rows", no_attention)
+    narrowing = (
+        None
+        if narrowed is None
+        else SimpleNamespace(publish_accepted_prefix=lambda: published.append(1))
+    )
+    backend = SimpleNamespace(supports_narrowed_draft_decode=lambda mode: narrowed)
+    ctx = _KVOnlyContext(backend, ForwardMode.EXTEND, narrowing)
+    rows = torch.zeros(3, _HIDDEN)
+
+    assert attn._attn(torch.arange(3), rows, rows, rows, ctx) is None
+    assert prologues == [ForwardMode.DECODE if narrowed else ForwardMode.EXTEND]
+    assert published == ([] if narrowed is None else [1])
 
 
 def test_eagle3_fc_norm_and_norm_output_variant(
